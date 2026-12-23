@@ -1,0 +1,159 @@
+# CodeSage — build plan v2.1
+
+Baseline: CodeSage Build Guide v2.0 (approved). v2.1 adds: Responses API with
+configurable reasoning effort and strict token limits, atomic budget
+reservations built before any real OpenAI call, explicit repository-owner
+consent, secret redaction and data minimisation, enforced egress restrictions
+for dependency installs, a pastel-peach light theme, and isolation from
+DocuMind and other local services. Everything else in v2.0 is unchanged.
+
+Each phase = one branch + one PR. Every step ends with a stop for my manual
+verification. Claude never commits, pushes or merges.
+
+## Phase 0 — Scaffold (feat/scaffold)
+0.1 Pre-flight + monorepo skeleton
+    - Record existing Docker containers, Compose projects, volumes, networks,
+      listening ports and local PostgreSQL/Redis services in NOTES.md.
+      Confirm ports 55432, 56379, 8100, 5174 are free; otherwise stop.
+    - Create backend/ (src layout, pyproject.toml, uv, poe tasks), frontend/
+      (Vite React TS, empty app), sandbox-image/, egress-proxy/, evals/,
+      docs/, .gitattributes, .gitignore, .env.example, README stub.
+0.2 docker-compose.yml with project name `codesage`: codesage_postgres
+    (55432), codesage_redis (56379), named volumes and networks prefixed
+    codesage_, memory/CPU limits on every service; prod profile for api,
+    worker, sandbox-worker, egress-proxy, caddy. All images multi-arch.
+0.3 Core: settings (validated, incl. LLM and budget settings), structlog +
+    request_id, error handlers, /health, /ready.
+0.4 pre-commit, pytest + coverage, test DB fixture, CI skeleton
+    (backend, frontend, arm64 buildx check).
+
+## Phase 1 — GitHub App + webhooks (feat/github-app)
+1.1 App JWT -> installation token (Redis cache).
+1.2 POST /webhooks/github: HMAC, delivery dedupe, 202, enqueue.
+1.3 installation, installation_repositories, github_app_authorization
+    handlers: upsert/delete installations and repositories.
+1.4 Models + migrations: installations, repositories, webhook_deliveries.
+
+## Phase 2 — Users, auth and tenant isolation (feat/auth)
+2.1 GitHub web flow: /auth/github/login + callback, state in Redis.
+2.2 users, user_credentials (Fernet), sessions (hashed), /me, /auth/logout,
+    CSRF token for state-changing requests.
+2.3 Access sync -> repo_access (login, after install, every 15 min,
+    revocation events).
+2.4 require_repo_access, scoped repository layer, admin dependency.
+2.5 Isolation test suite (2 users × 2 installations, every endpoint).
+
+## Phase 3 — Consent and repository enablement (feat/consent)
+3.1 repo_consents table; consent_text_version in settings; consent text
+    explains that changed code is sent to OpenAI's API.
+3.2 POST /repos/{id}/consent and DELETE /repos/{id}/consent: only users with
+    GitHub admin permission on the repo (verified live with the user token).
+3.3 reviews_enabled requires active consent; revocation disables at once.
+3.4 PR events for repos without consent -> run status skipped_no_consent,
+    no GitHub or OpenAI calls. Tests for all paths.
+
+## Phase 4 — Budget guards and quotas, before any real AI call (feat/budget)
+4.1 Tables: model_prices, budget_periods (scope global|account, period
+    day|month, limit_usd, spent_usd, reserved_usd), budget_reservations
+    (run, amount, status reserved|settled|released|expired, expires_at),
+    quotas (reviews per day/month per account), app_settings (ai_enabled,
+    sandbox_enabled, signups_enabled).
+4.2 Reservation service: worst-case estimate; one transaction with ordered
+    conditional UPDATEs on global-month, global-day and account rows;
+    settle from actual usage; unknown outcome settles at full reservation;
+    reaper for expired reservations.
+4.3 LLM client skeleton with FakeProvider; OPENAI_LIVE=false default;
+    kill switch and consent checks; token measurement and caps.
+4.4 Concurrency test: 50 parallel reservations against a budget that fits
+    10 -> exactly 10 succeed, spent + reserved never exceeds the limit.
+4.5 quota_blocked runs with a polite PR comment; slowapi rate limits.
+4.6 Gate: only after 4.4 passes do I set up OpenAI billing (auto-recharge
+    OFF, $5 minimum top-up, project budget alert) and flip OPENAI_LIVE.
+
+## Phase 5 — Diff ingestion (feat/diff-ingestion)
+5.1 pull_request events (consented repos only) -> pull_requests +
+    review_runs(queued).
+5.2 Fetch files + diff, parse with unidiff, valid comment lines.
+5.3 Filters: Python only; skip vendor/migrations/generated; never read
+    .env*, *.pem, *.key, secrets.*; PR size limits.
+5.4 Secret detection + redaction and context minimisation (hunks + max 60
+    lines context). Tests with planted fake keys.
+
+## Phase 6 — Review agent (feat/review-agent)
+6.1 OpenAIProvider on the Responses API: gpt-6-luna, reasoning.effort from
+    settings (none|low|medium|high), max_output_tokens always set, function
+    tools, structured output schema, retries for idempotent failures.
+6.2 Tools: get_diff, read_file (bounded range), search_repo, run_linter
+    (ruff JSON), run_security_scan (bandit JSON).
+6.3 Agent loop (max 8 steps) -> validated findings; merge with ruff and
+    bandit, dedupe, confidence >= 0.6, max 15 comments.
+6.4 Redacted traces: Langfuse metadata only by default; tool_calls store
+    path + range + hash. Log audit test: no code in logs.
+6.5 Prompt-injection suite (10 cases).
+
+## Phase 7 — Publishing (feat/inline-comments)
+7.1 One review with inline comments + suggestion blocks.
+7.2 Summary comment + check run; fingerprints to avoid repeats.
+
+## Phase 8 — Test generation (feat/test-generation)
+8.1 generate_tests per changed public function in the repo's style.
+8.2 Validator (ast + banned calls/imports). Unapproved repos: stored as
+    generated, not executed.
+
+## Phase 9 — Sandbox (feat/sandbox)
+9.1 sandbox-image (ARM64 + x86); sandbox worker on its own queue.
+9.2 Egress proxy: Squid container with allowlist pypi.org and
+    files.pythonhosted.org:443 only; internal network
+    codesage_sandbox_egress; deny metadata, private ranges and host.
+9.3 Install container on the internal network only, via proxy,
+    `pip download --only-binary=:all:`; no secrets; limits.
+9.4 Test container: network none, limits, runsc in production; JUnit parse;
+    sandbox_executions.
+9.5 Repair once; classify kept / regression_candidate / discarded;
+    follow-up PR with kept tests for approved repos.
+9.6 Escape and egress suite: direct internet blocked, non-allowlisted host
+    via proxy blocked, 169.254.169.254 blocked, host blocked, fork bomb,
+    infinite loop, write outside tmp; pip download from PyPI works.
+
+## Phase 10 — Evals (feat/evals)
+10.1 15 seeded-bug PRs on codesage-playground + evals/cases.json.
+10.2 run_evals.py: precision, recall, line accuracy, FP per PR, test pass
+     rate, regression-candidate precision, latency p50/p95, cost per PR,
+     reasoning effort none vs low comparison.
+10.3 Baseline + one experiment (with vs without static analysis context).
+
+## Phase 11 — Dashboard (feat/dashboard)
+11.1 Pastel-peach light design system (tokens from CLAUDE.md) in Tailwind
+     config + shadcn theme. No dark mode, no violet or indigo.
+11.2 Landing, login, overview, repositories (with consent flow),
+     repository detail.
+11.3 Run detail: timeline, findings, generated tests, agent trace, usage.
+11.4 My usage. Admin: spend vs budgets with live reservations, quotas,
+     kill switches, model + reasoning effort, sandbox approvals, users,
+     audit log.
+
+## Phase 12 — Hardening (feat/hardening)
+12.1 Job retries, timeouts, stuck-run reaper, re-run button.
+12.2 GitHub 403/429 backoff; secondary rate limits.
+12.3 30-day purge of code-bearing fields; security review; coverage >= 80%.
+
+## Phase 13 — Deploy (feat/ship)
+13.1 Production Dockerfiles (multi-stage, non-root), compose prod profile.
+13.2 GitHub Actions: backend, frontend, arm64 buildx check.
+13.3 Oracle A1 VM (never the DocuMind host): Docker, gVisor, OS firewall
+     + VCN rules, DOCKER-USER egress rule for the sandbox subnet,
+     DuckDNS, Caddy, nightly backups.
+13.4 Production GitHub App public; webhooks + callback on the domain.
+13.5 Verification gate: escape + egress suite under runsc on the VM, then
+     enable the sandbox for approved demo repos only.
+
+## Phase 14 — Docs + demo (docs/readme)
+14.1 README (pitch, GIF, architecture, eval tables, security, privacy and
+     consent, demo vs SaaS, limits), docs/security.md, docs/privacy.md,
+     docs/runbook.md.
+14.2 2-minute demo video; resume links updated.
+
+## Timeline
+Day 1: Phases 0–1 · Day 2: Phases 2–3 · Day 3: Phases 4–5 ·
+Day 4: Phases 6–7 · Day 5: Phases 8–9 · Day 6: Phases 10–11 ·
+Day 7: Phases 12–14. About 7 days of 10–12 hours.

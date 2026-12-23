@@ -1,0 +1,13 @@
+.venv/
+__pycache__/
+*.pyc
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+node_modules/
+frontend/dist/
+sandbox-runs/
+backups/
+.DS_Store
