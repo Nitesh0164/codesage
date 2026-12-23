@@ -15,11 +15,13 @@ from fastapi import FastAPI
 from app import __version__
 from app.api.error_handlers import register_error_handlers
 from app.api.middleware import RequestContextMiddleware
-from app.api.routes import health
+from app.api.routes import health, webhooks
 from app.core.config import Settings, get_settings
-from app.core.database import create_engine
+from app.core.database import create_engine, create_session_factory
 from app.core.logging import configure_logging
 from app.core.redis_client import create_redis
+from app.github.app_auth import build_github_app_auth
+from app.jobs.queue import create_job_queue
 
 log = structlog.get_logger(__name__)
 
@@ -38,16 +40,27 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     # Neither call opens a connection yet. If PostgreSQL or Redis is down the
     # app still starts, and /ready reports it.
     app.state.engine = create_engine(settings)
+    app.state.session_factory = create_session_factory(app.state.engine)
     app.state.redis = create_redis(settings)
-    log.info(
-        "app_started",
-        version=__version__,
-        app_env=settings.app_env.value,
-        openai_live=settings.openai_live,
-    )
+    # The queue has its own Redis client (arq needs raw bytes, the client
+    # above decodes text). It connects on the first enqueue, not here.
+    app.state.job_queue = create_job_queue(settings)
     try:
+        # Loads the App's private key if GitHub is configured (None
+        # otherwise). A missing or invalid key stops the startup here, with
+        # a message that names the setting and nothing else. Inside the
+        # `try`, so the two clients above are still closed in that case.
+        app.state.github_app_auth = build_github_app_auth(settings, app.state.redis)
+        log.info(
+            "app_started",
+            version=__version__,
+            app_env=settings.app_env.value,
+            openai_live=settings.openai_live,
+            github_app_configured=app.state.github_app_auth is not None,
+        )
         yield
     finally:
+        await app.state.job_queue.aclose()
         await app.state.redis.aclose()
         await app.state.engine.dispose()
         log.info("app_stopped")
@@ -71,4 +84,6 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app.add_middleware(RequestContextMiddleware)
     register_error_handlers(app)
     app.include_router(health.router, prefix=API_V1_PREFIX)
+    # No version prefix: this URL is registered at GitHub and must not move.
+    app.include_router(webhooks.router)
     return app

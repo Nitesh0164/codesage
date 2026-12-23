@@ -164,9 +164,18 @@ def test_settings_are_immutable(make_settings: SettingsFactory) -> None:
         settings.openai_live = True  # type: ignore[misc]
 
 
-def test_docs_are_disabled_in_production(make_settings: SettingsFactory) -> None:
+def test_docs_are_disabled_in_production(
+    make_settings: SettingsFactory, app_key_file: Path
+) -> None:
+    production = make_settings(
+        app_env=Environment.PRODUCTION,
+        github_app_client_id="Iv23liTESTONLY",
+        github_app_private_key_path=app_key_file,
+        github_webhook_secret="w" * 32,
+    )
+
     assert make_settings(app_env="local").docs_enabled is True
-    assert make_settings(app_env=Environment.PRODUCTION).docs_enabled is False
+    assert production.docs_enabled is False
 
 
 # --- Secrets -----------------------------------------------------------------

@@ -5,7 +5,12 @@ connection; the first query does.
 """
 
 from sqlalchemy import URL, text
-from sqlalchemy.ext.asyncio import AsyncEngine, create_async_engine
+from sqlalchemy.ext.asyncio import (
+    AsyncEngine,
+    AsyncSession,
+    async_sessionmaker,
+    create_async_engine,
+)
 
 from app.core.config import Settings
 
@@ -31,6 +36,16 @@ def create_engine(settings: Settings) -> AsyncEngine:
         # Keep SQL parameter values out of error messages and logs.
         hide_parameters=True,
     )
+
+
+def create_session_factory(engine: AsyncEngine) -> async_sessionmaker[AsyncSession]:
+    """A factory for sessions: one session = one unit of work.
+
+    ``expire_on_commit=False``: objects stay readable after the commit. The
+    default would reload them on the next attribute access, which an async
+    session cannot do implicitly.
+    """
+    return async_sessionmaker(engine, expire_on_commit=False)
 
 
 async def ping_database(engine: AsyncEngine) -> None:

@@ -1,0 +1,77 @@
+"""Puts jobs into the Redis queue that the worker reads (arq).
+
+arq stores a job as one Redis value and its id in a sorted set. By default
+it serialises jobs with pickle. Unpickling runs code chosen by whoever wrote
+the bytes, so anyone able to write to Redis could run code in the worker.
+CodeSage uses JSON instead: data only.
+"""
+
+import json
+from typing import Any
+
+from arq.connections import ArqRedis, RedisSettings
+
+from app.core.config import Settings
+
+WEBHOOK_JOB_NAME = "process_github_webhook"
+RECOVERY_JOB_NAME = "recover_webhook_deliveries"
+
+_SOCKET_TIMEOUT_SECONDS = 2.0
+
+
+def serialize_job(data: dict[str, Any]) -> bytes:
+    return json.dumps(data, separators=(",", ":")).encode("utf-8")
+
+
+def deserialize_job(raw: bytes) -> dict[str, Any]:
+    data = json.loads(raw)
+    if not isinstance(data, dict):
+        raise ValueError("a job must be a JSON object")
+    return data
+
+
+def redis_settings_from(settings: Settings) -> RedisSettings:
+    """arq's own connection settings, built from ours (for the worker)."""
+    return RedisSettings(
+        host=settings.redis_host,
+        port=settings.redis_port,
+        password=settings.redis_password.get_secret_value(),
+    )
+
+
+class JobQueue:
+    def __init__(self, arq_redis: ArqRedis) -> None:
+        self._redis = arq_redis
+
+    async def enqueue_webhook(self, delivery_id: str) -> bool:
+        """Queue one delivery. False if a job for it is already waiting.
+
+        The job is a pointer and nothing more: everything about the
+        delivery lives in PostgreSQL. Losing the queue loses no delivery.
+        """
+        job = await self._redis.enqueue_job(
+            WEBHOOK_JOB_NAME,
+            delivery_id,
+            # arq refuses a second job with the same id while the first one
+            # is still queued or running.
+            _job_id=f"github-delivery:{delivery_id}",
+        )
+        return job is not None
+
+    async def aclose(self) -> None:
+        await self._redis.aclose()
+
+
+def create_job_queue(settings: Settings) -> JobQueue:
+    """Creating the queue opens no connection; the first enqueue does."""
+    return JobQueue(
+        ArqRedis(
+            host=settings.redis_host,
+            port=settings.redis_port,
+            password=settings.redis_password.get_secret_value(),
+            socket_connect_timeout=_SOCKET_TIMEOUT_SECONDS,
+            socket_timeout=_SOCKET_TIMEOUT_SECONDS,
+            job_serializer=serialize_job,
+            job_deserializer=deserialize_job,
+        )
+    )

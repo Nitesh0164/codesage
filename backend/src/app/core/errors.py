@@ -25,6 +25,24 @@ class AppError(Exception):
         super().__init__(self.message)
 
 
+class BadRequestError(AppError):
+    status_code = 400
+    code = "bad_request"
+    default_message = "The request is not valid."
+
+
+class UnauthorizedError(AppError):
+    status_code = 401
+    code = "unauthorized"
+    default_message = "Authentication failed."
+
+
+class PayloadTooLargeError(AppError):
+    status_code = 413
+    code = "payload_too_large"
+    default_message = "The request body is too large."
+
+
 class NotFoundError(AppError):
     status_code = 404
     code = "not_found"

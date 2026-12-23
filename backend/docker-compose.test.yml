@@ -1,7 +1,8 @@
-# CodeSage TEST database. Used by the automated tests only, locally and in CI.
+# CodeSage TEST services: a throwaway PostgreSQL and a throwaway Redis. Used
+# by the automated tests only, locally and in CI.
 #
-#     uv run poe test-up      start it and wait until it is healthy
-#     uv run poe test-down    remove it (all its data disappears)
+#     uv run poe test-up      start both and wait until they are healthy
+#     uv run poe test-down    remove both (all their data disappears)
 #
 # It is a separate Compose PROJECT (`codesage_test`), in a separate file, on
 # purpose:
@@ -9,13 +10,14 @@
 #     containers of the project `codesage`, and the other way round.
 #   - This file contains no Compose variable at all, so no value from any
 #     .env file can ever flow into it. It works on a machine without .env.
-#   - It mounts no volume. The data directory is a tmpfs (memory), so the
-#     development volume `codesage_postgres_data` cannot be attached, and
-#     every start begins with an empty database.
-#   - It has its own network and its own port (55433, development is 55432).
+#   - It mounts no volume. PostgreSQL's data directory is a tmpfs (memory)
+#     and Redis has persistence switched off, so no development volume can
+#     be attached, and every start begins empty.
+#   - It has its own network and its own ports: PostgreSQL 55433 (development
+#     is 55432) and Redis 56380 (development is 56379).
 #
 # The credentials below are DUMMY, TEST-ONLY VALUES. They are not secrets:
-# they protect an empty in-memory database that listens on 127.0.0.1 only.
+# they protect empty in-memory services that listen on 127.0.0.1 only.
 # Never reuse them anywhere else. Real passwords live in .env only.
 #
 # Rules enforced by backend/tests/test_compose_test_file.py.
@@ -72,6 +74,57 @@ services:
         limits:
           cpus: "0.50"
           memory: 256M
+    logging:
+      driver: json-file
+      options:
+        max-size: "5m"
+        max-file: "2"
+
+  redis-test:
+    # Same exact version as the development Redis.
+    image: redis:7.4.12-alpine
+    container_name: codesage_redis_test
+    restart: "no"
+    environment:
+      # redis-cli (the healthcheck) reads its password from this variable.
+      # DUMMY, TEST-ONLY VALUE - not a secret (see the header of this file).
+      REDISCLI_AUTH: codesage-dummy-test-only-redis-password-not-a-secret  # pragma: allowlist secret
+    # The development Redis keeps its password out of the command line. Here
+    # the value is a labelled dummy, so the simple form is acceptable, and
+    # this file stays free of variables.
+    #   --save "" and --appendonly no: nothing is ever written to disk.
+    #   --maxmemory 32mb: also the marker the test fixture checks before it
+    #   empties the database.
+    # DUMMY, TEST-ONLY VALUE - not a secret (see the header of this file).
+    command:
+      - redis-server
+      - --requirepass
+      - codesage-dummy-test-only-redis-password-not-a-secret  # pragma: allowlist secret
+      - --save
+      - ""
+      - --appendonly
+      - "no"
+      - --maxmemory
+      - 32mb
+      - --maxmemory-policy
+      - noeviction
+    ports:
+      - "127.0.0.1:56380:6379"
+    networks:
+      - default
+    healthcheck:
+      test: ["CMD-SHELL", "redis-cli ping | grep -q PONG"]
+      interval: 2s
+      timeout: 3s
+      retries: 20
+      start_period: 5s
+    security_opt:
+      - no-new-privileges:true
+    deploy:
+      resources:
+        limits:
+          cpus: "0.25"
+          memory: 64M
     logging:
       driver: json-file
       options:

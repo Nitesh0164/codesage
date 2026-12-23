@@ -1,11 +1,11 @@
-"""Guard tests for backend/docker-compose.test.yml (the TEST database).
+"""Guard tests for backend/docker-compose.test.yml (TEST database and Redis).
 
 Like the guards for the main Compose file, these read YAML as plain data;
 no Docker daemon is involved. They pin down the isolation promises:
 
-- the test database is a different Compose project, container, network and
-  port than the development stack, and shares nothing with it;
-- its data lives in memory only (tmpfs, no volume);
+- the test services are a different Compose project, with other containers,
+  network and ports than the development stack, and share nothing with it;
+- their data lives in memory only (tmpfs or no persistence, no volume);
 - the file contains no Compose variable, so no ``.env`` value can reach it;
 - its credentials are the labelled dummy values the tests use.
 """
@@ -26,6 +26,13 @@ from support.database import (
     TEST_DB_PORT,
     TEST_DB_USER,
 )
+from support.redis import (
+    DEV_REDIS_PORT,
+    TEST_REDIS_HOST,
+    TEST_REDIS_MAXMEMORY_BYTES,
+    TEST_REDIS_PASSWORD,
+    TEST_REDIS_PORT,
+)
 
 BACKEND_DIR = Path(__file__).resolve().parents[1]
 TEST_COMPOSE_FILE = BACKEND_DIR / "docker-compose.test.yml"
@@ -44,6 +51,8 @@ def _load(path: Path) -> dict[str, Any]:
 TEST_COMPOSE = _load(TEST_COMPOSE_FILE)
 MAIN_COMPOSE = _load(MAIN_COMPOSE_FILE)
 SERVICE: dict[str, Any] = TEST_COMPOSE["services"]["postgres-test"]
+REDIS: dict[str, Any] = TEST_COMPOSE["services"]["redis-test"]
+ALL_SERVICES: dict[str, dict[str, Any]] = TEST_COMPOSE["services"]
 POE_TASKS: dict[str, Any] = tomllib.loads(PYPROJECT_FILE.read_text(encoding="utf-8"))[
     "tool"
 ]["poe"]["tasks"]
@@ -66,9 +75,10 @@ def test_it_is_a_different_compose_project() -> None:
     assert TEST_COMPOSE["name"] != MAIN_COMPOSE["name"]
 
 
-def test_it_defines_only_the_test_database() -> None:
-    assert set(TEST_COMPOSE["services"]) == {"postgres-test"}
+def test_it_defines_only_the_two_test_services() -> None:
+    assert set(TEST_COMPOSE["services"]) == {"postgres-test", "redis-test"}
     assert SERVICE["container_name"] == "codesage_postgres_test"
+    assert REDIS["container_name"] == "codesage_redis_test"
 
 
 def test_names_do_not_collide_with_the_development_stack() -> None:
@@ -78,14 +88,18 @@ def test_names_do_not_collide_with_the_development_stack() -> None:
     main_networks = {network["name"] for network in MAIN_COMPOSE["networks"].values()}
     test_networks = {network["name"] for network in TEST_COMPOSE["networks"].values()}
 
-    assert SERVICE["container_name"] not in main_containers
+    for service in ALL_SERVICES.values():
+        assert service["container_name"] not in main_containers
+        assert service["container_name"].startswith("codesage_")
+        assert service["container_name"].endswith("_test")
     assert test_networks == {"codesage_test"}
     assert test_networks.isdisjoint(main_networks)
     assert not set(TEST_COMPOSE["services"]) & set(MAIN_COMPOSE["services"])
 
 
 def test_network_is_its_own_and_not_shared() -> None:
-    assert SERVICE["networks"] == ["default"]
+    for service in ALL_SERVICES.values():
+        assert service["networks"] == ["default"]
     for network in TEST_COMPOSE["networks"].values():
         # `external: true` would join a network another project created.
         assert "external" not in network
@@ -110,8 +124,9 @@ def test_it_has_no_volume_at_all() -> None:
     # No named volume, no host folder, no Docker socket: nothing from the
     # machine, and above all not the development data volume, can be mounted.
     assert "volumes" not in TEST_COMPOSE
-    assert "volumes" not in SERVICE
-    assert "volumes_from" not in SERVICE
+    for service in ALL_SERVICES.values():
+        assert "volumes" not in service
+        assert "volumes_from" not in service
 
 
 def test_data_directory_is_a_size_limited_tmpfs() -> None:
@@ -187,6 +202,97 @@ def test_healthcheck_needs_no_password() -> None:
     assert kind == "CMD-SHELL"
     assert command.startswith("pg_isready -q -h 127.0.0.1")
     assert TEST_DB_PASSWORD not in command
+
+
+# --- The test Redis ------------------------------------------------------------
+
+
+def _redis_options() -> dict[str, str]:
+    """`redis-server --name value ...` as a dictionary."""
+    command = REDIS["command"]
+    assert command[0] == "redis-server"
+    arguments = command[1:]
+    assert len(arguments) % 2 == 0
+    return dict(zip(arguments[0::2], arguments[1::2], strict=True))
+
+
+def test_redis_publishes_only_the_test_port_on_loopback() -> None:
+    assert REDIS["ports"] == [f"{TEST_REDIS_HOST}:{TEST_REDIS_PORT}:6379"]
+
+    main_ports = " ".join(
+        port
+        for service in MAIN_COMPOSE["services"].values()
+        for port in service.get("ports", [])
+    )
+    assert str(DEV_REDIS_PORT) in main_ports
+    assert str(TEST_REDIS_PORT) not in main_ports
+    assert TEST_REDIS_PORT != DEV_REDIS_PORT
+
+
+def test_redis_never_writes_to_disk() -> None:
+    options = _redis_options()
+
+    # No snapshots and no append-only file: nothing survives a restart.
+    assert options["--save"] == ""
+    assert options["--appendonly"] == "no"
+    assert "tmpfs" not in REDIS
+
+
+def test_redis_memory_marker_matches_the_fixture_guard() -> None:
+    options = _redis_options()
+
+    # The fixture empties Redis only if the server reports exactly this
+    # limit; the development Redis has a different one.
+    megabytes = re.fullmatch(r"(\d+)mb", options["--maxmemory"])
+    assert megabytes is not None
+    assert int(megabytes.group(1)) * 1024 * 1024 == TEST_REDIS_MAXMEMORY_BYTES
+    assert options["--maxmemory-policy"] == "noeviction"
+    main_redis = str(MAIN_COMPOSE["services"]["redis"])
+    assert f"maxmemory {megabytes.group(1)}mb" not in main_redis
+
+
+def test_redis_credentials_are_the_labelled_dummy_values() -> None:
+    assert _redis_options()["--requirepass"] == TEST_REDIS_PASSWORD
+    assert REDIS["environment"] == {"REDISCLI_AUTH": TEST_REDIS_PASSWORD}
+    for word in ("dummy", "test-only", "not-a-secret"):
+        assert word in TEST_REDIS_PASSWORD
+    assert len(TEST_REDIS_PASSWORD) >= 32
+    assert TEST_REDIS_PASSWORD != TEST_DB_PASSWORD
+    # Each of the three places the dummy appears carries the label nearby.
+    assert TEST_COMPOSE_TEXT.count("DUMMY, TEST-ONLY") >= 3
+
+
+def test_redis_dummy_password_appears_nowhere_in_the_development_stack() -> None:
+    assert TEST_REDIS_PASSWORD not in MAIN_COMPOSE_FILE.read_text(encoding="utf-8")
+    env_example = (BACKEND_DIR.parent / ".env.example").read_text(encoding="utf-8")
+    assert TEST_REDIS_PASSWORD not in env_example
+
+
+def test_redis_image_is_the_pinned_development_image() -> None:
+    assert REDIS["image"] == MAIN_COMPOSE["services"]["redis"]["image"]
+    assert re.fullmatch(r"redis:\d+\.\d+\.\d+-alpine", REDIS["image"])
+
+
+def test_redis_is_limited_and_unprivileged() -> None:
+    limits = REDIS["deploy"]["resources"]["limits"]
+
+    assert limits["memory"] == "64M"
+    assert float(limits["cpus"]) <= 0.25
+    # Redis may use 32 MB; the container limit leaves room above that.
+    assert TEST_REDIS_MAXMEMORY_BYTES < 64 * 1024 * 1024
+    assert "no-new-privileges:true" in REDIS["security_opt"]
+    for option in ("privileged", "network_mode", "pid", "ipc", "cap_add"):
+        assert option not in REDIS
+    assert REDIS["restart"] == "no"
+    assert REDIS["logging"]["options"]["max-size"]
+
+
+def test_redis_healthcheck_does_not_contain_the_password() -> None:
+    kind, command = REDIS["healthcheck"]["test"]
+
+    assert kind == "CMD-SHELL"
+    assert command == "redis-cli ping | grep -q PONG"
+    assert TEST_REDIS_PASSWORD not in command
 
 
 # --- poe tasks ---------------------------------------------------------------

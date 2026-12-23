@@ -35,11 +35,12 @@ backup only with my approval.
   volume and network names (all prefixed `codesage_`), and its own ports:
     PostgreSQL 55432 · Redis 56379 · API 8100 · Frontend 5174
   If the Phase 0.1 pre-flight check shows any of these in use, stop and ask.
-- Automated tests use a separate throwaway PostgreSQL on port 55433: Compose
-  project `codesage_test` (`backend/docker-compose.test.yml`), container
-  `codesage_postgres_test`, data in memory only, no volume, dummy test-only
-  credentials. Tests never connect to the development database (55432),
-  never read `.env`, and never touch DocuMind.
+- Automated tests use a separate throwaway PostgreSQL on port 55433 and a
+  separate throwaway Redis on port 56380: Compose project `codesage_test`
+  (`backend/docker-compose.test.yml`), containers `codesage_postgres_test`
+  and `codesage_redis_test`, data in memory only, no volume, dummy test-only
+  credentials. Tests never connect to the development database (55432) or
+  the development Redis (56379), never read `.env`, and never touch DocuMind.
 - Every Compose service has memory and CPU limits so CodeSage cannot starve
   DocuMind. Never run `docker system prune`, `docker volume prune` or any
   command that removes containers, images or volumes you did not create.

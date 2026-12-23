@@ -1,0 +1,335 @@
+"""Keeps `installations` and `repositories` in step with GitHub.
+
+GitHub tells us through webhooks when the App is installed, suspended or
+uninstalled and when repositories are added or removed. Each method below
+handles one kind of event, inside the transaction it is given:
+
+    1. validate the payload (wrong shape -> nothing is stored)
+    2. lock the installation's row and apply the event
+    3. drop the installation's cached GitHub tokens when the event changed
+       what those tokens may do
+
+The caller (``app.services.webhook_processing``) owns the transaction and
+commits it together with the "processed" mark of the delivery. If anything
+here fails, including step 3, nothing of the event is stored and the
+delivery is tried again.
+
+Three rules make this safe against duplicates, late and reordered events:
+
+- Uninstalled is final. No later event revives an uninstalled row.
+- Every change carries a clock (see ``app.repositories.installations``).
+  A change that is not newer than what is stored is "stale" and ignored, so
+  running the same event twice changes nothing the second time.
+- An event never switches ``reviews_enabled`` or ``sandbox_approved`` on.
+"""
+
+from datetime import datetime
+from enum import StrEnum
+from typing import Any, TypeVar
+
+import structlog
+from pydantic import BaseModel, ValidationError
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from app.core.clock import Clock, utc_now
+from app.github.token_cache import InstallationTokenCache
+from app.github.webhook_events import WebhookEnvelope
+from app.github.webhook_payloads import (
+    AuthorizationEvent,
+    InstallationData,
+    InstallationEvent,
+    InstallationRepositoriesEvent,
+    RepositoryData,
+)
+from app.models import Installation
+from app.repositories.context import SystemContext
+from app.repositories.installations import (
+    EventClock,
+    InstallationSnapshot,
+    RepositorySnapshot,
+    apply_repository_access,
+    lock_installation,
+    remove_all_repositories,
+)
+
+log = structlog.get_logger(__name__)
+
+WEBHOOK = SystemContext("github_webhook")
+
+INSTALLATION_ACTIONS = frozenset(
+    {"created", "deleted", "suspend", "unsuspend", "new_permissions_accepted"}
+)
+REPOSITORY_ACTIONS = frozenset({"added", "removed"})
+AUTHORIZATION_ACTIONS = frozenset({"revoked"})
+
+# After these, a token issued earlier is dead at GitHub (uninstalled,
+# suspended) or was issued with permissions that have changed.
+TOKEN_INVALIDATING_ACTIONS = frozenset(
+    {"deleted", "suspend", "new_permissions_accepted"}
+)
+
+_Model = TypeVar("_Model", bound=BaseModel)
+
+
+class SyncResult(StrEnum):
+    APPLIED = "applied"
+    # Not newer than what is stored (a duplicate or a late event).
+    STALE = "stale"
+    # The installation was uninstalled earlier; that is final.
+    UNINSTALLED = "uninstalled"
+    IGNORED_ACTION = "ignored_action"
+    INVALID_PAYLOAD = "invalid_payload"
+    # Nothing to store yet, the event was only noted in the log.
+    RECORDED = "recorded"
+
+
+class InstallationSyncService:
+    def __init__(
+        self, token_cache: InstallationTokenCache, clock: Clock = utc_now
+    ) -> None:
+        self._tokens = token_cache
+        self._clock = clock
+
+    async def on_installation(
+        self, session: AsyncSession, envelope: WebhookEnvelope, payload: dict[str, Any]
+    ) -> SyncResult:
+        action = envelope.action
+        if action not in INSTALLATION_ACTIONS:
+            return _ignored(envelope)
+        event = _validate(InstallationEvent, payload, envelope)
+        if event is None:
+            return SyncResult.INVALID_PAYLOAD
+        data = event.installation
+        clock = EventClock(data.updated_at, envelope.received_at)
+        now = self._clock()
+        changed = 0
+
+        row, created = await lock_installation(session, WEBHOOK, _snapshot(data))
+        if row.uninstalled_at is not None:
+            # Final. Not even a newer "created" changes it: GitHub gives a
+            # re-installation a new id, so this one never comes back.
+            result = SyncResult.STALE if action == "deleted" else SyncResult.UNINSTALLED
+        elif action == "deleted":
+            row.uninstalled_at = now
+            changed = await remove_all_repositories(session, WEBHOOK, row, now)
+            result = SyncResult.APPLIED
+        else:
+            _refresh_account(row, data)
+            if action == "created":
+                changed = await apply_repository_access(
+                    session,
+                    WEBHOOK,
+                    row,
+                    _repositories(event.repositories),
+                    granted=True,
+                    clock=clock,
+                    now=now,
+                )
+                result = SyncResult.APPLIED if created or changed else SyncResult.STALE
+            elif action == "suspend":
+                result = _suspend(row, data, clock, now)
+            elif action == "unsuspend":
+                result = _unsuspend(row, clock)
+            else:  # new_permissions_accepted
+                result = SyncResult.APPLIED
+
+        dropped = (
+            await self._drop_tokens(session, data.id)
+            if action in TOKEN_INVALIDATING_ACTIONS
+            else None
+        )
+        _log_result(envelope, result, changed, dropped)
+        return result
+
+    async def on_installation_repositories(
+        self, session: AsyncSession, envelope: WebhookEnvelope, payload: dict[str, Any]
+    ) -> SyncResult:
+        if envelope.action not in REPOSITORY_ACTIONS:
+            return _ignored(envelope)
+        event = _validate(InstallationRepositoriesEvent, payload, envelope)
+        if event is None:
+            return SyncResult.INVALID_PAYLOAD
+        data = event.installation
+        clock = EventClock(data.updated_at, envelope.received_at)
+        now = self._clock()
+        changed = 0
+
+        row, _ = await lock_installation(session, WEBHOOK, _snapshot(data))
+        if row.uninstalled_at is not None:
+            result = SyncResult.UNINSTALLED
+        else:
+            _refresh_account(row, data)
+            # Both lists are applied whatever the action says; the removals
+            # come last, so if a repository were in both lists it would end
+            # up removed.
+            for items, granted in (
+                (event.repositories_added, True),
+                (event.repositories_removed, False),
+            ):
+                changed += await apply_repository_access(
+                    session,
+                    WEBHOOK,
+                    row,
+                    _repositories(items),
+                    granted=granted,
+                    clock=clock,
+                    now=now,
+                )
+            result = SyncResult.APPLIED if changed else SyncResult.STALE
+
+        # The set of repositories changed: a token issued for specific
+        # repositories may name one that is gone.
+        dropped = await self._drop_tokens(session, data.id)
+        _log_result(envelope, result, changed, dropped)
+        return result
+
+    async def _drop_tokens(self, session: AsyncSession, installation_id: int) -> int:
+        """Forget the installation's cached tokens, inside the transaction.
+
+        For duplicates and stale events too: dropping a cache entry is
+        always safe, the next caller simply asks GitHub for a new token.
+
+        Dropping BEFORE the commit means the cache and the database cannot
+        drift apart: if the cache cannot be reached, this raises, the whole
+        event is rolled back and the delivery is tried again. Dropping a
+        moment early does no harm, because GitHub has already made the
+        change itself and refuses or narrows tokens accordingly.
+        """
+        # Send the pending changes to the database first, so that an error
+        # there surfaces before the cache is touched.
+        await session.flush()
+        return await self._tokens.delete_installation(installation_id)
+
+    async def on_authorization(
+        self, session: AsyncSession, envelope: WebhookEnvelope, payload: dict[str, Any]
+    ) -> SyncResult:
+        """A user revoked their own authorization of the App.
+
+        There are no users or sessions yet (Phase 2), so there is nothing to
+        delete. The event is noted; Phase 2.3 ends the user's sessions here.
+        """
+        if envelope.action not in AUTHORIZATION_ACTIONS:
+            return _ignored(envelope)
+        event = _validate(AuthorizationEvent, payload, envelope)
+        if event is None:
+            return SyncResult.INVALID_PAYLOAD
+        log.info(
+            "github_authorization_revoked",
+            delivery_id=envelope.delivery_id,
+            sender_id=event.sender.id,
+        )
+        return SyncResult.RECORDED
+
+
+def _snapshot(data: InstallationData) -> InstallationSnapshot:
+    return InstallationSnapshot(
+        github_installation_id=data.id,
+        account_id=data.account.id,
+        account_login=data.account.login,
+        account_type=data.account.type,
+        repository_selection=data.repository_selection,
+        github_updated_at=data.updated_at,
+    )
+
+
+def _repositories(items: tuple[RepositoryData, ...]) -> list[RepositorySnapshot]:
+    return [
+        RepositorySnapshot(
+            github_repository_id=item.id, full_name=item.full_name, private=item.private
+        )
+        for item in items
+    ]
+
+
+def _refresh_account(row: Installation, data: InstallationData) -> None:
+    """Take over account name and repository selection, unless older."""
+    if data.updated_at < row.github_updated_at:
+        return
+    row.account_id = data.account.id
+    row.account_login = data.account.login
+    row.account_type = data.account.type
+    row.repository_selection = data.repository_selection
+    row.github_updated_at = data.updated_at
+
+
+def _suspension_clock(row: Installation) -> EventClock | None:
+    if row.suspension_github_at is None or row.suspension_received_at is None:
+        return None
+    return EventClock(row.suspension_github_at, row.suspension_received_at)
+
+
+def _set_suspension_clock(row: Installation, clock: EventClock) -> None:
+    row.suspension_github_at = clock.github_at
+    row.suspension_received_at = clock.received_at
+
+
+def _suspend(
+    row: Installation, data: InstallationData, clock: EventClock, now: datetime
+) -> SyncResult:
+    stored = _suspension_clock(row)
+    if stored is not None and (
+        clock < stored or (clock == stored and row.suspended_at is not None)
+    ):
+        return SyncResult.STALE
+    # Taking access away wins a tie: an equal clock still suspends.
+    row.suspended_at = data.suspended_at or now
+    _set_suspension_clock(row, clock)
+    return SyncResult.APPLIED
+
+
+def _unsuspend(row: Installation, clock: EventClock) -> SyncResult:
+    stored = _suspension_clock(row)
+    # Giving access back needs a strictly newer clock.
+    if stored is not None and clock <= stored:
+        return SyncResult.STALE
+    row.suspended_at = None
+    # Remembered even if the row was not suspended, so that an older
+    # "suspend" arriving later is recognised as stale.
+    _set_suspension_clock(row, clock)
+    return SyncResult.APPLIED
+
+
+def _validate(
+    model: type[_Model], payload: dict[str, Any], envelope: WebhookEnvelope
+) -> _Model | None:
+    try:
+        return model.model_validate(payload)
+    except ValidationError as exc:
+        # Field names only, e.g. "installation.updated_at". Never values.
+        errors = exc.errors(include_input=False, include_url=False)
+        names = sorted({".".join(str(part) for part in e["loc"]) for e in errors})
+        log.warning(
+            "webhook_payload_invalid",
+            delivery_id=envelope.delivery_id,
+            github_event=envelope.event,
+            action=envelope.action,
+            error_count=exc.error_count(),
+            invalid_fields=names[:10],
+        )
+        return None
+
+
+def _ignored(envelope: WebhookEnvelope) -> SyncResult:
+    log.info(
+        "webhook_action_ignored",
+        delivery_id=envelope.delivery_id,
+        github_event=envelope.event,
+        action=envelope.action,
+    )
+    return SyncResult.IGNORED_ACTION
+
+
+def _log_result(
+    envelope: WebhookEnvelope, result: SyncResult, changed: int, dropped: int | None
+) -> None:
+    # Ids, names of events and counts. No account or repository names.
+    log.info(
+        "installation_sync",
+        delivery_id=envelope.delivery_id,
+        github_event=envelope.event,
+        action=envelope.action,
+        installation_id=envelope.installation_id,
+        result=result.value,
+        repositories_changed=changed,
+        cache_entries_dropped=dropped,
+    )
