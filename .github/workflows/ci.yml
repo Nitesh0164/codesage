@@ -1,0 +1,142 @@
+# Continuous integration: the same checks as on a developer machine, run by
+# GitHub on every pull request and on every push to main.
+#
+# Security rules (enforced by backend/tests/test_ci_workflow.py):
+#   - The workflow token can only READ the repository.
+#   - Every action is pinned to a full commit SHA. A tag such as `v7` can be
+#     moved to different code by whoever controls the action; a SHA cannot.
+#   - No secret is used anywhere, so a pull request from a fork has nothing
+#     to steal. No OpenAI variable is set: OPENAI_LIVE keeps its default
+#     (false) and no test can reach the real API.
+#   - There is no .env in CI. Tests use labelled dummy values only.
+#   - Only standard GitHub-hosted runners, which are free for public
+#     repositories. No larger (paid) runner, no self-hosted runner.
+
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+# A new push to the same branch cancels the run that is still in progress.
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  # File hygiene and secret detection over every tracked file. The lint and
+  # type hooks are skipped here because the next two jobs run them anyway.
+  hygiene:
+    name: Hygiene and secret scan
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    env:
+      SKIP: ruff-check,ruff-format,mypy,frontend-lint,frontend-typecheck
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version: "0.13.14"
+          enable-cache: true
+          cache-dependency-glob: backend/uv.lock
+      - name: Install backend tools
+        working-directory: backend
+        run: uv sync --locked
+      - name: Run pre-commit hooks on all files
+        working-directory: backend
+        run: uv run pre-commit run --all-files --show-diff-on-failure
+
+  backend:
+    name: Backend (lint, types, tests, coverage)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version: "0.13.14"
+          enable-cache: true
+          cache-dependency-glob: backend/uv.lock
+      # --locked: fail if uv.lock is out of date instead of silently
+      # resolving different versions than the ones that were tested locally.
+      - name: Install dependencies
+        working-directory: backend
+        run: uv sync --locked
+      - name: Lint, format check and mypy
+        working-directory: backend
+        run: uv run poe lint
+      # The same throwaway PostgreSQL as on a developer machine, from the
+      # same file (backend/docker-compose.test.yml): tmpfs, dummy password.
+      - name: Start the test database
+        working-directory: backend
+        run: uv run poe test-up
+      - name: Tests with coverage gate
+        working-directory: backend
+        run: uv run poe test-cov
+      - name: Remove the test database
+        if: always()
+        working-directory: backend
+        run: uv run poe test-down
+
+  frontend:
+    name: Frontend (lint, types, tests, build)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "24"
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+      # `npm ci` installs exactly what package-lock.json lists and fails if
+      # the lockfile and package.json disagree.
+      - name: Install dependencies
+        working-directory: frontend
+        run: npm ci
+      - name: ESLint
+        working-directory: frontend
+        run: npm run lint
+      - name: Tests
+        working-directory: frontend
+        run: npm test
+      - name: Type check and production build
+        working-directory: frontend
+        run: npm run build
+
+  # Production runs on ARM64 (Oracle A1). This job builds the backend image
+  # on a real ARM64 machine, so a dependency without an ARM64 build is found
+  # on the day it is added, not on deployment day. The Dockerfile's last RUN
+  # step imports the application, so a successful build is the check.
+  arm64-build:
+    name: Backend image builds on linux/arm64
+    # Standard ARM64 runners are free for PUBLIC repositories only. If this
+    # repository is ever made private, the job is skipped instead of billed.
+    if: ${{ !github.event.repository.private }}
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # Built and loaded into the runner's local Docker only. Nothing is
+      # pushed to a registry and no registry login happens.
+      - name: Build the image for linux/arm64
+        run: docker buildx build --platform linux/arm64 --load --tag codesage_backend:ci backend
+      - name: Confirm the image is ARM64 and runs as a non-root user
+        run: |
+          docker run --rm codesage_backend:ci python -c "import platform, os; assert platform.machine() == 'aarch64', platform.machine(); assert os.getuid() != 0; print('ok', platform.machine(), os.getuid())"

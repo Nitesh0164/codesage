@@ -1,13 +1,35 @@
-.venv/
-__pycache__/
-*.pyc
+# --- Secrets: never commit ---
 .env
 .env.*
 !.env.example
 *.pem
 *.key
+id_rsa*
+
+# --- Python ---
+.venv/
+__pycache__/
+*.pyc
+.ruff_cache/
+.mypy_cache/
+.pytest_cache/
+.coverage
+.coverage.*
+htmlcov/
+coverage.xml
+backend/dist/
+
+# --- Frontend ---
 node_modules/
 frontend/dist/
+frontend/coverage/
+*.tsbuildinfo
+
+# --- Runtime data ---
 sandbox-runs/
 backups/
+
+# --- OS and editor ---
 .DS_Store
+Thumbs.db
+.claude/settings.local.json

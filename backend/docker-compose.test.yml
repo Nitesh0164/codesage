@@ -1,0 +1,83 @@
+# CodeSage TEST database. Used by the automated tests only, locally and in CI.
+#
+#     uv run poe test-up      start it and wait until it is healthy
+#     uv run poe test-down    remove it (all its data disappears)
+#
+# It is a separate Compose PROJECT (`codesage_test`), in a separate file, on
+# purpose:
+#   - Commands on this project cannot start, stop or remove the development
+#     containers of the project `codesage`, and the other way round.
+#   - This file contains no Compose variable at all, so no value from any
+#     .env file can ever flow into it. It works on a machine without .env.
+#   - It mounts no volume. The data directory is a tmpfs (memory), so the
+#     development volume `codesage_postgres_data` cannot be attached, and
+#     every start begins with an empty database.
+#   - It has its own network and its own port (55433, development is 55432).
+#
+# The credentials below are DUMMY, TEST-ONLY VALUES. They are not secrets:
+# they protect an empty in-memory database that listens on 127.0.0.1 only.
+# Never reuse them anywhere else. Real passwords live in .env only.
+#
+# Rules enforced by backend/tests/test_compose_test_file.py.
+
+name: codesage_test
+
+services:
+  postgres-test:
+    # Same exact version as the development database, so tests exercise the
+    # PostgreSQL version that really runs. (Never the floating `16-alpine`.)
+    image: postgres:16.16-alpine
+    container_name: codesage_postgres_test
+    restart: "no"
+    environment:
+      POSTGRES_USER: codesage_test
+      POSTGRES_DB: codesage_test
+      # DUMMY, TEST-ONLY VALUE - not a secret (see the header of this file).
+      POSTGRES_PASSWORD: codesage-dummy-test-only-password-not-a-secret  # pragma: allowlist secret
+    # Durability switched off: a test database may lose everything on a
+    # crash, and skipping the disk flushes makes the tests faster. The small
+    # memory settings keep the tmpfs and the server inside the limit below.
+    command:
+      - postgres
+      - -c
+      - fsync=off
+      - -c
+      - synchronous_commit=off
+      - -c
+      - full_page_writes=off
+      - -c
+      - shared_buffers=64MB
+      - -c
+      - min_wal_size=32MB
+      - -c
+      - max_wal_size=64MB
+    ports:
+      - "127.0.0.1:55433:5432"
+    # Memory-backed data directory: nothing is written to disk, nothing
+    # survives `test-down`. tmpfs pages count toward the memory limit.
+    tmpfs:
+      - /var/lib/postgresql/data:size=160m
+    networks:
+      - default
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -q -h 127.0.0.1 -U codesage_test -d codesage_test"]
+      interval: 2s
+      timeout: 3s
+      retries: 20
+      start_period: 10s
+    security_opt:
+      - no-new-privileges:true
+    deploy:
+      resources:
+        limits:
+          cpus: "0.50"
+          memory: 256M
+    logging:
+      driver: json-file
+      options:
+        max-size: "5m"
+        max-file: "2"
+
+networks:
+  default:
+    name: codesage_test

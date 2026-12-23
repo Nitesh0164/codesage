@@ -1,0 +1,13 @@
+# Allowlist: ignore everything, then let in exactly what the image needs.
+# A deny-list would have to name every file that must stay out; with an
+# allowlist a new .env, key file or test folder is excluded automatically.
+*
+
+!pyproject.toml
+!uv.lock
+!README.md
+!src/
+
+# Inside src/: no compiled leftovers from the host.
+**/__pycache__/
+**/*.pyc

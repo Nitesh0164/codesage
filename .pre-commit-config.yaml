@@ -1,0 +1,101 @@
+# Checks that run on `git commit`, before the commit is created.
+#
+# Install once per clone (writes .git/hooks/pre-commit):
+#     Set-Location backend; uv run poe hooks-install
+# Run everything by hand:
+#     uv run poe hooks
+#
+# Two kinds of hooks:
+#   - `repo: https://...`  downloaded by pre-commit, pinned to an exact tag.
+#   - `repo: local`        tools this project already installs. They run
+#     through `uv run --locked`, so the hook uses exactly the versions in
+#     backend/uv.lock: the same ruff and mypy as `poe lint` and CI.
+#
+# Tests are deliberately NOT a hook: slow hooks get bypassed with
+# `--no-verify`. Tests run in CI (.github/workflows/ci.yml).
+#
+# Rules enforced by backend/tests/test_precommit_config.py.
+
+minimum_pre_commit_version: "4.0.0"
+default_install_hook_types: [pre-commit]
+default_stages: [pre-commit]
+
+repos:
+  # --- Secrets: first, so nothing else runs on a file that must not exist ----
+  - repo: local
+    hooks:
+      # `language: fail` = the hook fails as soon as one staged file matches.
+      # .gitignore already hides these files; this also stops `git add -f`.
+      - id: forbid-secret-files
+        name: forbid .env, key and certificate files
+        language: fail
+        entry: "This file must never be committed (see CLAUDE.md, 'Never'). Unstage it: git restore --staged <file>"
+        files: '(^|/)\.env(\..*)?$|\.(pem|key|p12|pfx)$|(^|/)id_(rsa|dsa|ecdsa|ed25519)'
+        exclude: '(^|/)\.env\.example$'
+
+      # Looks for things that LOOK like secrets (API keys, passwords, private
+      # keys, high-entropy strings) in the staged files. A finding that is
+      # not listed in .secrets.baseline fails the commit. `--project` keeps
+      # the working directory at the repo root, where the file names resolve.
+      - id: detect-secrets
+        name: detect-secrets
+        language: system
+        entry: uv run --locked --project backend detect-secrets-hook --baseline .secrets.baseline
+        # Lockfiles are full of package hashes, which look like secrets.
+        exclude: '(^|/)(uv\.lock|package-lock\.json)$|^\.secrets\.baseline$'
+
+  # --- File hygiene ------------------------------------------------------------
+  - repo: https://github.com/pre-commit/pre-commit-hooks
+    rev: v6.0.0
+    hooks:
+      - id: detect-private-key
+      - id: check-merge-conflict
+      - id: check-case-conflict
+      - id: check-added-large-files
+        args: ["--maxkb=500"]
+      - id: check-yaml
+      - id: check-toml
+      - id: end-of-file-fixer
+      - id: trailing-whitespace
+        # Two trailing spaces are a line break in Markdown: keep them there.
+        args: ["--markdown-linebreak-ext=md"]
+      - id: mixed-line-ending
+        args: ["--fix=lf"]
+
+  # --- Backend: the same three checks as `uv run poe lint` -------------------
+  - repo: local
+    hooks:
+      - id: ruff-check
+        name: ruff check
+        language: system
+        entry: uv run --locked --directory backend ruff check .
+        files: ^backend/
+        pass_filenames: false
+      - id: ruff-format
+        name: ruff format --check
+        language: system
+        entry: uv run --locked --directory backend ruff format --check .
+        files: ^backend/
+        pass_filenames: false
+      - id: mypy
+        name: mypy --strict
+        language: system
+        entry: uv run --locked --directory backend mypy
+        files: ^backend/
+        pass_filenames: false
+
+  # --- Frontend: only when a frontend file is staged ---------------------------
+  - repo: local
+    hooks:
+      - id: frontend-lint
+        name: eslint
+        language: system
+        entry: npm --prefix frontend run lint
+        files: ^frontend/
+        pass_filenames: false
+      - id: frontend-typecheck
+        name: tsc
+        language: system
+        entry: npm --prefix frontend run typecheck
+        files: ^frontend/
+        pass_filenames: false

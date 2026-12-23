@@ -1,0 +1,179 @@
+[project]
+name = "codesage-backend"
+version = "0.1.0"
+description = "CodeSage backend: GitHub App that reviews pull requests with static analysis and an LLM agent."
+readme = "README.md"
+# Exactly Python 3.11: the same minor version runs locally, in CI and in the
+# production image, so "works on my machine" cannot come from the interpreter.
+requires-python = ">=3.11,<3.12"
+# Runtime dependencies are added by the step that first uses them.
+# Nothing is installed "just in case".
+dependencies = [
+    "asyncpg>=0.32.0",
+    "fastapi>=0.168.4",
+    "pydantic-settings>=2.16.4",
+    "redis>=8.2.1",
+    "sqlalchemy[asyncio]>=2.1.10",
+    "structlog>=26.1.0",
+    "uvicorn>=0.58.0",
+]
+
+# The build backend turns src/app into an installable package, so `import app`
+# works from tests and tools without path hacks. uv_build ships with uv.
+[build-system]
+requires = ["uv_build>=0.13.14,<0.14.0"]
+build-backend = "uv_build"
+
+[tool.uv.build-backend]
+# The distribution is called codesage-backend, but the import name is `app`
+# (CLAUDE.md refers to app/llm/, app/api/ and so on).
+module-name = "app"
+module-root = "src"
+
+# --- ruff: linter and formatter ---------------------------------------------
+[tool.ruff]
+target-version = "py311"
+line-length = 88
+src = ["src", "tests"]
+
+[tool.ruff.lint]
+select = [
+    "E",   # pycodestyle errors
+    "W",   # pycodestyle warnings
+    "F",   # pyflakes: unused imports, undefined names
+    "I",   # isort: import order
+    "B",   # bugbear: likely bugs
+    "UP",  # pyupgrade: use modern Python 3.11 syntax
+    "SIM", # simplify: needlessly complex code
+    "S",   # bandit rules: common security mistakes in OUR code
+]
+
+[tool.ruff.lint.per-file-ignores]
+# pytest tests are written with plain `assert`; S101 forbids assert elsewhere.
+# S105/S106 flag hardcoded credentials; tests use obvious dummy values.
+"tests/**" = ["S101", "S105", "S106"]
+
+# --- mypy: static type checker ----------------------------------------------
+[tool.mypy]
+python_version = "3.11"
+strict = true
+files = ["src", "tests"]
+warn_unreachable = true
+# Teaches mypy how pydantic models are built, e.g. that Settings() may be
+# called without arguments because the values come from the environment.
+plugins = ["pydantic.mypy"]
+
+# --- pytest -------------------------------------------------------------------
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-ra --strict-markers --strict-config --import-mode=importlib"
+# pytest-asyncio: run `async def` tests and fixtures without a marker on each.
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
+# Lets tests write `from support.database import ...` (tests/support/).
+pythonpath = ["tests"]
+markers = [
+    "integration: needs a real Docker daemon; never part of the unit test run",
+    "db: needs the throwaway test database (uv run poe test-up); added automatically to every test that uses db_engine or db_session",
+]
+
+# --- coverage: which lines of src/app did the tests execute? -----------------
+[tool.coverage.run]
+# Measure our package only, not the tests and not third-party code.
+source_pkgs = ["app"]
+# Branch coverage: an `if` counts as covered only when BOTH outcomes ran.
+branch = true
+
+[tool.coverage.report]
+# The gate. `poe test-cov` fails below this. Raising it is fine; lowering it
+# needs a reason in the commit message.
+fail_under = 80
+show_missing = true
+precision = 2
+
+# --- poe: task runner (replaces a Makefile, works in PowerShell) -------------
+[tool.poe.tasks.lint]
+help = "Lint, check formatting and type-check. Changes no files."
+sequence = [
+    { cmd = "ruff check ." },
+    { cmd = "ruff format --check ." },
+    { cmd = "mypy" },
+]
+
+[tool.poe.tasks.fmt]
+help = "Apply safe lint fixes and format the code."
+sequence = [
+    { cmd = "ruff check --fix ." },
+    { cmd = "ruff format ." },
+]
+
+[tool.poe.tasks.test]
+help = "Run all tests. The database tests need `poe test-up` first."
+cmd = "pytest"
+
+[tool.poe.tasks.test-unit]
+help = "Run only the tests that need no database."
+cmd = "pytest -m 'not db'"
+
+[tool.poe.tasks.test-cov]
+help = "Run all tests and measure coverage. Fails below the gate (80%)."
+cmd = "pytest --cov --cov-report=term-missing --cov-report=xml"
+
+# The TEST database is its own Compose project (codesage_test) in its own
+# file, which contains no variables: these two tasks never read .env and can
+# never touch the development containers.
+[tool.poe.tasks.test-up]
+help = "Start the throwaway test database (127.0.0.1:55433) and wait until healthy."
+cmd = "docker compose --file docker-compose.test.yml up --detach --wait"
+
+[tool.poe.tasks.test-down]
+help = "Remove the test database container and its network. Its data is in memory and disappears."
+cmd = "docker compose --file docker-compose.test.yml down"
+
+[tool.poe.tasks.hooks]
+help = "Run every pre-commit hook on every file git tracks."
+cmd = "pre-commit run --all-files"
+cwd = ".."
+
+[tool.poe.tasks.hooks-install]
+help = "Install the git pre-commit hook (once per clone). Writes to .git/hooks."
+cmd = "pre-commit install"
+cwd = ".."
+
+[tool.poe.tasks.dev]
+help = "Run the API on 127.0.0.1:8100 with auto-reload (reads .env from the repo root)."
+cmd = "python -m app"
+cwd = ".."
+
+# Infrastructure tasks. `cwd = ".."` runs them in the repository root, where
+# docker-compose.yml and .env live. They only ever act on the Compose project
+# `codesage`. There is deliberately no task that deletes volumes.
+[tool.poe.tasks.up]
+help = "Start CodeSage's PostgreSQL and Redis and wait until both are healthy."
+cmd = "docker compose up --detach --wait"
+cwd = ".."
+
+[tool.poe.tasks.down]
+help = "Stop and remove CodeSage's containers and network. Data volumes are kept."
+cmd = "docker compose down"
+cwd = ".."
+
+[tool.poe.tasks.ps]
+help = "Show the state of CodeSage's containers."
+cmd = "docker compose ps"
+cwd = ".."
+
+[dependency-groups]
+dev = [
+    "detect-secrets>=1.5.0",
+    "httpx>=0.29.0",
+    "mypy>=2.5.0",
+    "poethepoet>=0.49.0",
+    "pre-commit>=4.7.0",
+    "pytest>=9.2.0",
+    "pytest-asyncio>=1.5.0",
+    "pytest-cov>=7.1.0",
+    "pyyaml>=6.0.5",
+    "ruff>=0.17.8",
+    "types-pyyaml>=6.0.12.20261220",
+]

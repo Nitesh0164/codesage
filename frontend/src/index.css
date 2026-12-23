@@ -1,0 +1,42 @@
+/* Design tokens from CLAUDE.md (pastel peach, light theme only).
+   Only the tokens this page uses are defined; the full system arrives with
+   Tailwind in Phase 11. */
+:root {
+  color-scheme: light;
+
+  --color-background: #fffcfa;
+  --color-text: #1f1a17;
+  --color-text-muted: #6b625c;
+
+  font-family:
+    system-ui,
+    -apple-system,
+    'Segoe UI',
+    Roboto,
+    sans-serif;
+  line-height: 1.5;
+}
+
+body {
+  margin: 0;
+  min-height: 100vh;
+  background: var(--color-background);
+  color: var(--color-text);
+}
+
+.shell {
+  max-width: 40rem;
+  margin: 0 auto;
+  padding: 4rem 1.5rem;
+}
+
+.shell h1 {
+  margin: 0 0 0.5rem;
+  font-size: 2rem;
+  font-weight: 600;
+}
+
+.shell p {
+  margin: 0;
+  color: var(--color-text-muted);
+}
