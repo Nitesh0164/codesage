@@ -1,0 +1,290 @@
+# CodeSage infrastructure.
+#
+# Development: only PostgreSQL and Redis run in Docker. The API and the
+# frontend run on the host (uv and Vite).
+#     docker compose up --detach --wait
+#
+# Production adds the services marked `profiles: ["prod"]`. They are a
+# skeleton until their images exist (Phase 9 and Phase 13).
+#     docker compose --profile prod up --detach
+#
+# Isolation rules (enforced by backend/tests/test_compose_file.py):
+#   - project name, containers, volumes and networks are all `codesage`-named,
+#     so nothing here can collide with DocuMind or any other local project;
+#   - every service has a memory and a CPU limit;
+#   - databases are published on 127.0.0.1 only, on CodeSage's own ports;
+#   - passwords are required, and never appear in a command line.
+#
+# NEVER run `docker compose down -v` (deletes the data volumes), and never
+# run `docker compose config` without `--quiet` (prints the values of .env).
+
+name: codesage
+
+# Shared log settings. `&default-logging` defines a YAML anchor and
+# `*default-logging` reuses it. Without a cap, container logs grow until the
+# disk is full.
+x-logging: &default-logging
+  driver: json-file
+  options:
+    max-size: "10m"
+    max-file: "3"
+
+services:
+  # ---------------------------------------------------------------------------
+  # Always on (development and production)
+  # ---------------------------------------------------------------------------
+  postgres:
+    # Exact version on purpose. DocuMind uses the floating tag
+    # `postgres:16-alpine`; pulling an exact tag can never move that one.
+    image: postgres:16.16-alpine
+    container_name: codesage_postgres
+    restart: "${CODESAGE_RESTART_POLICY:-no}"
+    environment:
+      POSTGRES_USER: "${POSTGRES_USER:-codesage}"
+      POSTGRES_DB: "${POSTGRES_DB:-codesage}"
+      # `:?` makes Compose refuse to start when the variable is unset or empty.
+      POSTGRES_PASSWORD: "${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}"
+    # `$$` is an escaped dollar sign: Compose leaves the variable alone and
+    # the shell INSIDE the container expands it. The password therefore never
+    # becomes part of a command line, where `docker ps` would show it.
+    command:
+      - sh
+      - -ec
+      - |
+        if [ "$${#POSTGRES_PASSWORD}" -lt 32 ]; then
+          echo "POSTGRES_PASSWORD must be at least 32 characters" >&2
+          exit 1
+        fi
+        exec docker-entrypoint.sh postgres
+    ports:
+      - "127.0.0.1:${POSTGRES_PORT:-55432}:5432"
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    networks:
+      - backend
+    healthcheck:
+      # pg_isready asks "does the server accept connections?". It needs no
+      # password and prints nothing (-q), so no secret can reach the health log.
+      # `-h 127.0.0.1` checks TCP: during first-time setup the image runs a
+      # temporary server on a Unix socket only, which must not count as ready.
+      test: ["CMD-SHELL", "pg_isready -q -h 127.0.0.1 -U \"$$POSTGRES_USER\" -d \"$$POSTGRES_DB\""]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+      start_period: 15s
+    security_opt:
+      - no-new-privileges:true
+    deploy:
+      resources:
+        limits:
+          cpus: "0.50"
+          memory: 512M
+    logging: *default-logging
+
+  redis:
+    # Exact version on purpose (DocuMind uses the floating `redis:7-alpine`).
+    image: redis:7.4.12-alpine
+    container_name: codesage_redis
+    restart: "${CODESAGE_RESTART_POLICY:-no}"
+    # The image only drops root when its command is `redis-server`. This
+    # service starts through `sh` (below), so the user is set here instead.
+    user: redis
+    environment:
+      REDIS_PASSWORD: "${REDIS_PASSWORD:?Set REDIS_PASSWORD in .env}"
+      # redis-cli reads its password from this variable, so the healthcheck
+      # needs no `-a <password>` argument.
+      REDISCLI_AUTH: "${REDIS_PASSWORD:?Set REDIS_PASSWORD in .env}"
+    # `redis-server -` reads its configuration from standard input. The
+    # here-document (<<EOF ... EOF) feeds it, so the password is never an
+    # argument of the process. `exec` makes redis-server replace the shell,
+    # so it receives the stop signal directly and shuts down cleanly.
+    command:
+      - sh
+      - -ec
+      - |
+        if [ "$${#REDIS_PASSWORD}" -lt 32 ]; then
+          echo "REDIS_PASSWORD must be at least 32 characters" >&2
+          exit 1
+        fi
+        exec redis-server - <<EOF
+        requirepass "$$REDIS_PASSWORD"
+        appendonly yes
+        maxmemory 96mb
+        maxmemory-policy noeviction
+        EOF
+    ports:
+      - "127.0.0.1:${REDIS_PORT:-56379}:6379"
+    volumes:
+      - redis_data:/data
+    networks:
+      - backend
+    healthcheck:
+      # Authenticates through REDISCLI_AUTH. `grep -q` succeeds only on PONG
+      # and prints nothing, so a wrong password makes the service unhealthy
+      # and nothing secret is written to the health log.
+      test: ["CMD-SHELL", "redis-cli ping | grep -q PONG"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+      start_period: 10s
+    security_opt:
+      - no-new-privileges:true
+    deploy:
+      resources:
+        limits:
+          cpus: "0.25"
+          memory: 128M
+    logging: *default-logging
+
+  # ---------------------------------------------------------------------------
+  # Production only. Skeleton: names, networks and limits are final; images,
+  # commands and environment are completed in Phase 9 and Phase 13.
+  # ---------------------------------------------------------------------------
+  api:
+    profiles: ["prod"]
+    image: codesage_backend:local
+    build:
+      context: ./backend
+    container_name: codesage_api
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    # No published port: only Caddy can reach the API, over `edge`.
+    networks:
+      - backend
+      - edge
+    security_opt:
+      - no-new-privileges:true
+    deploy:
+      resources:
+        limits:
+          cpus: "1.00"
+          memory: 512M
+    logging: *default-logging
+
+  worker:
+    profiles: ["prod"]
+    image: codesage_backend:local
+    build:
+      context: ./backend
+    container_name: codesage_worker
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    networks:
+      - backend
+    security_opt:
+      - no-new-privileges:true
+    deploy:
+      resources:
+        limits:
+          cpus: "1.00"
+          memory: 768M
+    logging: *default-logging
+
+  sandbox-worker:
+    profiles: ["prod"]
+    image: codesage_backend:local
+    build:
+      context: ./backend
+    container_name: codesage_sandbox_worker
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    # How this worker is allowed to start sandbox containers is a security
+    # decision of its own. It is designed and tested in Phase 9, not here.
+    networks:
+      - backend
+    security_opt:
+      - no-new-privileges:true
+    deploy:
+      resources:
+        limits:
+          cpus: "0.50"
+          memory: 512M
+    logging: *default-logging
+
+  egress-proxy:
+    profiles: ["prod"]
+    image: codesage_egress_proxy:local
+    build:
+      context: ./egress-proxy
+    container_name: codesage_egress_proxy
+    restart: unless-stopped
+    # Two networks and nothing else: `sandbox_egress` (where dependency
+    # installs live, no route out) and `egress_out` (its own way out).
+    # Deliberately NOT on `backend`: the proxy must never reach the database.
+    networks:
+      - sandbox_egress
+      - egress_out
+    security_opt:
+      - no-new-privileges:true
+    deploy:
+      resources:
+        limits:
+          cpus: "0.25"
+          memory: 256M
+    logging: *default-logging
+
+  caddy:
+    profiles: ["prod"]
+    image: caddy:2.11.9-alpine
+    container_name: codesage_caddy
+    restart: unless-stopped
+    depends_on:
+      - api
+    # The only service reachable from the internet.
+    ports:
+      - "80:80"
+      - "443:443"
+    volumes:
+      - caddy_data:/data
+      - caddy_config:/config
+    # Only `edge`: the public entry point cannot open a database connection.
+    networks:
+      - edge
+    security_opt:
+      - no-new-privileges:true
+    deploy:
+      resources:
+        limits:
+          cpus: "0.25"
+          memory: 128M
+    logging: *default-logging
+
+# Explicit `name:` values, so the real Docker names never depend on the
+# project name or on a `-p` flag.
+volumes:
+  postgres_data:
+    name: codesage_postgres_data
+  redis_data:
+    name: codesage_redis_data
+  caddy_data:
+    name: codesage_caddy_data
+  caddy_config:
+    name: codesage_caddy_config
+
+networks:
+  # API, workers, PostgreSQL, Redis.
+  backend:
+    name: codesage_backend
+  # Caddy <-> API only.
+  edge:
+    name: codesage_edge
+  # Dependency-install containers. `internal: true` = Docker gives this
+  # network no route to the outside world. The proxy is the only way out.
+  sandbox_egress:
+    name: codesage_sandbox_egress
+    internal: true
+  # The proxy's own route to PyPI.
+  egress_out:
+    name: codesage_egress_out

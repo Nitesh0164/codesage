@@ -1,0 +1,74 @@
+"""Application factory.
+
+``create_app`` builds a fully configured FastAPI app from a Settings object.
+Nothing happens at import time: importing this module reads no environment
+variable and opens no connection. Tests call ``create_app`` with their own
+settings; uvicorn calls it with none and gets the real ones.
+"""
+
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
+
+import structlog
+from fastapi import FastAPI
+
+from app import __version__
+from app.api.error_handlers import register_error_handlers
+from app.api.middleware import RequestContextMiddleware
+from app.api.routes import health
+from app.core.config import Settings, get_settings
+from app.core.database import create_engine
+from app.core.logging import configure_logging
+from app.core.redis_client import create_redis
+
+log = structlog.get_logger(__name__)
+
+API_V1_PREFIX = "/api/v1"
+
+
+@asynccontextmanager
+async def lifespan(app: FastAPI) -> AsyncIterator[None]:
+    """Runs once: the part before ``yield`` at startup, the rest at shutdown."""
+    settings: Settings = app.state.settings
+    # Again, on purpose. A server may set up its own logging between
+    # create_app() and startup (uvicorn does when it is handed a finished app
+    # object), which would switch its access log back on. Startup is the last
+    # moment before the first request, so the final word is ours.
+    configure_logging(settings.log_level, settings.log_format)
+    # Neither call opens a connection yet. If PostgreSQL or Redis is down the
+    # app still starts, and /ready reports it.
+    app.state.engine = create_engine(settings)
+    app.state.redis = create_redis(settings)
+    log.info(
+        "app_started",
+        version=__version__,
+        app_env=settings.app_env.value,
+        openai_live=settings.openai_live,
+    )
+    try:
+        yield
+    finally:
+        await app.state.redis.aclose()
+        await app.state.engine.dispose()
+        log.info("app_stopped")
+
+
+def create_app(settings: Settings | None = None) -> FastAPI:
+    settings = settings or get_settings()
+    configure_logging(settings.log_level, settings.log_format)
+
+    docs_enabled = settings.docs_enabled
+    app = FastAPI(
+        title="CodeSage API",
+        version=__version__,
+        lifespan=lifespan,
+        docs_url="/api/docs" if docs_enabled else None,
+        openapi_url="/api/openapi.json" if docs_enabled else None,
+        redoc_url=None,
+    )
+    app.state.settings = settings
+
+    app.add_middleware(RequestContextMiddleware)
+    register_error_handlers(app)
+    app.include_router(health.router, prefix=API_V1_PREFIX)
+    return app
