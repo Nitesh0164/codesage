@@ -1,0 +1,88 @@
+[project]
+name = "codesage-backend"
+version = "0.1.0"
+description = "CodeSage backend: GitHub App that reviews pull requests with static analysis and an LLM agent."
+readme = "README.md"
+# Exactly Python 3.11: the same minor version runs locally, in CI and in the
+# production image, so "works on my machine" cannot come from the interpreter.
+requires-python = ">=3.11,<3.12"
+# Runtime dependencies are added by the step that first uses them
+# (FastAPI arrives in Phase 0.3). Nothing is installed "just in case".
+dependencies = []
+
+# The build backend turns src/app into an installable package, so `import app`
+# works from tests and tools without path hacks. uv_build ships with uv.
+[build-system]
+requires = ["uv_build>=0.13.14,<0.14.0"]
+build-backend = "uv_build"
+
+[tool.uv.build-backend]
+# The distribution is called codesage-backend, but the import name is `app`
+# (CLAUDE.md refers to app/llm/, app/api/ and so on).
+module-name = "app"
+module-root = "src"
+
+# --- ruff: linter and formatter ---------------------------------------------
+[tool.ruff]
+target-version = "py311"
+line-length = 88
+src = ["src", "tests"]
+
+[tool.ruff.lint]
+select = [
+    "E",   # pycodestyle errors
+    "W",   # pycodestyle warnings
+    "F",   # pyflakes: unused imports, undefined names
+    "I",   # isort: import order
+    "B",   # bugbear: likely bugs
+    "UP",  # pyupgrade: use modern Python 3.11 syntax
+    "SIM", # simplify: needlessly complex code
+    "S",   # bandit rules: common security mistakes in OUR code
+]
+
+[tool.ruff.lint.per-file-ignores]
+# pytest tests are written with plain `assert`; S101 forbids assert elsewhere.
+"tests/**" = ["S101"]
+
+# --- mypy: static type checker ----------------------------------------------
+[tool.mypy]
+python_version = "3.11"
+strict = true
+files = ["src", "tests"]
+warn_unreachable = true
+
+# --- pytest -------------------------------------------------------------------
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-ra --strict-markers --strict-config --import-mode=importlib"
+markers = [
+    "integration: needs a real Docker daemon; never part of the unit test run",
+]
+
+# --- poe: task runner (replaces a Makefile, works in PowerShell) -------------
+[tool.poe.tasks.lint]
+help = "Lint, check formatting and type-check. Changes no files."
+sequence = [
+    { cmd = "ruff check ." },
+    { cmd = "ruff format --check ." },
+    { cmd = "mypy" },
+]
+
+[tool.poe.tasks.fmt]
+help = "Apply safe lint fixes and format the code."
+sequence = [
+    { cmd = "ruff check --fix ." },
+    { cmd = "ruff format ." },
+]
+
+[tool.poe.tasks.test]
+help = "Run the unit tests."
+cmd = "pytest"
+
+[dependency-groups]
+dev = [
+    "mypy>=2.5.0",
+    "poethepoet>=0.49.0",
+    "pytest>=9.2.0",
+    "ruff>=0.17.8",
+]
