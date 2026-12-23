@@ -8,9 +8,11 @@ Secrets are ``SecretStr``: printing or logging the settings object shows
 ``**********`` instead of the value.
 """
 
+import re
 from decimal import Decimal
 from enum import StrEnum
 from functools import lru_cache
+from pathlib import Path
 from typing import Annotated, Literal, Self
 
 from pydantic import Field, SecretStr, field_validator, model_validator
@@ -24,6 +26,16 @@ MAX_AGENT_STEPS = 8
 
 # CLAUDE.md: never gpt-4o-mini (it shuts down on 14 Jan 2027).
 FORBIDDEN_MODEL_PREFIXES = ("gpt-4o-mini",)
+
+# A webhook secret is the only thing that proves a request comes from GitHub.
+MIN_WEBHOOK_SECRET_LENGTH = 32
+
+# GitHub never sends more than 25 MB; our own limit must stay below that.
+MAX_WEBHOOK_BODY_BYTES = 25 * 1024 * 1024
+
+# A GitHub App client id looks like "Iv23liAbCdEf..."; a numeric app id is
+# accepted by GitHub as well.
+_GITHUB_CLIENT_ID = re.compile(r"[A-Za-z0-9._-]{1,64}")
 
 
 class Environment(StrEnum):
@@ -97,6 +109,66 @@ class Settings(BaseSettings):
     budget_global_monthly_usd: UsdAmount = Decimal("4.00")
     budget_account_monthly_usd: UsdAmount = Decimal("0.50")
 
+    # --- GitHub App ----------------------------------------------------------
+    # Both or neither. Without them the app runs, but cannot talk to GitHub.
+    # The client id is public. The private key is NOT a setting: only the
+    # path of its file is, and that file must live outside the repository.
+    github_app_client_id: str | None = None
+    github_app_private_key_path: Path | None = None
+
+    # --- GitHub webhooks -------------------------------------------------------
+    # The shared secret GitHub signs every delivery with. Empty = the webhook
+    # endpoint answers 503 and accepts nothing.
+    github_webhook_secret: SecretStr | None = None
+    # A request body larger than this is refused while it is being read.
+    webhook_max_body_bytes: Annotated[
+        int, Field(ge=1024, le=MAX_WEBHOOK_BODY_BYTES)
+    ] = 1024 * 1024
+
+    @field_validator(
+        "github_app_client_id",
+        "github_app_private_key_path",
+        "github_webhook_secret",
+        mode="before",
+    )
+    @classmethod
+    def _blank_means_not_set(cls, value: object) -> object:
+        # `NAME=` in .env arrives as an empty string, which must mean "not
+        # set" (an empty path would otherwise become the current directory).
+        if isinstance(value, str) and not value.strip():
+            return None
+        return value
+
+    @field_validator("github_app_client_id")
+    @classmethod
+    def _client_id_looks_valid(cls, value: str | None) -> str | None:
+        if value is not None and not _GITHUB_CLIENT_ID.fullmatch(value):
+            raise ValueError("may only contain letters, digits, dots and dashes")
+        return value
+
+    @field_validator("github_app_private_key_path")
+    @classmethod
+    def _key_path_is_absolute(cls, value: Path | None) -> Path | None:
+        # Only the shape is checked here. Reading and validating the file is
+        # the job of app.github.app_key, at startup.
+        if value is not None and not value.expanduser().is_absolute():
+            raise ValueError("must be an absolute path")
+        return value
+
+    @field_validator("github_webhook_secret")
+    @classmethod
+    def _webhook_secret_is_long_enough(
+        cls, value: SecretStr | None
+    ) -> SecretStr | None:
+        too_short = (
+            value is not None
+            and len(value.get_secret_value()) < MIN_WEBHOOK_SECRET_LENGTH
+        )
+        if too_short:
+            # The message names the rule, never the value.
+            raise ValueError(f"must be at least {MIN_WEBHOOK_SECRET_LENGTH} characters")
+        return value
+
     @field_validator("postgres_password", "redis_password")
     @classmethod
     def _password_is_long_enough(cls, value: SecretStr) -> SecretStr:
@@ -136,7 +208,29 @@ class Settings(BaseSettings):
             raise ValueError(
                 "BUDGET_ACCOUNT_MONTHLY_USD must not exceed BUDGET_GLOBAL_MONTHLY_USD"
             )
+        if (self.github_app_client_id is None) != (
+            self.github_app_private_key_path is None
+        ):
+            raise ValueError(
+                "GITHUB_APP_CLIENT_ID and GITHUB_APP_PRIVATE_KEY_PATH must be "
+                "set together"
+            )
+        if self.app_env is Environment.PRODUCTION and not self.github_app_configured:
+            raise ValueError(
+                "GITHUB_APP_CLIENT_ID and GITHUB_APP_PRIVATE_KEY_PATH are "
+                "required in production"
+            )
+        in_production = self.app_env is Environment.PRODUCTION
+        if in_production and self.github_webhook_secret is None:
+            raise ValueError("GITHUB_WEBHOOK_SECRET is required in production")
         return self
+
+    @property
+    def github_app_configured(self) -> bool:
+        return (
+            self.github_app_client_id is not None
+            and self.github_app_private_key_path is not None
+        )
 
     @property
     def docs_enabled(self) -> bool:

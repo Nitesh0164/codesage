@@ -1,0 +1,73 @@
+"""One row per GitHub repository the App can (or could) access.
+
+Not to be confused with ``app.repositories``, the data-access layer: this is
+the table of *GitHub* repositories.
+
+Two switches decide what CodeSage does with a repository, and both are OFF
+until a person turns them on:
+
+- ``reviews_enabled``: the owner gave consent (Phase 3).
+- ``sandbox_approved``: an admin approved running its tests (Phase 9).
+
+No webhook can switch either of them on.
+"""
+
+from datetime import datetime
+
+from sqlalchemy import (
+    BigInteger,
+    Boolean,
+    CheckConstraint,
+    DateTime,
+    ForeignKey,
+    Identity,
+    String,
+    text,
+)
+from sqlalchemy.orm import Mapped, mapped_column
+
+from app.models.base import Base
+
+
+class Repository(Base):
+    __tablename__ = "repositories"
+    __table_args__ = (
+        # The database itself refuses a removed repository that still has a
+        # switch on, whatever the code does.
+        CheckConstraint(
+            "removed_at IS NULL OR (NOT reviews_enabled AND NOT sandbox_approved)",
+            name="removed_has_nothing_enabled",
+        ),
+    )
+
+    id: Mapped[int] = mapped_column(BigInteger, Identity(always=True), primary_key=True)
+    # GitHub's id of the repository. It survives renames and transfers.
+    github_repository_id: Mapped[int] = mapped_column(BigInteger, unique=True)
+    # RESTRICT: an installation that still has repositories cannot be deleted.
+    installation_id: Mapped[int] = mapped_column(
+        BigInteger, ForeignKey("installations.id", ondelete="RESTRICT"), index=True
+    )
+    # "owner/name" as GitHub last told us. A label, not an identifier.
+    full_name: Mapped[str] = mapped_column(String(300))
+    private: Mapped[bool] = mapped_column(Boolean)
+
+    reviews_enabled: Mapped[bool] = mapped_column(
+        Boolean, default=False, server_default=text("false")
+    )
+    sandbox_approved: Mapped[bool] = mapped_column(
+        Boolean, default=False, server_default=text("false")
+    )
+
+    # Set when the App lost access to the repository.
+    removed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    # The clock of the newest "access granted" or "access removed" event
+    # that was applied to this row (see Installation.suspension_github_at).
+    access_github_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    access_received_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=text("now()")
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=text("now()"), onupdate=text("now()")
+    )

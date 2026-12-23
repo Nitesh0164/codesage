@@ -8,6 +8,7 @@ import io
 import json
 import re
 from collections.abc import Callable
+from pathlib import Path
 from typing import Any
 
 import httpx
@@ -304,9 +305,16 @@ async def test_docs_are_served_locally(make_settings: SettingsFactory) -> None:
 
 
 async def test_docs_are_not_served_in_production(
-    make_settings: SettingsFactory,
+    make_settings: SettingsFactory, app_key_file: Path
 ) -> None:
-    app = create_app(make_settings(app_env="production"))
+    app = create_app(
+        make_settings(
+            app_env="production",
+            github_app_client_id="Iv23liTESTONLY",
+            github_app_private_key_path=app_key_file,
+            github_webhook_secret="w" * 32,
+        )
+    )
 
     assert (await _get(app, "/api/docs")).status_code == 404
     assert (await _get(app, "/api/openapi.json")).status_code == 404

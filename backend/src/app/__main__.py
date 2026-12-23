@@ -12,6 +12,8 @@ from pydantic import ValidationError
 
 from app.core.config import Environment, get_settings
 from app.core.logging import configure_logging
+from app.github.app_key import load_app_private_key
+from app.github.errors import GitHubAppKeyError
 
 
 def main() -> None:
@@ -26,6 +28,16 @@ def main() -> None:
         raise SystemExit(1) from None
 
     configure_logging(settings.log_level, settings.log_format)
+
+    # Check the GitHub App key before the server starts, so a wrong path is
+    # one clear line here instead of a failed startup inside uvicorn.
+    if settings.github_app_private_key_path is not None:
+        try:
+            load_app_private_key(settings.github_app_private_key_path)
+        except GitHubAppKeyError as exc:
+            # Our own message: it names the setting, never the key.
+            sys.stderr.write(f"Invalid configuration:\n  {exc}\n")
+            raise SystemExit(1) from None
 
     reload = settings.app_env is Environment.LOCAL
     uvicorn.run(

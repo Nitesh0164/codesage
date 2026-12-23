@@ -11,7 +11,18 @@ import pytest
 
 import app
 
-LAYERS = ("api", "services", "repositories", "models", "llm", "core")
+LAYERS = (
+    "api",
+    "services",
+    "repositories",
+    "models",
+    "llm",
+    "github",
+    "jobs",
+    "cli",
+    "migrations",
+    "core",
+)
 
 
 def test_version_comes_from_package_metadata() -> None:

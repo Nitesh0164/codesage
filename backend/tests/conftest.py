@@ -6,21 +6,32 @@ environment variable. Tests only ever see the dummy values below.
 
 Database fixtures (``db_engine``, ``db_session``) connect to the throwaway
 test database only; see ``tests/support/database.py`` for the guard.
+``redis_client`` does the same for the throwaway test Redis.
+
+``http_mock`` runs around every test as well: any outgoing HTTP request that
+a test did not explicitly mock fails, so no test can reach the real GitHub.
 """
 
 import asyncio
 import io
 from collections.abc import AsyncIterator, Callable, Iterator
+from pathlib import Path
 from typing import Any
 
 import httpx
 import pytest
+import respx
+from cryptography.hazmat.primitives import serialization
+from cryptography.hazmat.primitives.asymmetric import rsa
 from fastapi import FastAPI
-from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession
+from redis.asyncio import Redis
+from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 
 from app.core.config import Settings, get_settings
-from app.core.database import create_engine
+from app.core.database import create_engine, create_session_factory
 from app.core.logging import configure_logging
+from app.core.redis_client import create_redis
+from app.github.app_key import AppPrivateKey
 from app.main import create_app
 from support.database import (
     START_COMMAND,
@@ -29,9 +40,21 @@ from support.database import (
     TEST_DB_SETTINGS,
     UnsafeTestDatabaseError,
     assert_safe_test_database,
+    ensure_test_schema,
     mark_database_tests,
     rollback_session,
+    rollback_session_factory,
+    truncate_app_tables,
     verify_test_database,
+)
+from support.redis import (
+    TEST_REDIS_HOST,
+    TEST_REDIS_PORT,
+    TEST_REDIS_SETTINGS,
+    UnsafeTestRedisError,
+    assert_safe_test_redis,
+    flush_test_redis,
+    mark_redis_tests,
 )
 
 # DUMMY, TEST-ONLY VALUES - not secrets. Long enough for the 32-character
@@ -41,6 +64,11 @@ TEST_POSTGRES_PASSWORD = "test-only-postgres-password-000000000001"
 # pragma: allowlist nextline secret
 TEST_REDIS_PASSWORD = "test-only-redis-password-0000000000000002"
 
+# DUMMY, TEST-ONLY VALUE - not a secret. Stands in for the GitHub webhook
+# secret; the real one exists only in .env and at GitHub.
+# pragma: allowlist nextline secret
+TEST_WEBHOOK_SECRET = "test-only-webhook-secret-00000000000003"
+
 # Seconds to wait for the test database before giving up with a clear message.
 TEST_DB_CONNECT_TIMEOUT = 5.0
 
@@ -48,12 +76,13 @@ SettingsFactory = Callable[..., Settings]
 
 
 def pytest_collection_modifyitems(items: list[pytest.Item]) -> None:
-    """Mark every test that uses the database with ``db``, automatically.
+    """Mark tests by the service they need: ``db`` and ``redis``.
 
-    ``pytest -m "not db"`` can then leave them out reliably; nobody has to
-    remember to add the marker by hand.
+    ``pytest -m "not db and not redis"`` can then leave them out reliably;
+    nobody has to remember to add a marker by hand.
     """
     mark_database_tests(items)
+    mark_redis_tests(items)
 
 
 @pytest.fixture(autouse=True)
@@ -153,3 +182,123 @@ async def db_session(db_engine: AsyncEngine) -> AsyncIterator[AsyncSession]:
     """A database session whose changes are rolled back after the test."""
     async with rollback_session(db_engine) as session:
         yield session
+
+
+SessionFactory = async_sessionmaker[AsyncSession]
+
+
+@pytest.fixture
+async def db_schema(db_engine: AsyncEngine) -> None:
+    """The test database has the tables of the newest migration."""
+    await ensure_test_schema(db_engine)
+
+
+@pytest.fixture
+async def session_factory(
+    db_engine: AsyncEngine, db_schema: None
+) -> AsyncIterator[SessionFactory]:
+    """Sessions for code that commits; everything is rolled back afterwards."""
+    async with rollback_session_factory(db_engine) as factory:
+        yield factory
+
+
+@pytest.fixture
+async def committing_sessions(
+    db_engine: AsyncEngine, db_schema: None
+) -> AsyncIterator[SessionFactory]:
+    """Sessions that REALLY commit, each on its own connection.
+
+    For tests about transactions, locks and the worker, where a rollback
+    wrapper would hide the very thing under test. The tables are emptied
+    before and after.
+    """
+    await truncate_app_tables(db_engine)
+    try:
+        yield create_session_factory(db_engine)
+    finally:
+        await truncate_app_tables(db_engine)
+
+
+# --- Test Redis ----------------------------------------------------------------
+
+
+@pytest.fixture
+async def redis_client(make_settings: SettingsFactory) -> AsyncIterator[Redis]:
+    """A client for the throwaway test Redis, emptied before and after.
+
+    Built by the app's own factory. Function-scoped for the same reason as
+    ``db_engine``: a connection belongs to the event loop that opened it.
+    """
+    client = create_redis(make_settings(**TEST_REDIS_SETTINGS))
+    try:
+        # 1. Before any command: is the target really the test Redis?
+        assert_safe_test_redis(client)
+        # 2. The server must prove it too, and only then is it emptied.
+        problem: str | None = None
+        try:
+            await asyncio.wait_for(
+                flush_test_redis(client), timeout=TEST_DB_CONNECT_TIMEOUT
+            )
+        except UnsafeTestRedisError:
+            raise
+        except Exception as exc:
+            problem = type(exc).__name__
+        if problem is not None:
+            # Fail, never skip: a skipped test would look green.
+            pytest.fail(
+                f"Test Redis not reachable on {TEST_REDIS_HOST}:{TEST_REDIS_PORT} "
+                f"({problem}). Start it with: {START_COMMAND}",
+                pytrace=False,
+            )
+        yield client
+        await flush_test_redis(client)
+    finally:
+        await client.aclose()
+
+
+# --- GitHub ------------------------------------------------------------------
+
+
+@pytest.fixture(autouse=True)
+def http_mock() -> Iterator[respx.MockRouter]:
+    """Intercept every outgoing HTTP request made through httpx.
+
+    ``assert_all_mocked=True``: a request no test registered a route for
+    raises an error instead of leaving the machine. Tests that expect GitHub
+    calls add routes to this router. The in-process API client is not
+    affected, because it never opens a network connection.
+    """
+    with respx.mock(assert_all_mocked=True, assert_all_called=False) as router:
+        yield router
+
+
+@pytest.fixture(scope="session")
+def rsa_private_key() -> rsa.RSAPrivateKey:
+    """A throwaway RSA key, generated in memory for this test run only.
+
+    No key file is ever committed; a new key is made on every run.
+    """
+    return rsa.generate_private_key(public_exponent=65537, key_size=2048)
+
+
+@pytest.fixture(scope="session")
+def rsa_private_key_pem(rsa_private_key: rsa.RSAPrivateKey) -> bytes:
+    # PKCS#1, the "traditional" RSA format: what GitHub's download uses.
+    return rsa_private_key.private_bytes(
+        encoding=serialization.Encoding.PEM,
+        format=serialization.PrivateFormat.TraditionalOpenSSL,
+        encryption_algorithm=serialization.NoEncryption(),
+    )
+
+
+@pytest.fixture
+def app_private_key(rsa_private_key: rsa.RSAPrivateKey) -> AppPrivateKey:
+    return AppPrivateKey(rsa_private_key)
+
+
+@pytest.fixture
+def app_key_file(tmp_path: Path, rsa_private_key_pem: bytes) -> Path:
+    """The throwaway key as a file, in a temporary folder outside the repo."""
+    path = tmp_path / "test-only.private-key.pem"
+    path.write_bytes(rsa_private_key_pem)
+    return path

@@ -30,9 +30,13 @@ verification. Claude never commits, pushes or merges.
 ## Phase 1 — GitHub App + webhooks (feat/github-app)
 1.1 App JWT -> installation token (Redis cache).
 1.2 POST /webhooks/github: HMAC, delivery dedupe, 202, enqueue.
-1.3 installation, installation_repositories, github_app_authorization
-    handlers: upsert/delete installations and repositories.
-1.4 Models + migrations: installations, repositories, webhook_deliveries.
+1.3 Models + first migration (Alembic): installations, repositories.
+    installation, installation_repositories, github_app_authorization
+    handlers: upsert installations and repositories; uninstall and removal
+    mark rows, they are not deleted. Moved here from 1.4 (2026-12-23):
+    the handlers need the tables they write to.
+1.4 Model + migration: webhook_deliveries. Durable delivery tracking in
+    PostgreSQL (dedupe and time of first arrival move out of Redis).
 
 ## Phase 2 — Users, auth and tenant isolation (feat/auth)
 2.1 GitHub web flow: /auth/github/login + callback, state in Redis.
