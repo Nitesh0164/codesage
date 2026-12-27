@@ -72,7 +72,7 @@ class SyntheticCleanupRefusedError(RuntimeError):
 
 def _require(ctx: SystemContext) -> None:
     if not isinstance(ctx, SystemContext):
-        raise TypeError("a SystemContext (or, later, a user) is required")
+        raise TypeError("a SystemContext is required")
 
 
 async def lock_installation(
@@ -246,6 +246,24 @@ async def get_installation(
             )
         )
     ).scalar_one_or_none()
+
+
+async def active_installation_ids(
+    session: AsyncSession, ctx: SystemContext, github_installation_ids: Sequence[int]
+) -> set[int]:
+    """Which of these GitHub installation ids are known here and usable:
+    neither uninstalled nor suspended."""
+    _require(ctx)
+    if not github_installation_ids:
+        return set()
+    rows = await session.execute(
+        select(Installation.github_installation_id).where(
+            Installation.github_installation_id.in_(list(github_installation_ids)),
+            Installation.uninstalled_at.is_(None),
+            Installation.suspended_at.is_(None),
+        )
+    )
+    return {int(row.github_installation_id) for row in rows}
 
 
 async def list_repositories(

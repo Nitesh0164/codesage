@@ -1,0 +1,413 @@
+"""The ``audit_log`` table: rows are added and read, never changed."""
+
+import dataclasses
+from datetime import UTC, datetime, timedelta
+from typing import Any
+
+import pytest
+from sqlalchemy import inspect, text
+from sqlalchemy.exc import DBAPIError, IntegrityError
+from sqlalchemy.ext.asyncio import AsyncEngine
+
+from app.models import AuditLog
+from app.repositories import audit_log
+from app.repositories.context import (
+    AdminContext,
+    SystemContext,
+    UserContext,
+    issue_admin_context,
+)
+from support.accounts import SessionFactory
+from support.database import (
+    APP_TABLES,
+    downgrade_test_database,
+    upgrade_test_database,
+)
+
+NOW = datetime(2026, 12, 24, 9, 0, tzinfo=UTC)
+
+
+def _admin(user_id: int = 3, github_user_id: int = 5) -> AdminContext:
+    admin = issue_admin_context(
+        user_id=user_id,
+        github_user_id=github_user_id,
+        admin_github_ids={github_user_id},
+    )
+    assert admin is not None
+    return admin
+
+
+ADMIN = _admin()
+
+
+async def _add(factory: SessionFactory, ctx: Any = ADMIN, **changes: Any) -> int:
+    values: dict[str, Any] = {
+        "action": "admin.audit_log.read",
+        "method": "GET",
+        "route": "/api/v1/admin/audit-log",
+        "request_id": "request-0001",
+        "now": NOW,
+        **changes,
+    }
+    async with factory() as session, session.begin():
+        return await audit_log.add_entry(session, ctx, **values)
+
+
+async def _list(factory: SessionFactory, **kwargs: Any) -> list[audit_log.AuditEntry]:
+    async with factory() as session, session.begin():
+        return await audit_log.list_entries(session, ADMIN, **{"limit": 100, **kwargs})
+
+
+# --- Adding and reading ---------------------------------------------------------
+
+
+async def test_an_entry_says_who_did_what_when(session_factory: SessionFactory) -> None:
+    entry_id = await _add(session_factory)
+
+    (entry,) = await _list(session_factory)
+    assert entry == audit_log.AuditEntry(
+        id=entry_id,
+        occurred_at=NOW,
+        actor_user_id=3,
+        actor_github_user_id=5,
+        action="admin.audit_log.read",
+        method="GET",
+        route="/api/v1/admin/audit-log",
+        target_type=None,
+        target_id=None,
+        request_id="request-0001",
+    )
+
+
+async def test_the_actor_is_the_admin_who_holds_the_context(
+    session_factory: SessionFactory,
+) -> None:
+    # There is no argument for the actor: nobody can be recorded in
+    # somebody else's name.
+    await _add(session_factory, _admin(user_id=11, github_user_id=77))
+
+    (entry,) = await _list(session_factory)
+    assert (entry.actor_user_id, entry.actor_github_user_id) == (11, 77)
+    with pytest.raises(TypeError):
+        await _add(session_factory, actor_user_id=99)
+
+
+async def test_an_entry_can_name_what_was_acted_on(
+    session_factory: SessionFactory,
+) -> None:
+    await _add(
+        session_factory,
+        action="admin.repository.approve_sandbox",
+        method="POST",
+        target_type="repository",
+        target_id=41,
+    )
+
+    (entry,) = await _list(session_factory)
+    assert (entry.target_type, entry.target_id) == ("repository", 41)
+
+
+async def test_entries_come_newest_first_in_pages(
+    session_factory: SessionFactory,
+) -> None:
+    ids = [
+        await _add(session_factory, request_id=f"request-{n:04d}", now=NOW)
+        for n in range(5)
+    ]
+
+    first = await _list(session_factory, limit=2)
+    second = await _list(session_factory, limit=2, before_id=first[-1].id)
+    rest = await _list(session_factory, limit=2, before_id=second[-1].id)
+
+    assert [e.id for e in first] == ids[:2:-1][:2] == [ids[4], ids[3]]
+    assert [e.id for e in second] == [ids[2], ids[1]]
+    assert [e.id for e in rest] == [ids[0]]
+
+
+@pytest.mark.parametrize("limit", [0, -1, 102, True, None, "5"])
+async def test_a_page_size_out_of_range_is_refused(
+    session_factory: SessionFactory, limit: object
+) -> None:
+    with pytest.raises(ValueError, match="limit"):
+        await _list(session_factory, limit=limit)
+
+
+# --- Only with the proof of the admin check ---------------------------------------
+
+
+@pytest.mark.parametrize(
+    "ctx",
+    [
+        None,
+        SystemContext("audit_tests"),
+        UserContext(3),
+        "admin",
+        3,
+        object(),
+        AdminContext,
+    ],
+)
+async def test_neither_function_runs_without_an_admin_context(ctx: object) -> None:
+    # `None` as the session: the refusal comes before the database is used.
+    with pytest.raises(TypeError, match="AdminContext"):
+        await audit_log.add_entry(
+            None,  # type: ignore[arg-type]
+            ctx,  # type: ignore[arg-type]
+            action="admin.audit_log.read",
+            method="GET",
+            route="/x",
+            request_id="r",
+            now=NOW,
+        )
+    with pytest.raises(TypeError, match="AdminContext"):
+        await audit_log.list_entries(None, ctx, limit=10)  # type: ignore[arg-type]
+
+
+def test_there_is_no_function_that_changes_or_deletes() -> None:
+    public = sorted(
+        name
+        for name, value in vars(audit_log).items()
+        if callable(value)
+        and not name.startswith("_")
+        and getattr(value, "__module__", "") == audit_log.__name__
+        and not dataclasses.is_dataclass(value)
+    )
+
+    assert public == ["add_entry", "list_entries"]
+
+
+# --- What the database refuses --------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "statement",
+    [
+        "UPDATE audit_log SET action = 'admin.nothing.happened'",
+        "UPDATE audit_log SET actor_user_id = 999",
+        "UPDATE audit_log SET occurred_at = now()",
+        "UPDATE audit_log SET request_id = request_id",
+        "DELETE FROM audit_log",
+        "DELETE FROM audit_log WHERE id = (SELECT max(id) FROM audit_log)",
+    ],
+)
+async def test_the_database_refuses_to_change_or_delete_a_row(
+    session_factory: SessionFactory, statement: str
+) -> None:
+    await _add(session_factory)
+
+    async with session_factory() as session:
+        with pytest.raises(DBAPIError, match="append-only"):
+            async with session.begin():
+                await session.execute(text(statement))
+
+    # Still there, unchanged.
+    (entry,) = await _list(session_factory)
+    assert entry.action == "admin.audit_log.read"
+    assert entry.actor_user_id == 3
+
+
+async def test_the_refusal_does_not_depend_on_who_asks(
+    committing_sessions: SessionFactory,
+) -> None:
+    # Through the ORM as well, in a session that really commits.
+    await _add(committing_sessions)
+
+    async with committing_sessions() as session:
+        with pytest.raises(DBAPIError, match="append-only"):
+            async with session.begin():
+                row = (await session.execute(text("SELECT id FROM audit_log"))).one()
+                loaded = await session.get(AuditLog, row.id)
+                assert loaded is not None
+                await session.delete(loaded)
+
+    assert len(await _list(committing_sessions)) == 1
+
+
+@pytest.mark.parametrize(
+    "action",
+    [
+        "",
+        "admin",
+        "Admin.audit_log.read",
+        "admin.audit log.read",
+        "admin..read",
+        ".admin.read",
+        "admin.read.",
+        "admin.audit-log.read",
+        "admin.1st.read",
+        "admin.read; DROP TABLE users",
+    ],
+)
+async def test_an_action_must_be_a_fixed_dotted_name(
+    session_factory: SessionFactory, action: str
+) -> None:
+    with pytest.raises(IntegrityError, match="action_is_a_fixed_name"):
+        await _add(session_factory, action=action)
+
+
+@pytest.mark.parametrize(
+    "target",
+    [
+        {"target_type": "repository", "target_id": None},
+        {"target_type": None, "target_id": 41},
+    ],
+)
+async def test_a_target_is_named_completely_or_not_at_all(
+    session_factory: SessionFactory, target: dict[str, Any]
+) -> None:
+    with pytest.raises(IntegrityError, match="target_is_complete"):
+        await _add(session_factory, **target)
+
+
+@pytest.mark.parametrize(
+    "changes",
+    [
+        {"action": "admin." + "a" * 60},
+        {"method": "PROPFINDX"},
+        {"route": "/" + "r" * 200},
+        {"request_id": "i" * 65},
+        {"target_type": "t" * 33, "target_id": 1},
+    ],
+    ids=["action", "method", "route", "request_id", "target_type"],
+)
+async def test_values_longer_than_their_column_are_refused(
+    session_factory: SessionFactory, changes: dict[str, Any]
+) -> None:
+    with pytest.raises(DBAPIError):
+        await _add(session_factory, **changes)
+
+
+async def test_entries_point_at_nothing_so_they_outlive_everything(
+    session_factory: SessionFactory,
+) -> None:
+    assert not AuditLog.__table__.foreign_keys
+    # The actor does not even have to exist as a user (any more).
+    await _add(session_factory, _admin(user_id=424242, github_user_id=8))
+
+    (entry,) = await _list(session_factory)
+    assert entry.actor_user_id == 424242
+
+
+async def test_times_keep_their_time_zone(session_factory: SessionFactory) -> None:
+    await _add(session_factory, now=NOW + timedelta(hours=3, minutes=30))
+
+    (entry,) = await _list(session_factory)
+    assert entry.occurred_at == NOW + timedelta(hours=3, minutes=30)
+    assert entry.occurred_at.utcoffset() == timedelta(0)
+
+
+# --- The migration --------------------------------------------------------------
+
+
+async def test_fifth_migration_adds_and_removes_only_the_audit_log(
+    db_engine: AsyncEngine, db_schema: None
+) -> None:
+    async def look() -> tuple[set[str], list[str], list[str]]:
+        async with db_engine.connect() as connection:
+            tables = await connection.run_sync(
+                lambda sync: set(inspect(sync).get_table_names())
+            )
+            triggers = (
+                await connection.execute(
+                    text(
+                        "SELECT tgname FROM pg_trigger WHERE NOT tgisinternal "
+                        "ORDER BY tgname"
+                    )
+                )
+            ).scalars()
+            functions = (
+                await connection.execute(
+                    text(
+                        "SELECT proname FROM pg_proc JOIN pg_namespace n "
+                        "ON n.oid = pronamespace WHERE n.nspname = 'public' "
+                        "ORDER BY proname"
+                    )
+                )
+            ).scalars()
+            return tables, list(triggers), list(functions)
+
+    await downgrade_test_database(db_engine, "0004")
+    try:
+        tables, triggers, functions = await look()
+        assert tables == {"alembic_version", *APP_TABLES} - {"audit_log"}
+        # Nothing is left behind: no trigger and no function either.
+        assert triggers == []
+        assert functions == []
+    finally:
+        await upgrade_test_database(db_engine)
+
+    tables, triggers, functions = await look()
+    assert tables == {"alembic_version", *APP_TABLES}
+    assert triggers == ["audit_log_append_only"]
+    assert functions == ["audit_log_refuse_change"]
+    async with db_engine.connect() as connection:
+        columns, indexes, keys = await connection.run_sync(
+            lambda sync: (
+                {c["name"] for c in inspect(sync).get_columns("audit_log")},
+                {i["name"] for i in inspect(sync).get_indexes("audit_log")},
+                inspect(sync).get_foreign_keys("audit_log"),
+            )
+        )
+    assert columns == {
+        "id",
+        "occurred_at",
+        "actor_user_id",
+        "actor_github_user_id",
+        "action",
+        "method",
+        "route",
+        "target_type",
+        "target_id",
+        "request_id",
+    }
+    assert indexes == {"ix_audit_log_actor_user_id"}
+    assert keys == []
+
+
+async def test_the_trigger_fires_for_every_row_before_the_change(
+    db_engine: AsyncEngine, db_schema: None
+) -> None:
+    async with db_engine.connect() as connection:
+        row = (
+            await connection.execute(
+                text(
+                    "SELECT pg_get_triggerdef(oid) AS definition FROM pg_trigger "
+                    "WHERE tgname = 'audit_log_append_only'"
+                )
+            )
+        ).one()
+
+    definition = row.definition
+    assert "BEFORE DELETE OR UPDATE ON" in definition
+    assert "FOR EACH ROW" in definition
+    assert "audit_log_refuse_change()" in definition
+
+
+def test_no_column_could_hold_a_name_a_token_or_a_body() -> None:
+    columns = {column.name: column for column in AuditLog.__table__.columns}
+
+    assert set(columns) == {
+        "id",
+        "occurred_at",
+        "actor_user_id",
+        "actor_github_user_id",
+        "action",
+        "method",
+        "route",
+        "target_type",
+        "target_id",
+        "request_id",
+    }
+    # No free text: every string column is short and has a fixed meaning.
+    lengths = {
+        name: column.type.length
+        for name, column in columns.items()
+        if hasattr(column.type, "length")
+    }
+    assert lengths == {
+        "action": 64,
+        "method": 8,
+        "route": 200,
+        "target_type": 32,
+        "request_id": 64,
+    }

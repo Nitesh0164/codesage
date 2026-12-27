@@ -51,7 +51,16 @@ async def _handle_app_error(request: Request, exc: Exception) -> JSONResponse:
         raise exc
     # `error_code`, not `code`: the key `code` is redacted by the log pipeline.
     log.info("app_error", error_code=exc.code, status=exc.status_code)
-    return error_response(exc.status_code, exc.code, exc.message, _request_id(request))
+    return error_response(
+        exc.status_code,
+        exc.code,
+        exc.message,
+        _request_id(request),
+        # An error is the answer to THIS request (not signed in, not
+        # allowed, not available right now). Nobody may keep a copy and
+        # serve it to a later one.
+        headers={"Cache-Control": "no-store"},
+    )
 
 
 async def _handle_http_exception(request: Request, exc: Exception) -> JSONResponse:

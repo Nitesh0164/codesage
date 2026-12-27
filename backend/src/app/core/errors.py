@@ -37,6 +37,20 @@ class UnauthorizedError(AppError):
     default_message = "Authentication failed."
 
 
+class ForbiddenError(AppError):
+    status_code = 403
+    code = "forbidden"
+    default_message = "Not allowed."
+
+
+class CsrfFailedError(ForbiddenError):
+    """A state-changing request did not prove that CodeSage's own pages
+    made it. The message says no more than that."""
+
+    code = "csrf_failed"
+    default_message = "The request could not be verified. Reload the page."
+
+
 class PayloadTooLargeError(AppError):
     status_code = 413
     code = "payload_too_large"

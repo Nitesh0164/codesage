@@ -129,6 +129,10 @@ cmd = "pytest"
 help = "Run only the tests that need neither the test database nor the test Redis."
 cmd = "pytest -m 'not db and not redis'"
 
+[tool.poe.tasks.test-isolation]
+help = "Run only the tenant isolation suite (needs `poe test-up`): every route, asked by every kind of user."
+cmd = "pytest tests/test_isolation_setup.py tests/test_isolation_matrix.py tests/test_isolation_sessions.py tests/test_isolation_lifecycle.py tests/test_isolation_leaks.py"
+
 [tool.poe.tasks.test-cov]
 help = "Run all tests and measure coverage. Fails below the gate (80%)."
 cmd = "pytest --cov --cov-report=term-missing --cov-report=xml"
@@ -172,6 +176,21 @@ cwd = ".."
 [tool.poe.tasks.deliveries]
 help = "Show webhook deliveries: counts per status and the newest ones (ids and status only, never payloads). Changes nothing."
 cmd = "python -m app.cli.deliveries"
+cwd = ".."
+
+[tool.poe.tasks.access-check]
+help = "Show the access sync per user (ids, times, counts; changes nothing). Options: --sync, --refresh, --revoke-event, --record-installations (development database, reads .env)."
+cmd = "python -m app.cli.access_check"
+cwd = ".."
+
+[tool.poe.tasks.new-encryption-key]
+help = "Print a new key for TOKEN_ENCRYPTION_KEYS. Created locally, shown once, stored nowhere. Reads no settings."
+cmd = "python -m app.cli.new_key"
+cwd = ".."
+
+[tool.poe.tasks.rotate-encryption-keys]
+help = "Re-encrypt stored user tokens with the first key of TOKEN_ENCRYPTION_KEYS (development database, reads .env). Prints counts only."
+cmd = "python -m app.cli.rotate_keys"
 cwd = ".."
 
 # Migrations act on the database from the settings: with .env that is the

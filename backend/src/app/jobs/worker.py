@@ -10,9 +10,13 @@ runs a sweep, when it starts and then once a minute, that queues every
 delivery PostgreSQL says is due. A restarted worker, a restarted Redis or a
 job that never reached the queue all end the same way: the sweep finds the
 delivery and it is processed.
+
+The access sync works the same way: which user is due is written in
+PostgreSQL, and a dispatcher job queues the due users once a minute.
 """
 
 import contextlib
+from datetime import timedelta
 from typing import Any
 
 from arq.cron import cron
@@ -22,19 +26,26 @@ from app.core.config import Settings, get_settings
 from app.core.database import create_engine, create_session_factory
 from app.core.logging import configure_logging
 from app.github.token_cache import InstallationTokenCache
+from app.jobs.access import ACCESS_SYNC, dispatch_access_syncs, sync_user_access
 from app.jobs.queue import (
+    ACCESS_DISPATCH_JOB_NAME,
+    ACCESS_SYNC_JOB_NAME,
     RECOVERY_JOB_NAME,
+    SESSION_PURGE_JOB_NAME,
     WEBHOOK_JOB_NAME,
     deserialize_job,
     redis_settings_from,
     serialize_job,
 )
+from app.jobs.sessions import SESSIONS, purge_ended_sessions
 from app.jobs.webhooks import (
     PROCESSOR,
     process_github_webhook,
     recover_webhook_deliveries,
 )
+from app.services.access_sync import build_access_sync
 from app.services.installations import InstallationSyncService
+from app.services.sessions import SessionService
 from app.services.webhook_processing import WebhookProcessor, build_handlers
 
 MAX_PARALLEL_JOBS = 4
@@ -44,6 +55,10 @@ JOB_TIMEOUT_SECONDS = 60
 # The queue library never repeats a job. Whether and when a delivery is
 # tried again is decided by its row in PostgreSQL, not by the queue.
 MAX_TRIES = 1
+# One access sync may talk to GitHub for up to 90 seconds
+# (``access_sync.MAX_SECONDS_PER_SYNC``), after one possible token refresh.
+# The job gets more time than that, so it is never cut off in the middle.
+ACCESS_SYNC_TIMEOUT_SECONDS = 150
 
 
 async def startup(ctx: dict[str, Any]) -> None:
@@ -52,12 +67,18 @@ async def startup(ctx: dict[str, Any]) -> None:
     arq has already put its Redis connection into ``ctx["redis"]``. Creating
     the database engine opens no connection; the first query does.
     """
-    engine = create_engine(ctx["settings"])
+    settings: Settings = ctx["settings"]
+    engine = create_engine(settings)
     ctx["db_engine"] = engine
+    session_factory = create_session_factory(engine)
     sync = InstallationSyncService(InstallationTokenCache(ctx["redis"]))
-    ctx[PROCESSOR] = WebhookProcessor(
-        create_session_factory(engine), build_handlers(sync)
+    ctx[PROCESSOR] = WebhookProcessor(session_factory, build_handlers(sync))
+    ctx[SESSIONS] = SessionService(
+        session_factory, idle=timedelta(hours=settings.session_idle_hours)
     )
+    # None unless sign-in is configured (client id, client secret and an
+    # encryption key). Without it there are no stored tokens to sync with.
+    ctx[ACCESS_SYNC] = build_access_sync(settings, session_factory)
 
 
 async def shutdown(ctx: dict[str, Any]) -> None:
@@ -78,7 +99,14 @@ def build_worker(settings: Settings, *, burst: bool = False) -> Worker:
                 # Results are not kept: nothing reads them, and the less
                 # that stays in Redis the better.
                 keep_result=0,
-            )
+            ),
+            func(
+                sync_user_access,
+                name=ACCESS_SYNC_JOB_NAME,
+                timeout=ACCESS_SYNC_TIMEOUT_SECONDS,
+                max_tries=MAX_TRIES,
+                keep_result=0,
+            ),
         ],
         cron_jobs=[
             cron(
@@ -91,7 +119,29 @@ def build_worker(settings: Settings, *, burst: bool = False) -> Worker:
                 timeout=JOB_TIMEOUT_SECONDS,
                 max_tries=MAX_TRIES,
                 keep_result=0,
-            )
+            ),
+            cron(
+                dispatch_access_syncs,
+                name=ACCESS_DISPATCH_JOB_NAME,
+                # Every minute at second 30 (half a minute apart from the
+                # delivery sweep), and once when the worker starts.
+                second=30,
+                run_at_startup=True,
+                timeout=JOB_TIMEOUT_SECONDS,
+                max_tries=MAX_TRIES,
+                keep_result=0,
+            ),
+            cron(
+                purge_ended_sessions,
+                name=SESSION_PURGE_JOB_NAME,
+                # Once an hour, at minute 7. Not at start: nothing depends
+                # on it, and a restarted worker has more urgent work.
+                minute=7,
+                second=0,
+                timeout=JOB_TIMEOUT_SECONDS,
+                max_tries=MAX_TRIES,
+                keep_result=0,
+            ),
         ],
         redis_settings=redis_settings_from(settings),
         job_serializer=serialize_job,

@@ -9,6 +9,7 @@ import pytest
 from pydantic import ValidationError
 
 from app.core.config import Environment, Settings, get_settings
+from support.keys import DUMMY_KEY
 
 SettingsFactory = Callable[..., Settings]
 
@@ -172,6 +173,8 @@ def test_docs_are_disabled_in_production(
         github_app_client_id="Iv23liTESTONLY",
         github_app_private_key_path=app_key_file,
         github_webhook_secret="w" * 32,
+        app_base_url="https://codesage.example",
+        token_encryption_keys=DUMMY_KEY,
     )
 
     assert make_settings(app_env="local").docs_enabled is True

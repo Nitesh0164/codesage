@@ -22,6 +22,7 @@ from app.core.config import Settings
 from app.core.errors import NotFoundError
 from app.main import create_app
 from app.services.health import CheckFn
+from support.keys import DUMMY_KEY
 
 SettingsFactory = Callable[..., Settings]
 
@@ -313,6 +314,8 @@ async def test_docs_are_not_served_in_production(
             github_app_client_id="Iv23liTESTONLY",
             github_app_private_key_path=app_key_file,
             github_webhook_secret="w" * 32,
+            app_base_url="https://codesage.example",
+            token_encryption_keys=DUMMY_KEY,
         )
     )
 

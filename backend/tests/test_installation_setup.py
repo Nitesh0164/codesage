@@ -105,6 +105,15 @@ def _data_access_modules() -> list[Path]:
     )
 
 
+# For a signed-in user: the user, or the proof of a check made for them.
+# For an administrator: the proof of the admin check. Never a SystemContext.
+_FIRST_STATEMENT = {
+    "tenant.py": {"require_user(ctx)", "require_grant(session, ctx)"},
+    "audit_log.py": {"require_admin(ctx)"},
+    "admin.py": {"require_admin(ctx)"},
+}
+
+
 def test_every_data_access_function_takes_a_context() -> None:
     # CLAUDE.md: repository-layer functions require a user or an explicit
     # SystemContext. Checked on the signatures, so a new function cannot
@@ -124,11 +133,31 @@ def test_every_data_access_function_takes_a_context() -> None:
             first = (
                 function.body[1] if ast.get_docstring(function) else function.body[0]
             )
-            assert ast.unparse(first) == "_require(ctx)", function.name
+            # Which check a module may open with. Everything acts for the
+            # system, except the three modules named here.
+            allowed = _FIRST_STATEMENT.get(path.name, {"_require(ctx)"})
+            assert ast.unparse(first) in allowed, function.name
 
-    assert set(counted) == {"installations.py", "webhook_deliveries.py"}
-    assert counted["installations.py"] >= 6
+    assert set(counted) == {
+        "admin.py",
+        "audit_log.py",
+        "tenant.py",
+        "installations.py",
+        "repo_access.py",
+        "sessions.py",
+        "user_credentials.py",
+        "users.py",
+        "webhook_deliveries.py",
+    }
+    assert counted["installations.py"] >= 7
     assert counted["webhook_deliveries.py"] >= 9
+    assert counted["sessions.py"] >= 7
+    assert counted["user_credentials.py"] >= 6
+    assert counted["users.py"] >= 9
+    assert counted["repo_access.py"] >= 5
+    assert counted["tenant.py"] >= 4
+    assert counted["audit_log.py"] == 2
+    assert counted["admin.py"] >= 1
 
 
 def test_data_access_functions_never_commit() -> None:
@@ -252,8 +281,13 @@ def test_payload_models_cannot_carry_a_switch() -> None:
 
 def test_tables_and_their_keys() -> None:
     assert set(Base.metadata.tables) == {
+        "audit_log",
         "installations",
+        "repo_access",
         "repositories",
+        "sessions",
+        "user_credentials",
+        "users",
         "webhook_deliveries",
     }
     assert WebhookDelivery.__table__.c.delivery_id.unique is True

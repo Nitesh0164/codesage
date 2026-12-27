@@ -55,3 +55,61 @@ class GitHubUnavailableError(GitHubAppError):
         self.reason = reason
         self.retry_after_seconds = retry_after_seconds
         super().__init__(f"GitHub is unavailable ({reason}).")
+
+
+class OAuthExchangeError(GitHubAppError):
+    """GitHub refused to turn an authorization code into a user token.
+
+    ``reason`` is one of GitHub's own error names from a fixed list (or
+    ``"other"``), never free text from the answer.
+    ``configuration_problem`` is True when retrying cannot help because the
+    client secret or the callback URL in the settings is wrong.
+    """
+
+    def __init__(self, reason: str, *, configuration_problem: bool = False) -> None:
+        self.reason = reason
+        self.configuration_problem = configuration_problem
+        super().__init__(f"GitHub refused the authorization code ({reason}).")
+
+
+class UserTokenRejectedError(GitHubAppError):
+    """GitHub rejected a user access token (HTTP 401): revoked or expired."""
+
+    def __init__(self) -> None:
+        super().__init__("GitHub rejected the user access token (HTTP 401).")
+
+
+class TokenRefreshRefusedError(GitHubAppError):
+    """GitHub refused to exchange a refresh token for new tokens.
+
+    ``reason`` is one of GitHub's error names from a fixed list (or
+    ``"other"``), never free text. ``token_is_dead`` is True only when
+    GitHub said the refresh token itself is wrong, used or expired: then
+    the user has to sign in again. A wrong client secret, for example, is
+    OUR mistake and must not cost every user their stored tokens.
+    """
+
+    def __init__(self, reason: str, *, token_is_dead: bool) -> None:
+        self.reason = reason
+        self.token_is_dead = token_is_dead
+        super().__init__(f"GitHub refused the token refresh ({reason}).")
+
+
+class UserRequestRefusedError(GitHubAppError):
+    """GitHub answered 403 or 404 to a request made as a user.
+
+    The user may not see what was asked for, or it does not exist. Not a
+    rate limit (that is ``GitHubUnavailableError``) and not a rejected
+    token (``UserTokenRejectedError``).
+    """
+
+    def __init__(self, status_code: int) -> None:
+        self.status_code = status_code
+        super().__init__(f"GitHub refused the request (HTTP {status_code}).")
+
+
+class ListingTooLargeError(GitHubAppError):
+    """A listing needs more requests than one sync is allowed to make."""
+
+    def __init__(self) -> None:
+        super().__init__("The listing exceeds the request limit of one sync.")

@@ -11,6 +11,9 @@ makes three read-only calls plus one token request:
 
 It prints names, ids, permission names and expiry times. It never prints
 the JWT, the token or anything about the key except its size.
+
+Before that it says whether "Sign in with GitHub" is configured and which
+callback URL must be registered at GitHub. The client secret is never shown.
 """
 
 import asyncio
@@ -19,7 +22,7 @@ import sys
 from pydantic import ValidationError
 
 from app.core.clock import utc_now
-from app.core.config import get_settings
+from app.core.config import Settings, get_settings
 from app.core.logging import configure_logging
 from app.core.redis_client import create_redis
 from app.github.app_auth import build_github_app_auth
@@ -40,6 +43,7 @@ async def run() -> int:
             _print(f"  {name}: {error['msg']}")
         return 1
     configure_logging("WARNING", settings.log_format)
+    _print_sign_in(settings)
 
     redis = create_redis(settings)
     try:
@@ -89,6 +93,34 @@ async def run() -> int:
             return 1
     finally:
         await redis.aclose()
+
+
+def _print_sign_in(settings: Settings) -> None:
+    """Facts about "Sign in with GitHub". Nothing is sent anywhere."""
+    if settings.github_sign_in_configured:
+        _print(
+            "Sign in with GitHub: client id, client secret and encryption key are set."
+        )
+    else:
+        _print("Sign in with GitHub: not configured. It needs all of:")
+        for name, present in (
+            ("GITHUB_APP_CLIENT_ID", settings.github_app_client_id is not None),
+            (
+                "GITHUB_APP_CLIENT_SECRET",
+                settings.github_app_client_secret is not None,
+            ),
+            # Whether a key is set, and how many. Never the key.
+            ("TOKEN_ENCRYPTION_KEYS", bool(settings.encryption_keys())),
+        ):
+            _print(f"   {name}: {'set' if present else 'MISSING'}")
+    if len(settings.encryption_keys()) > 1:
+        _print(
+            f"   {len(settings.encryption_keys())} encryption keys are configured: "
+            "run `uv run poe rotate-encryption-keys`, then remove the old ones."
+        )
+    _print(f"   Callback URL to register at GitHub: {settings.oauth_callback_url}")
+    if not settings.sign_in_allowed_here:
+        _print("   Switched off here: sign-in is local-only for now.")
 
 
 def _names(permissions: dict[str, str]) -> str:

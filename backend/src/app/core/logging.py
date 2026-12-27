@@ -40,6 +40,10 @@ _SECRET_KEY_PARTS = (
     "credential",
     "private_key",
     "session",
+    # The keys that encrypt stored user tokens, and the CSRF token.
+    "encryption_key",
+    "fernet",
+    "csrf",
 )
 
 # A key that IS one of these holds content that must not be logged.

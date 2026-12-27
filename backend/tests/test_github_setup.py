@@ -102,10 +102,14 @@ def test_no_setting_can_hold_the_key_itself() -> None:
     # variable would show up in `docker inspect`, crash dumps and CI logs.
     github_fields = {name for name in Settings.model_fields if "github" in name}
 
-    # The webhook secret is a different thing: a shared secret that must
-    # exist as a value on both sides. The private KEY has no field.
+    # The webhook secret and the client secret are a different thing:
+    # shared secrets that must exist as a value on both sides. The private
+    # KEY has no field.
     assert github_fields == {
+        # Numeric ids of GitHub accounts. Public numbers, not a key.
+        "admin_github_ids",
         "github_app_client_id",
+        "github_app_client_secret",
         "github_app_private_key_path",
         "github_webhook_secret",
     }
@@ -457,21 +461,32 @@ def test_only_the_github_package_imports_githubkit_and_jwt() -> None:
     assert offenders == []
 
 
-def test_only_one_module_talks_http_to_github() -> None:
+def test_only_three_modules_talk_http_to_github() -> None:
     users = sorted(
         path.name
         for path in (SOURCE_DIR / "github").glob("*.py")
         if "githubkit" in _imports(path)
     )
 
-    assert users == ["client.py"]
+    # client.py acts as the App, oauth.py signs a user in and refreshes
+    # their tokens, user_api.py asks what a user may see.
+    assert users == ["client.py", "oauth.py", "user_api.py"]
 
 
 def test_only_the_key_module_reads_key_files_or_signs() -> None:
     users = sorted(
-        path.name
-        for path in SOURCE_DIR.rglob("*.py")
-        if _imports(path) & {"cryptography", "jwt"}
+        path.name for path in SOURCE_DIR.rglob("*.py") if _imports(path) & {"jwt"}
     )
 
     assert users == ["app_key.py"]
+
+
+def test_only_two_modules_use_the_cryptography_library() -> None:
+    users = sorted(
+        path.name
+        for path in SOURCE_DIR.rglob("*.py")
+        if any(name.split(".")[0] == "cryptography" for name in _imports(path))
+    )
+
+    # The App's private key, and the cipher for stored user tokens.
+    assert users == ["app_key.py", "token_cipher.py"]
