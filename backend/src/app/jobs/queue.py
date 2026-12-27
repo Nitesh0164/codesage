@@ -15,6 +15,9 @@ from app.core.config import Settings
 
 WEBHOOK_JOB_NAME = "process_github_webhook"
 RECOVERY_JOB_NAME = "recover_webhook_deliveries"
+SESSION_PURGE_JOB_NAME = "purge_ended_sessions"
+ACCESS_SYNC_JOB_NAME = "sync_user_access"
+ACCESS_DISPATCH_JOB_NAME = "dispatch_access_syncs"
 
 _SOCKET_TIMEOUT_SECONDS = 2.0
 
@@ -55,6 +58,19 @@ class JobQueue:
             # arq refuses a second job with the same id while the first one
             # is still queued or running.
             _job_id=f"github-delivery:{delivery_id}",
+        )
+        return job is not None
+
+    async def enqueue_access_sync(self, user_id: int) -> bool:
+        """Queue the access sync of one user. False if one is already
+        waiting or running: there is never more than one job per user.
+
+        Like a delivery job this is only a pointer. Whether a user is due
+        is recorded in PostgreSQL, and the worker's dispatcher queues every
+        due user once a minute, so a lost job is only a short delay.
+        """
+        job = await self._redis.enqueue_job(
+            ACCESS_SYNC_JOB_NAME, user_id, _job_id=f"access-sync:{user_id}"
         )
         return job is not None
 

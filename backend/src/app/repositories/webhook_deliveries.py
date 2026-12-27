@@ -51,7 +51,7 @@ class DeliveryOverview:
 
 def _require(ctx: SystemContext) -> None:
     if not isinstance(ctx, SystemContext):
-        raise TypeError("a SystemContext (or, later, a user) is required")
+        raise TypeError("a SystemContext is required")
 
 
 async def lock_or_create_delivery(

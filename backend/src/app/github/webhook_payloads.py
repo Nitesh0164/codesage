@@ -48,6 +48,12 @@ class RepositoryData(BaseModel):
     private: StrictBool
 
 
+class SenderData(BaseModel):
+    model_config = _CONFIG
+
+    id: GitHubId
+
+
 class InstallationEvent(BaseModel):
     """`installation`: created, deleted, suspend, unsuspend, ..."""
 
@@ -67,10 +73,16 @@ class InstallationRepositoriesEvent(BaseModel):
     repositories_removed: tuple[RepositoryData, ...] = ()
 
 
-class SenderData(BaseModel):
+class SenderEvent(BaseModel):
+    """Any event, read only for the account that caused it.
+
+    Used next to the event's own model, never instead of it: whether an
+    installation event is stored must not depend on its ``sender``.
+    """
+
     model_config = _CONFIG
 
-    id: GitHubId
+    sender: SenderData
 
 
 class AuthorizationEvent(BaseModel):

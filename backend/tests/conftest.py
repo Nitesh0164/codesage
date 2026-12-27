@@ -47,6 +47,7 @@ from support.database import (
     truncate_app_tables,
     verify_test_database,
 )
+from support.isolation import World, build_world
 from support.redis import (
     TEST_REDIS_HOST,
     TEST_REDIS_PORT,
@@ -302,3 +303,49 @@ def app_key_file(tmp_path: Path, rsa_private_key_pem: bytes) -> Path:
     path = tmp_path / "test-only.private-key.pem"
     path.write_bytes(rsa_private_key_pem)
     return path
+
+
+# --- Tenant isolation ----------------------------------------------------------
+
+
+async def _world(
+    make_settings: SettingsFactory, engine: AsyncEngine, factory: SessionFactory
+) -> World:
+    # The webhook route needs a secret to verify signatures with.
+    app = create_app(make_settings(github_webhook_secret=TEST_WEBHOOK_SECRET))
+    log = io.StringIO()
+    configure_logging("INFO", "json", stream=log)
+    world = await build_world(app, factory, engine=engine)
+    world.log = log
+    return world
+
+
+@pytest.fixture
+async def world(
+    make_settings: SettingsFactory,
+    db_engine: AsyncEngine,
+    session_factory: SessionFactory,
+) -> AsyncIterator[World]:
+    """Two installations, five repositories, four people, in the test
+    database, behind the real app with the real services. Rolled back
+    afterwards. See ``tests/support/isolation.py``."""
+    built = await _world(make_settings, db_engine, session_factory)
+    try:
+        yield built
+    finally:
+        await built.client.aclose()
+
+
+@pytest.fixture
+async def committed_world(
+    make_settings: SettingsFactory,
+    db_engine: AsyncEngine,
+    committing_sessions: SessionFactory,
+) -> AsyncIterator[World]:
+    """The same world with sessions that really commit, each on its own
+    connection: for requests that run at the same time."""
+    built = await _world(make_settings, db_engine, committing_sessions)
+    try:
+        yield built
+    finally:
+        await built.client.aclose()

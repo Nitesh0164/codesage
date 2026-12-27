@@ -97,7 +97,8 @@ token, which is cached in Redis until shortly before it expires. Tokens with
 different repository or permission scopes never share a cache entry.
 
 1. On GitHub: Settings, Developer settings, GitHub Apps, **New GitHub App**.
-   Give it a unique name and any homepage URL, leave the callback URL empty,
+   Give it a unique name and any homepage URL, leave the callback URL empty
+   for now (sign-in adds one, see below),
    untick **Webhook: Active**, set **Repository permissions: Metadata:
    Read-only** and nothing else, and choose **Only on this account**.
 2. On the App's page, note the **Client ID**, then **Generate a private
@@ -115,6 +116,320 @@ Set-Location backend
 uv run poe up            # the token cache needs Redis
 uv run poe github-check
 ```
+
+### Sign in with GitHub (development)
+
+`GET /auth/github/login` sends the browser to GitHub; GitHub sends it back
+to `GET /auth/github/callback`. CodeSage then knows which GitHub account is
+in front of it. It never sees a password.
+
+```text
+browser  -> /auth/github/login?next=/some/page
+            one-time state + PKCE secret stored in Redis (10 minutes)
+         <- 302 to github.com, plus a short-lived HttpOnly cookie
+browser  -> GitHub (sign in, approve)
+browser  -> /auth/github/callback?code=...&state=...
+            state read and deleted in one step; cookie compared
+            code + client secret + PKCE secret -> user token (server to server)
+            GET /user -> id and login
+            user, encrypted tokens and session written in one transaction
+         <- 302 to /some/page, sign-in cookie removed, session cookie set
+```
+
+What protects it:
+
+- **State, once, for ten minutes.** Redis keeps only a hash of the state
+  and deletes the entry in the same step that reads it, so a callback link
+  works a single time.
+- **The same browser.** A cookie marks the browser that started the
+  sign-in; a callback from any other browser is refused. That stops a
+  forged link from signing a victim in as somebody else. The cookie is
+  HttpOnly everywhere and `Secure` with the `__Host-` prefix wherever the
+  address is https, and always in production.
+- **Server-side exchange.** The client secret and the code travel in a
+  request body from the API to GitHub, never in a URL. PKCE is used on top.
+- **Fixed redirects.** The callback URL comes from `APP_BASE_URL`, never
+  from a request header. `next` must be a plain path on CodeSage: other
+  sites, backslashes, control characters and encoded forms of them (also
+  encoded several times) are replaced by `/`.
+- **Nothing in the logs** but the numeric GitHub user id and a fixed word
+  for the outcome: no code, state, cookie value, secret or token.
+
+A sign-in that fails ends on `/login?error=<word>`, where the word is one
+of `state_invalid`, `access_denied`, `github_error`, `unavailable`.
+
+Limits for now:
+
+- **Local only.** The sign-in routes, `/api/v1/me` and `/auth/logout`
+  answer 404 in production and for any `APP_BASE_URL` that is not this
+  machine. They are open to anyone who can reach them and each sign-in
+  writes to Redis and PostgreSQL, so rate limiting must exist before they
+  are exposed.
+- The stored GitHub tokens are used and renewed by the access sync
+  (see "Repository access" below), never by a route.
+- One sign-in at a time per browser: starting a second one replaces the
+  cookie of the first.
+
+Setup, on the page of your development GitHub App:
+
+1. **Callback URL**: `http://127.0.0.1:5174/auth/github/callback`
+   (`uv run poe github-check` prints the exact value for your settings).
+2. Leave **Expire user authorization tokens** on, and leave **Request user
+   authorization (OAuth) during installation** and **Enable Device Flow**
+   off.
+3. **Client secrets**: generate one and put it into `.env` as
+   `GITHUB_APP_CLIENT_SECRET`. GitHub shows it once. Keep `APP_BASE_URL`
+   at `http://127.0.0.1:5174`.
+4. **Encryption key**: run `uv run poe new-encryption-key` and put the
+   printed key into `.env` as `TOKEN_ENCRYPTION_KEYS`. Without it sign-in
+   answers 503, because the tokens could not be stored safely.
+
+```powershell
+Set-Location backend
+uv run poe up
+uv run poe db-upgrade          # once, and after each new migration
+uv run poe dev                 # terminal 1: the API on 8100
+Set-Location ..\frontend
+npm.cmd run dev                # terminal 2: the frontend on 5174
+```
+
+Then open `http://127.0.0.1:5174/auth/github/login` in the browser. The
+frontend dev server passes `/auth` and `/api` on to the API, so pages, API
+and sign-in share one address, as they will behind Caddy. Use `127.0.0.1`,
+not `localhost`: a cookie belongs to one host name.
+
+### Users, sessions and stored tokens (development)
+
+A confirmed sign-in is written down in **one database transaction**: the
+user row is created or updated, the GitHub tokens are stored encrypted, the
+session this browser had before is ended, a new session is created, and
+sessions over the limit are ended. If any step fails, none of it happened
+and the browser lands on `/login?error=unavailable` without a cookie.
+
+| Route | Answer |
+|---|---|
+| `GET /api/v1/me` | 200 with the user, the session's end time and the CSRF token; 401 when not signed in |
+| `POST /auth/logout` | 204; the session is ended on the server and the cookie removed |
+
+**Sessions**
+
+- The cookie (`codesage_session`, or `__Host-codesage_session` with `Secure`
+  over https) holds 32 random bytes. It is HttpOnly and `SameSite=Lax`. The
+  database stores only the SHA-256 hash of the token, so a copy of the
+  database signs nobody in.
+- A session ends 7 days after sign-in (`SESSION_MAX_AGE_HOURS`), after 24
+  hours without use (`SESSION_IDLE_HOURS`), at logout, or when the same
+  browser signs in again. Every sign-in gets a new token.
+- At most 10 sessions per user; an eleventh ends the oldest. The limit
+  holds when sign-ins arrive at the same moment: each one first locks the
+  user's row, so they run one after the other.
+- Logout ends the session, not the account: the stored GitHub tokens stay
+  for the next sign-in. A user without any live session is not synced.
+- If the database cannot be reached, `/api/v1/me` answers 503, not 401, so
+  a short outage does not look like "you were signed out".
+
+**CSRF**
+
+Every request with a session that can change something (any method except
+GET, HEAD, OPTIONS) is checked in the one dependency that turns the cookie
+into a user, so no route can skip it:
+
+1. an `Origin` header, if present, must equal `APP_BASE_URL`;
+2. `Sec-Fetch-Site: cross-site` is refused;
+3. the header `X-CSRF-Token` must carry the token from `/api/v1/me`,
+   compared in constant time.
+
+The token is an HMAC of the session token. Nothing extra is stored, it is
+different for every session, and it cannot be turned back into the session
+token. It is accepted only in the header, never in a query string, form
+field or cookie: another site can make a browser send those, but not a
+custom header. A refused request answers 403 `csrf_failed` and changes
+nothing. A logout without a valid session answers 204 and leaves the
+cookie alone, so a forged request cannot sign anyone out.
+
+`/api/v1/me` and every error answer carry `Cache-Control: no-store`.
+
+**Stored tokens and key rotation**
+
+GitHub access and refresh tokens are encrypted with Fernet (AES-128-CBC
+plus HMAC-SHA256) before they reach PostgreSQL. Each value is bound to its
+user and its purpose: a ciphertext copied into another user's row, or from
+the refresh column into the access column, does not open. No API returns a
+token, and no log line contains one.
+
+`TOKEN_ENCRYPTION_KEYS` holds one key or several, separated by commas. The
+**first** key encrypts; **all** keys can decrypt. To replace a key:
+
+```powershell
+Set-Location backend
+uv run poe new-encryption-key      # 1. prints a new key
+# 2. In .env put it FIRST: TOKEN_ENCRYPTION_KEYS=<new>,<old>
+#    then restart the API and the worker.
+uv run poe rotate-encryption-keys  # 3. re-encrypts every row with <new>
+# 4. In .env remove <old>: TOKEN_ENCRYPTION_KEYS=<new>   and restart again.
+```
+
+The rotation command prints counts only, works page by page (each page is
+one transaction), and can be run again at any time. Removing a key before
+step 3 makes the rows written with it unreadable: those users simply have
+to sign in again. Keep the key out of the repository and out of chats; if
+it leaks, rotate it.
+
+A worker job deletes sessions that ended more than 7 days ago, once an
+hour.
+
+### Repository access (development)
+
+Which repositories a signed-in user may see is **copied from GitHub**, never
+decided by CodeSage: a row in `repo_access` says "this user has this
+permission on this repository, as GitHub reported at this time". Nothing in
+CodeSage can grant access; it can only repeat what GitHub said, and only for
+a while.
+
+**The sync** (a worker job, per user)
+
+1. Get a working GitHub token for the user (renewing it first if it expires
+   within 5 minutes).
+2. Ask GitHub, with the user's own token: `GET /user/installations`, then
+   `GET /user/installations/{id}/repositories` for every installation
+   CodeSage knows and that is not suspended. Each repository carries the
+   user's permission flags; the highest one is kept (`read`, `triage`,
+   `write`, `maintain`, `admin`).
+3. In **one transaction** replace the user's rows with that answer and note
+   the time the sync *started*.
+
+A sync runs right after sign-in, then every `ACCESS_SYNC_INTERVAL_MINUTES`
+(15) while the user has a live session, and soon after an installation
+event that the user caused. A job every minute (`dispatch_access_syncs`)
+queues what is due; the request itself lives in PostgreSQL, so an emptied
+Redis loses nothing.
+
+**Fail closed**
+
+- A user's rows count only while their last *complete* sync is younger than
+  `ACCESS_MAX_AGE_MINUTES` (45). When GitHub cannot be reached, the old
+  answer keeps counting until it is too old, then counts for nothing. The
+  dispatcher also deletes rows that old.
+- A row counts only if it was written by the user's latest sync, its
+  repository still belongs to the installation it was listed under, and
+  that installation is neither suspended nor uninstalled.
+- Uninstalling or suspending the App, or removing repositories from it,
+  deletes the affected rows of **all** users in the same transaction as the
+  webhook event. Nobody waits for a sync to lose access.
+- A sync that was started before a newer change (another sync finished, the
+  user signed in again, the tokens were renewed or deleted) is thrown away.
+  An old job can therefore never write back what was taken away since.
+- A listing that is incomplete, too large (more than 40 requests or 90
+  seconds), or interrupted stores nothing.
+
+**GitHub's rate limit.** The client never sleeps and retries. A rate-limited
+sync stops, stores nothing and is not tried again before the time GitHub
+asked for (at least 1 minute, at most 1 hour; other failures: 2 minutes).
+A queued job checks again **when it starts** whether the user is still due,
+with the same rule the dispatcher uses. A job queued twice, or queued by a
+sign-in during a waiting time, therefore never reaches GitHub early.
+
+**Token renewal.** An access token lives 8 hours, a refresh token 6 months,
+and a refresh token works **once**. Two jobs renewing at the same moment
+would make the second one fail and look like a revoked user, so a renewal
+takes the user's row lock first, checks again whether another job already
+renewed, and only then sends the one request. It is never retried.
+
+**When access ends**
+
+| What happened | What CodeSage does |
+|---|---|
+| The user revoked the App at GitHub (`github_app_authorization` event) | deletes the stored tokens and the user's access rows, ends **all** their sessions |
+| GitHub answers 401 to the user's token | the same |
+| GitHub says the refresh token is dead, or the tokens expired with nothing to renew them | the same |
+| GitHub is down, rate limited, or answers something unexpected | nothing is deleted; the rows age |
+
+The account row stays; signing in again starts from zero access until the
+next sync.
+
+**Looking at it**
+
+```powershell
+Set-Location backend
+uv run poe access-check                            # ids, times and counts; changes nothing
+uv run poe access-check --sync <user id>           # one sync now (asks the real GitHub)
+uv run poe access-check --refresh <user id>        # renew the tokens now (real GitHub)
+uv run poe access-check --revoke-event <GitHub id> # signed synthetic "revoked" event to the local API
+uv run poe access-check --record-installations <user id>
+```
+
+The last one is a development aid. Real webhook delivery is switched off, so
+CodeSage never hears that the App was installed anywhere. It asks GitHub for
+the user's installations and sends each to the local API as the signed
+`installation` event GitHub would have delivered. It only runs against a
+loopback address. The command prints ids and counts, never a token, a login
+or a repository name. `GET /api/v1/me` shows `access_synced_at`.
+
+Known limits: a collaborator removed at GitHub keeps their rows until the
+next sync (up to 15 minutes, 45 if GitHub is unreachable); after an
+installation event only the user who caused it is synced at once, the
+others within 15 minutes; a user with more repositories than fit in one
+sync's request budget gets no access.
+
+### Repositories and administrators (development)
+
+Two groups of routes read what the access sync stored. Like `/api/v1/me`
+they exist only where sign-in is allowed (this machine), until rate
+limiting is built.
+
+| Route | For | Answer |
+|-------|-----|--------|
+| `GET /api/v1/repos` | a signed-in user | their own repositories, with their role; `?limit=` (1-100, default 50) and `?after=` |
+| `GET /api/v1/repos/{repo_id}` | a signed-in user | one of them (`repo_id` is CodeSage's id, not GitHub's) |
+| `GET /api/v1/admin/repositories` | an administrator | every repository of every account |
+| `GET /api/v1/admin/audit-log` | an administrator | what administrators did, newest first; `?before=` |
+
+**One rule for users: `require_repo_access(user, repo_id, min_permission)`.**
+It answers 404 for all of these, with the same text: no such repository,
+somebody else's repository, access not confirmed with GitHub recently
+enough (`ACCESS_MAX_AGE_MINUTES`), repository removed, installation
+suspended or uninstalled, role too low. The reason is in the log
+(`repo_access_denied`, ids only).
+
+How it cannot be skipped or outrun:
+
+- The check returns a **grant**. The functions that read a repository take
+  the grant, not an id, so there is no way to read without having checked.
+- The check **locks the user's access row** (`SELECT ... FOR SHARE`) before
+  it looks. A revocation, an uninstall or a sync that lowers the role has
+  to change that row and waits until the request is finished.
+- A grant is tied to **its database transaction**. Kept and used later, it
+  is refused.
+- Every read repeats the access conditions in its own statement.
+
+**Administrators** are the GitHub accounts listed in `ADMIN_GITHUB_IDS`
+(numeric ids, comma-separated, in `.env`). Nothing else makes one: there is
+no admin column and no route that grants it. Restart the API after
+changing the list.
+
+- All `/api/v1/admin` routes share one dependency. It checks the list,
+  writes one row to `audit_log` and only then lets the route run. If the
+  row cannot be written the answer is 503 and nothing happens.
+- Everybody else gets 404 for every address and method under
+  `/api/v1/admin`, existing or not.
+- `audit_log` holds ids and fixed names (who, which action, which route,
+  which request). It is append-only: the database refuses `UPDATE` and
+  `DELETE` on it with a trigger.
+- No admin answer contains a token, a session or a key.
+- `GET /api/v1/me` has `is_admin`, for showing the admin menu. It grants
+  nothing.
+
+Known limits:
+
+- A refusal still tells the caller the time it took. "No row" is answered
+  one query sooner than "a row that does not count"; both are about the
+  caller's OWN access, never about somebody else's repository.
+- A signed-in user's `POST` without the CSRF header gets 403 everywhere,
+  also under `/api/v1/admin`.
+- `TRUNCATE` and dropping the table are not covered by the trigger; the
+  application's database user owns the table.
+- Refused admin attempts are in the application log
+  (`admin_access_denied`), not in `audit_log`.
 
 ### GitHub webhooks (development)
 
@@ -231,6 +546,9 @@ uv run poe db-current   # show which migration the database is at
 |---|---|
 | `0001` | `installations`, `repositories` |
 | `0002` | `webhook_deliveries` |
+| `0003` | `users`, `user_credentials`, `sessions` |
+| `0004` | `repo_access`; three sync timestamps on `users` |
+| `0005` | `audit_log`, with the trigger that makes it append-only |
 
 Run `db-upgrade` once after cloning and again whenever a new migration
 arrives. The tests migrate the throwaway test database themselves. There is
@@ -319,11 +637,34 @@ uv run poe test-up     # start both test services and wait until healthy
 uv run poe test        # all tests
 uv run poe test-cov    # all tests + coverage report; fails below 80%
 uv run poe test-unit   # only the tests that need neither service
+uv run poe test-isolation   # only the tenant isolation suite (see below)
 uv run poe test-down   # remove both test services (their data disappears)
 ```
 
 Without the test services, the tests that need them fail with a message
 that names `uv run poe test-up`. They are never skipped silently.
+
+#### The tenant isolation suite
+
+`backend/tests/test_isolation_*.py` ask one question of the whole API: can
+anybody ever see or change something that is not theirs?
+
+- **The world** (`backend/tests/support/isolation.py`): two installations,
+  five repositories (one of them shared by two users with different roles),
+  four signed-in people (one an administrator, one with access to nothing)
+  and a visitor. It is built through the real code paths, and the sessions
+  are real rows looked up by the real session service.
+- **The model**: a few dictionaries that say what should be visible. Every
+  event (a sync, a suspension, a moved repository, a revocation, time
+  passing) is applied to the database and to the model; then every actor
+  asks every address and the answers are compared.
+- **The route table** (`ROUTES`): one rule per address and method. A route
+  the app serves that has no rule fails the suite, so **a new endpoint needs
+  a line there** that says who may call it and, for a repository route,
+  which permission it needs.
+- **Reproducible**: the clock is moved by hand and the random sequences of
+  events come from ten fixed seeds. A failure names its seed and the events
+  so far; running the test again gives the same failure.
 
 ### Pre-commit hooks
 

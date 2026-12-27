@@ -15,6 +15,7 @@ import structlog
 from starlette.datastructures import Headers, MutableHeaders
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
+from app.api.paths import API_PATH_PREFIX
 from app.api.responses import error_response
 
 log = structlog.get_logger(__name__)
@@ -61,7 +62,18 @@ class RequestContextMiddleware:
             if message["type"] == "http.response.start":
                 response_started = True
                 status_code = message["status"]
-                MutableHeaders(scope=message)[REQUEST_ID_HEADER] = request_id
+                headers = MutableHeaders(scope=message)
+                headers[REQUEST_ID_HEADER] = request_id
+                # Answers of the API are personal or can change at any
+                # moment, and that includes the refusals: the 404 for a
+                # repository may be a 200 after the next access sync. Set
+                # HERE because a header a route puts on its answer is lost
+                # when the route ends with an error instead.
+                if (
+                    scope["path"].startswith(API_PATH_PREFIX)
+                    and "cache-control" not in headers
+                ):
+                    headers["Cache-Control"] = "no-store"
             await send(message)
 
         try:

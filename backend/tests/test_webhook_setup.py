@@ -21,7 +21,10 @@ from app.github.webhook_events import HANDLED_EVENTS
 from app.github.webhook_signature import SIGNATURE_HEADER, verify_signature
 from app.jobs import worker as worker_module
 from app.jobs.queue import (
+    ACCESS_DISPATCH_JOB_NAME,
+    ACCESS_SYNC_JOB_NAME,
     RECOVERY_JOB_NAME,
+    SESSION_PURGE_JOB_NAME,
     WEBHOOK_JOB_NAME,
     deserialize_job,
     redis_settings_from,
@@ -87,7 +90,13 @@ async def test_worker_is_built_from_the_settings(
 
     worker = build_worker(settings, burst=True)
 
-    assert list(worker.functions) == [WEBHOOK_JOB_NAME, RECOVERY_JOB_NAME]
+    assert list(worker.functions) == [
+        WEBHOOK_JOB_NAME,
+        ACCESS_SYNC_JOB_NAME,
+        RECOVERY_JOB_NAME,
+        ACCESS_DISPATCH_JOB_NAME,
+        SESSION_PURGE_JOB_NAME,
+    ]
     function = worker.functions[WEBHOOK_JOB_NAME]
     # Results are never kept, and a job cannot run forever.
     assert function.keep_result_s == 0
@@ -140,8 +149,10 @@ def test_worker_sweeps_at_startup_and_then_every_minute(
 ) -> None:
     worker = build_worker(make_settings(), burst=True)
 
-    (sweep,) = worker.cron_jobs
+    sweep, dispatch, purge = worker.cron_jobs
     assert sweep.name == RECOVERY_JOB_NAME
+    assert dispatch.name == ACCESS_DISPATCH_JOB_NAME
+    assert purge.name == SESSION_PURGE_JOB_NAME
     # Without the run at startup, deliveries left behind by a crash would
     # wait up to a minute after every restart.
     assert sweep.run_at_startup is True

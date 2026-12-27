@@ -98,7 +98,11 @@ def test_github_address_is_a_constant_not_a_setting() -> None:
     # No setting may redirect requests that carry credentials.
     for name in Settings.model_fields:
         assert "github_api" not in name
-        assert "base_url" not in name
+        # `app_base_url` is CodeSage's OWN address in the browser. Nothing
+        # with a credential is ever sent to it; it only builds redirects.
+        assert "base_url" not in name or name == "app_base_url"
+        assert "authorize_url" not in name
+        assert "access_token_url" not in name
 
 
 async def test_unmocked_request_cannot_leave_the_machine(

@@ -93,6 +93,48 @@ async def test_second_migration_adds_and_removes_only_the_delivery_table(
     assert "queued" in str(due["dialect_options"]["postgresql_where"])
 
 
+async def test_third_migration_adds_and_removes_only_the_user_tables(
+    db_engine: AsyncEngine, db_schema: None
+) -> None:
+    await downgrade_test_database(db_engine, "0002")
+    try:
+        # Back at 0002: users, their tokens and their sessions are gone,
+        # everything older is untouched.
+        assert await _tables(db_engine) == {
+            "alembic_version",
+            "installations",
+            "repositories",
+            "webhook_deliveries",
+        }
+    finally:
+        await upgrade_test_database(db_engine)
+
+    assert await _tables(db_engine) == {"alembic_version", *APP_TABLES}
+    async with db_engine.connect() as connection:
+        inspector = await connection.run_sync(
+            lambda sync: (
+                inspect(sync).get_foreign_keys("sessions"),
+                inspect(sync).get_foreign_keys("user_credentials"),
+                inspect(sync).get_unique_constraints("sessions"),
+                inspect(sync).get_indexes("sessions"),
+                inspect(sync).get_check_constraints("sessions"),
+            )
+        )
+        assert await connection.run_sync(_differences) == []
+    session_keys, credential_keys, unique, indexes, checks = inspector
+    # Tokens and sessions never outlive their user.
+    for (key,) in (session_keys, credential_keys):
+        assert key["referred_table"] == "users"
+        assert key["options"]["ondelete"] == "CASCADE"
+    assert [u["column_names"] for u in unique] == [["token_sha256"]]
+    assert [i["column_names"] for i in indexes if not i["unique"]] == [["user_id"]]
+    assert {check["name"] for check in checks} == {
+        "ck_sessions_token_sha256_length",
+        "ck_sessions_expires_after_creation",
+        "ck_sessions_seen_after_creation",
+    }
+
+
 async def test_migrations_run_down_to_nothing_and_up_again(
     db_engine: AsyncEngine, db_schema: None
 ) -> None:
@@ -117,7 +159,7 @@ async def test_upgrading_twice_is_harmless(
         version = (
             await connection.execute(text("SELECT version_num FROM alembic_version"))
         ).scalars()
-        assert list(version) == ["0002"]
+        assert list(version) == ["0005"]
 
 
 async def test_rebuild_discards_whatever_an_earlier_run_left_in_the_database(
@@ -168,11 +210,17 @@ def test_revisions_form_one_line_and_are_numbered() -> None:
     scripts = ScriptDirectory.from_config(Config(str(ALEMBIC_INI)))
 
     # One head = no two migrations claim to follow the same parent.
-    assert scripts.get_heads() == ["0002"]
-    # Each one follows the one before it: 0001 <- 0002 <- ...
+    assert scripts.get_heads() == ["0005"]
+    # Each one follows the one before it: 0001 <- 0002 <- 0003 <- ...
     revisions = list(scripts.walk_revisions())
-    assert [r.revision for r in revisions] == ["0002", "0001"]
-    assert [r.down_revision for r in revisions] == ["0001", None]
+    assert [r.revision for r in revisions] == ["0005", "0004", "0003", "0002", "0001"]
+    assert [r.down_revision for r in revisions] == [
+        "0004",
+        "0003",
+        "0002",
+        "0001",
+        None,
+    ]
     for path in VERSIONS_DIR.glob("0*.py"):
         assert path.name.startswith(f"{path.name[:4]}_")
         source = path.read_text(encoding="utf-8")
@@ -233,7 +281,7 @@ async def test_env_builds_its_connection_from_the_application_settings(
     printed = io.StringIO()
     await asyncio.to_thread(command.current, Config(str(ALEMBIC_INI), stdout=printed))
 
-    assert "0002 (head)" in printed.getvalue()
+    assert "0005 (head)" in printed.getvalue()
 
 
 async def test_offline_mode_is_refused(
@@ -256,5 +304,8 @@ def test_migrations_ship_inside_the_package() -> None:
     assert [p.name for p in sorted(VERSIONS_DIR.glob("0*.py"))] == [
         "0001_installations_repositories.py",
         "0002_webhook_deliveries.py",
+        "0003_users_credentials_sessions.py",
+        "0004_repo_access.py",
+        "0005_audit_log.py",
     ]
     assert not Path(BACKEND_DIR / "migrations").exists()

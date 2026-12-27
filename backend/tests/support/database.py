@@ -155,7 +155,16 @@ async def rollback_session_factory(
 # --- Schema: the migrations, run against the test database ------------------
 
 # The tables the migrations create, children first (the order for TRUNCATE).
-APP_TABLES = ("webhook_deliveries", "repositories", "installations")
+APP_TABLES = (
+    "audit_log",
+    "repo_access",
+    "sessions",
+    "user_credentials",
+    "users",
+    "webhook_deliveries",
+    "repositories",
+    "installations",
+)
 
 _migrated = False
 

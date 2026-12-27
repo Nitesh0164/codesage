@@ -40,8 +40,10 @@ from app.github.webhook_payloads import (
     InstallationEvent,
     InstallationRepositoriesEvent,
     RepositoryData,
+    SenderEvent,
 )
 from app.models import Installation
+from app.repositories import repo_access, users
 from app.repositories.context import SystemContext
 from app.repositories.installations import (
     EventClock,
@@ -51,6 +53,7 @@ from app.repositories.installations import (
     lock_installation,
     remove_all_repositories,
 )
+from app.services.revocation import end_github_access
 
 log = structlog.get_logger(__name__)
 
@@ -66,6 +69,13 @@ AUTHORIZATION_ACTIONS = frozenset({"revoked"})
 # suspended) or was issued with permissions that have changed.
 TOKEN_INVALIDATING_ACTIONS = frozenset(
     {"deleted", "suspend", "new_permissions_accepted"}
+)
+
+# After these, somebody may see MORE than before. Whoever caused the event
+# is synced soon, so they do not wait for the next regular sync. Events
+# that take access away need no sync: the rows are deleted right here.
+ACCESS_GRANTING_ACTIONS = frozenset(
+    {"created", "unsuspend", "new_permissions_accepted", "added"}
 )
 
 _Model = TypeVar("_Model", bound=BaseModel)
@@ -104,6 +114,9 @@ class InstallationSyncService:
         now = self._clock()
         changed = 0
 
+        # Before the installation is locked: users first, installations
+        # second, everywhere (see users.lock_user).
+        await _request_sender_sync(session, action, payload, now)
         row, created = await lock_installation(session, WEBHOOK, _snapshot(data))
         if row.uninstalled_at is not None:
             # Final. Not even a newer "created" changes it: GitHub gives a
@@ -133,12 +146,23 @@ class InstallationSyncService:
             else:  # new_permissions_accepted
                 result = SyncResult.APPLIED
 
+        # For duplicates and stale events too: it only ever deletes rows
+        # that must not exist. Suspended or uninstalled: nobody keeps
+        # access through this installation.
+        access_removed = await repo_access.delete_installation_access(
+            session,
+            WEBHOOK,
+            row.id,
+            all_repositories=(
+                row.uninstalled_at is not None or row.suspended_at is not None
+            ),
+        )
         dropped = (
             await self._drop_tokens(session, data.id)
             if action in TOKEN_INVALIDATING_ACTIONS
             else None
         )
-        _log_result(envelope, result, changed, dropped)
+        _log_result(envelope, result, changed, dropped, access_removed)
         return result
 
     async def on_installation_repositories(
@@ -154,6 +178,10 @@ class InstallationSyncService:
         now = self._clock()
         changed = 0
 
+        # Only an event that adds something can let somebody see more.
+        await _request_sender_sync(
+            session, "added" if event.repositories_added else None, payload, now
+        )
         row, _ = await lock_installation(session, WEBHOOK, _snapshot(data))
         if row.uninstalled_at is not None:
             result = SyncResult.UNINSTALLED
@@ -177,10 +205,20 @@ class InstallationSyncService:
                 )
             result = SyncResult.APPLIED if changed else SyncResult.STALE
 
+        # Removed repositories lose their access rows, for every user and
+        # in this same transaction.
+        access_removed = await repo_access.delete_installation_access(
+            session,
+            WEBHOOK,
+            row.id,
+            all_repositories=(
+                row.uninstalled_at is not None or row.suspended_at is not None
+            ),
+        )
         # The set of repositories changed: a token issued for specific
         # repositories may name one that is gone.
         dropped = await self._drop_tokens(session, data.id)
-        _log_result(envelope, result, changed, dropped)
+        _log_result(envelope, result, changed, dropped, access_removed)
         return result
 
     async def _drop_tokens(self, session: AsyncSession, installation_id: int) -> int:
@@ -203,22 +241,52 @@ class InstallationSyncService:
     async def on_authorization(
         self, session: AsyncSession, envelope: WebhookEnvelope, payload: dict[str, Any]
     ) -> SyncResult:
-        """A user revoked their own authorization of the App.
+        """A user revoked their own authorization of the App at GitHub.
 
-        There are no users or sessions yet (Phase 2), so there is nothing to
-        delete. The event is noted; Phase 2.3 ends the user's sessions here.
+        GitHub rejects that user's tokens from then on, so CodeSage can no
+        longer ask what they may see. In this transaction (the same one
+        that marks the delivery as processed) their stored tokens and
+        access rows are deleted and their login sessions are ended; see
+        ``app.services.revocation``.
+
+        Late deliveries: the event carries no time of its own, so the time
+        it first ARRIVED here is used. If the user signed in after that,
+        they have authorized the App again since, and the old event must
+        not end the new authorization: it is stale. Running the same
+        delivery twice finds nothing left to end the second time.
         """
         if envelope.action not in AUTHORIZATION_ACTIONS:
             return _ignored(envelope)
         event = _validate(AuthorizationEvent, payload, envelope)
         if event is None:
             return SyncResult.INVALID_PAYLOAD
+        removed = ended_logins = 0
+        user = await users.lock_user_by_github_id(session, WEBHOOK, event.sender.id)
+        if user is None:
+            # This account never signed in to CodeSage: nothing to end.
+            result = SyncResult.RECORDED
+        elif user.last_login_at > envelope.received_at:
+            result = SyncResult.STALE
+        else:
+            ended = await end_github_access(
+                session,
+                WEBHOOK,
+                user.user_id,
+                self._clock(),
+                logins_until=envelope.received_at,
+            )
+            removed, ended_logins = ended.repositories_removed, ended.logins_ended
+            result = SyncResult.APPLIED if ended.changed_anything else SyncResult.STALE
+        # Ids and counts. No account name, no token.
         log.info(
             "github_authorization_revoked",
             delivery_id=envelope.delivery_id,
             sender_id=event.sender.id,
+            result=result.value,
+            repositories_removed=removed,
+            logins_ended=ended_logins,
         )
-        return SyncResult.RECORDED
+        return result
 
 
 def _snapshot(data: InstallationData) -> InstallationSnapshot:
@@ -319,8 +387,30 @@ def _ignored(envelope: WebhookEnvelope) -> SyncResult:
     return SyncResult.IGNORED_ACTION
 
 
+async def _request_sender_sync(
+    session: AsyncSession, action: str | None, payload: dict[str, Any], now: datetime
+) -> None:
+    """Ask for an access sync of the account that caused the event.
+
+    Read leniently and apart from the event's own model: an event with a
+    missing or odd ``sender`` is still a valid installation event.
+    """
+    if action not in ACCESS_GRANTING_ACTIONS:
+        return
+    try:
+        sender_id = SenderEvent.model_validate(payload).sender.id
+    except ValidationError:
+        return
+    # Changes nothing if that account never signed in to CodeSage.
+    await users.request_access_sync(session, WEBHOOK, sender_id, now)
+
+
 def _log_result(
-    envelope: WebhookEnvelope, result: SyncResult, changed: int, dropped: int | None
+    envelope: WebhookEnvelope,
+    result: SyncResult,
+    changed: int,
+    dropped: int | None,
+    access_removed: int = 0,
 ) -> None:
     # Ids, names of events and counts. No account or repository names.
     log.info(
@@ -332,4 +422,5 @@ def _log_result(
         result=result.value,
         repositories_changed=changed,
         cache_entries_dropped=dropped,
+        access_rows_removed=access_removed,
     )

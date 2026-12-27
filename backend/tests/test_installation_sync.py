@@ -22,7 +22,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.core.logging import configure_logging
 from app.repositories import installations as store
 from app.services import installations as installations_module
-from app.services.installations import InstallationSyncService, SyncResult
+from app.services.installations import SyncResult
 from support.installations import (
     INSTALLATION_ID,
     LOGIN_MARKER,
@@ -1039,24 +1039,26 @@ async def test_githubs_older_number_timestamps_are_understood(
 # --- User authorization revoked -----------------------------------------------
 
 
-async def test_revoked_authorization_is_noted_and_touches_no_table(
+async def test_revoked_authorization_of_an_unknown_account_changes_nothing(
+    service: TransactionalSync,
+    session_factory: SessionFactory,
     tokens: RecordingTokenCache,
 ) -> None:
-    class NoDatabase:
-        def __getattr__(self, name: str) -> Any:
-            raise AssertionError("this event must not touch the database")
-
-    service = InstallationSyncService(tokens)
+    # What a revocation does to a user who signed in is tested in
+    # test_access_revocation.py. This account never signed in.
+    await _installation(service, "created", 0, (REPO_A,))
+    tokens.dropped.clear()
+    before = await snapshot(session_factory)
     buffer = io.StringIO()
     configure_logging("INFO", "json", stream=buffer)
 
     result = await service.on_authorization(
-        NoDatabase(),  # type: ignore[arg-type]
         envelope("github_app_authorization", "revoked", at(1)),
         {"action": "revoked", "sender": {"id": 31337, "login": LOGIN_MARKER}},
     )
 
     assert result is SyncResult.RECORDED
+    assert await snapshot(session_factory) == before
     logged = buffer.getvalue()
     assert "github_authorization_revoked" in logged
     assert '"sender_id": 31337' in logged

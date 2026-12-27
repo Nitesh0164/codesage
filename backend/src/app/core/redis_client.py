@@ -4,6 +4,7 @@ Creating the client opens no connection; the first command does.
 """
 
 import inspect
+from typing import Any
 
 from redis.asyncio import Redis
 
@@ -21,6 +22,18 @@ def create_redis(settings: Settings) -> Redis:
         socket_timeout=_SOCKET_TIMEOUT_SECONDS,
         decode_responses=True,
     )
+
+
+async def redis_result(value: Any) -> Any:
+    """Await the result of a redis-py call.
+
+    redis-py shares one method signature between its sync and async clients,
+    so the type checker sees "a value or something awaitable". This is the
+    one place that says: here it is awaitable.
+    """
+    if inspect.isawaitable(value):
+        return await value
+    return value
 
 
 async def ping_redis(client: Redis) -> None:

@@ -8,6 +8,7 @@ settings; uvicorn calls it with none and gets the real ones.
 
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
+from datetime import timedelta
 
 import structlog
 from fastapi import FastAPI
@@ -15,17 +16,20 @@ from fastapi import FastAPI
 from app import __version__
 from app.api.error_handlers import register_error_handlers
 from app.api.middleware import RequestContextMiddleware
-from app.api.routes import health, webhooks
+from app.api.paths import API_V1_PREFIX
+from app.api.routes import admin, auth, health, me, repos, webhooks
 from app.core.config import Settings, get_settings
 from app.core.database import create_engine, create_session_factory
 from app.core.logging import configure_logging
 from app.core.redis_client import create_redis
 from app.github.app_auth import build_github_app_auth
 from app.jobs.queue import create_job_queue
+from app.services.accounts import build_login_service
+from app.services.admin import AdminService
+from app.services.repositories import RepositoryService
+from app.services.sessions import SessionService
 
 log = structlog.get_logger(__name__)
-
-API_V1_PREFIX = "/api/v1"
 
 
 @asynccontextmanager
@@ -45,18 +49,44 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     # The queue has its own Redis client (arq needs raw bytes, the client
     # above decodes text). It connects on the first enqueue, not here.
     app.state.job_queue = create_job_queue(settings)
+    # Looks sessions up in PostgreSQL. Needs no secret, so it always exists.
+    app.state.session_service = SessionService(
+        app.state.session_factory, idle=timedelta(hours=settings.session_idle_hours)
+    )
+    # What a signed-in user may see. "Fresh enough" is the same limit the
+    # access sync works with.
+    app.state.repository_service = RepositoryService(
+        app.state.session_factory,
+        max_age=timedelta(minutes=settings.access_max_age_minutes),
+    )
+    # Who is an administrator is decided here, once, from the settings.
+    app.state.admin_service = AdminService(
+        app.state.session_factory, admin_github_ids=settings.admin_ids()
+    )
     try:
         # Loads the App's private key if GitHub is configured (None
         # otherwise). A missing or invalid key stops the startup here, with
         # a message that names the setting and nothing else. Inside the
         # `try`, so the two clients above are still closed in that case.
         app.state.github_app_auth = build_github_app_auth(settings, app.state.redis)
+        # None unless client id, client secret and an encryption key are set.
+        # A sign-in queues the user's access sync through the job queue.
+        app.state.login_service = build_login_service(
+            settings,
+            app.state.redis,
+            app.state.session_factory,
+            app.state.job_queue.enqueue_access_sync,
+        )
         log.info(
             "app_started",
             version=__version__,
             app_env=settings.app_env.value,
             openai_live=settings.openai_live,
             github_app_configured=app.state.github_app_auth is not None,
+            github_sign_in_configured=app.state.login_service is not None,
+            storage_encryption_configured=bool(settings.encryption_keys()),
+            github_sign_in_allowed=settings.sign_in_allowed_here,
+            admins_configured=len(settings.admin_ids()),
         )
         yield
     finally:
@@ -84,6 +114,11 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app.add_middleware(RequestContextMiddleware)
     register_error_handlers(app)
     app.include_router(health.router, prefix=API_V1_PREFIX)
+    app.include_router(me.router, prefix=API_V1_PREFIX)
+    app.include_router(repos.router, prefix=API_V1_PREFIX)
+    app.include_router(admin.router, prefix=API_V1_PREFIX)
     # No version prefix: this URL is registered at GitHub and must not move.
     app.include_router(webhooks.router)
+    # No version prefix either: the callback URL is registered at GitHub.
+    app.include_router(auth.router)
     return app
