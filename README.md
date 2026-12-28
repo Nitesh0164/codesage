@@ -431,6 +431,226 @@ Known limits:
 - Refused admin attempts are in the application log
   (`admin_access_denied`), not in `audit_log`.
 
+### Consent to AI reviews (development)
+
+A review sends changed code to OpenAI's API. That is allowed for a
+repository only after one of its administrators accepted the consent text,
+and only while that consent counts. **Every repository starts without
+consent**: no event, no migration and no default gives one.
+
+So far this exists: the text, the table, the rules, the routes to give
+and withdraw consent, and the reviews switch with the one gate that every
+later review has to pass. Pull request events are put to that gate, and the
+ones that may not be reviewed are recorded (see "Pull request events" below).
+Nothing is reviewed yet and nothing calls OpenAI (the SDK is not even
+installed).
+
+**Two things, both needed.** Reviews may run for a repository only if
+
+1. it has a consent that counts (below), **and**
+2. an administrator switched its reviews on (`repositories.reviews_enabled`).
+
+Consent alone switches nothing on. The switch alone is worth nothing.
+
+| Piece | Where | What it does |
+|---|---|---|
+| The texts | `backend/src/app/core/consent_text.py` | Every version that was ever shown, in code. A test compares each one with a copy in `backend/tests/golden/`: a text that was shown is never edited, a change is a new version. |
+| The setting | `CONSENT_TEXT_VERSION` (default `v1`) | Which text is shown, and the only one whose acceptance counts. CodeSage does not start with a version it has no text for. |
+| The text route | `GET /api/v1/consent-text` | The current text as `{version, title, body}`, for signed-in users (this machine only, like `/api/v1/me`). |
+| The consent routes | `GET`, `POST`, `DELETE /api/v1/repos/{repo_id}/consent` | Read a repository's consent, give it, withdraw it (see below). This machine only, until rate limiting exists. |
+| The live check | `backend/src/app/services/admin_check.py` | Asks GitHub, with the user's own token, whether they administer the repository right now. |
+| The request limit | `CONSENT_CHECK_MAX_REQUESTS` (default `10`) | The most requests one such check may send to GitHub. |
+| The reviews route | `PUT /api/v1/repos/{repo_id}/reviews` | Switches a repository's reviews on or off (see "The reviews switch" below). This machine only, until rate limiting exists. |
+| The gate | `reviews_allowed` in `backend/src/app/repositories/reviews.py` | The one condition "switch on AND a consent that counts for the current text". Every answer that shows `reviews_enabled`, and later every job, asks it. |
+| The records | table `repo_consents` | One row per consent: repository, installation, who (our user id and GitHub's), text version, when; and when, why and by whom it ended. |
+
+**When a consent counts.** One query decides it
+(`active_consents` in `backend/src/app/repositories/consents.py`). All of
+these must hold: not revoked; given for the text version that is
+configured today; given under the installation the repository is in
+today; the repository is not removed; the App is neither uninstalled nor
+suspended.
+
+**What ends a consent, for good.** Ended is final: the database refuses
+to change a revoked row, and refuses to delete any row. A new consent is
+always a new row.
+
+| What happened | Recorded reason |
+|---|---|
+| An administrator withdrew it | `user` (with their user id) |
+| A new text version was accepted | `superseded` |
+| The repository was removed from the installation | `repository_removed` |
+| The repository moved to another installation (transfer) | `repository_moved` |
+| The App was suspended | `installation_suspended` |
+| The App was uninstalled | `installation_ended` |
+
+A repository that comes back (added again, transferred back, App installed
+again) has **no** consent, and neither has any repository of an
+installation whose suspension was lifted; an administrator has to give it
+again. That also holds when GitHub's deliveries overtake each other: a
+"suspend" that arrives after its own "unsuspend" still ends every consent
+given before the suspension was lifted, and a "removed" that arrives after
+the "added" that followed it still ends the consent given before the
+repository came back. A new
+`CONSENT_TEXT_VERSION` ends nothing in the table, and still switches every
+repository off at once, because consents for the old text no longer count.
+
+**Giving and withdrawing.** Every answer is the repository's consent as
+the asker may see it: `{repository_id, active, current_text_version,
+granted_at, granted_by_you, reviews_enabled, can_change}`. It never says
+who else gave it. `reviews_enabled` is the gate's answer (both things
+hold), not the stored switch.
+
+| Request | Who | What it does |
+|---|---|---|
+| `GET .../consent` | anybody who may see the repository | The state. GitHub is not asked. |
+| `POST .../consent` with `{"consent_text_version": "v1", "accepted": true}` | an administrator of the repository | Records the consent. Giving it twice keeps the first. |
+| `DELETE .../consent` | an administrator of the repository | Ends the consent. Where there is none, nothing happens. |
+
+Two things must **both** say `admin` before a consent changes:
+
+1. what CodeSage has stored about the user (`repo_access`, at most
+   `ACCESS_MAX_AGE_MINUTES` old), and
+2. GitHub, asked at that moment with the user's own token (the
+   repositories of the installation that the user can reach, with the
+   user's permissions on each).
+
+No database transaction is open while GitHub is asked. The stored
+permission is checked before the question and again after it, in the
+transaction that writes.
+
+| GitHub's answer | Giving | Withdrawing |
+|---|---|---|
+| `admin` | consent is recorded | consent ends |
+| a clear no: listed without `admin`, not listed, 403/404 for the installation, 401 for the stored token, or no token because the user's GitHub access ended | 404 | 404, **no fallback** |
+| no answer: timeout, network error, 5xx, an unreadable answer, a rate limit | 503 (with `Retry-After` after a rate limit) | consent ends on the stored permission alone, and the withdrawal is written to `audit_log` |
+| the question could not be asked properly: more repositories than the request limit covers, a stored token no configured key opens, a token refresh refused for a reason that is not the user's | 503 | 503, **no fallback** |
+
+Why withdrawing is treated differently: it can only switch the sending of
+code *off*. That must not depend on GitHub being reachable. Giving consent
+switches it *on*, and never happens without GitHub's yes.
+
+The withdrawal without GitHub's answer is recorded in the same transaction
+that ends the consent (either both are stored or neither): action
+`consent.withdraw_unverified.github_unavailable` or
+`consent.withdraw_unverified.github_rate_limited`, the user, the
+repository, the route and the request id.
+
+After a clear no from GitHub, the stored row that said `admin` is deleted
+and a sync is requested. So a second attempt a moment later, while GitHub
+happens to be unreachable, finds nothing to fall back on.
+
+**GitHub's answer is evidence with an age.** The data layer takes it only
+as a sealed object issued by the live check, and refuses it (HTTP 409,
+"try again") if it
+
+- is older than 60 seconds, or from a clock ahead of ours;
+- is about another user, another repository or another installation than
+  the database shows at the moment of writing;
+- (for giving) is from before the repository's consent was last ended by
+  a withdrawal or by GitHub (removal, transfer, suspension, uninstall).
+
+The last rule is what keeps a request that was already under way from
+bringing back a consent that an administrator withdrew a moment ago.
+Giving and withdrawing for one repository also take turns (a PostgreSQL
+advisory lock per repository), so the comparison and the write cannot
+interleave.
+
+Other answers: 401 without a session; 403 `csrf_failed` for a change
+without the `X-CSRF-Token` header; 404 for a repository the user may not
+see or does not administer (the same answer as for one that does not
+exist); 409 `consent_text_mismatch` if the accepted version is not exactly
+the current one (reload the text); 422 for a body that is not exactly an
+acceptance (`"accepted": 1` or `"true"` is not `true`; unknown fields are
+refused). No answer may be stored by a browser (`Cache-Control: no-store`).
+
+**The reviews switch.** `PUT /api/v1/repos/{repo_id}/reviews` with
+`{"enabled": true}` or `{"enabled": false}`. The answer is the same state
+object as above.
+
+| Request | Needs | GitHub asked? |
+|---|---|---|
+| `{"enabled": true}` | a consent that counts, the stored `admin`, and GitHub's `admin` at that moment | yes (not if there is no consent, and not if the reviews are on already) |
+| `{"enabled": false}` | the stored `admin` | never: switching off only stops processing and works while GitHub is down |
+
+Answers of its own: 409 `consent_required` when there is no consent for
+the current text (GitHub is not asked); 503 when GitHub cannot confirm a
+switching on (there is **no fallback** for switching on); 422 for a body
+that is not exactly one of the two above (`1`, `"true"` and unknown fields
+are refused). Everything else as for the consent routes.
+
+**Whatever ends a consent switches the reviews off, and nothing switches
+them back on but a person.** This holds for every row of the table above:
+a withdrawal, a removal, a transfer, a suspension, an uninstall, and a new
+text being accepted (`superseded`). After any of them the repository needs
+a consent that counts *and* a new `PUT ... {"enabled": true}`.
+
+A new `CONSENT_TEXT_VERSION` works in two steps. The moment it is
+configured, every repository shows `reviews_enabled: false`, because no
+consent counts any more (nothing is written). When an administrator
+accepts the new text, the old consent row is ended, which clears the
+stored switch; the reviews stay off until they are switched on again.
+
+The database keeps both halves of this by itself (migration `0008`),
+whatever the code does:
+
+- trigger `repositories_reviews_need_consent`: the switch cannot be turned
+  on, by `INSERT` or `UPDATE`, for a repository without an unrevoked
+  consent given under its present installation;
+- trigger `repo_consents_revocation_disables_reviews`: when a consent row
+  is revoked, the switch of its repository goes off in the same
+  transaction.
+
+The triggers cannot know which text version is current (a setting, not
+data). That part is the gate's.
+
+**A request that is older than a decision does not undo it.** Switching on
+uses GitHub's answer under the same rules as giving consent (60 seconds,
+same user, same place), and is refused with 409 "try again" if, since
+GitHub was asked,
+
+- any consent of the repository ended, for any reason (also `superseded`),
+  or
+- an administrator switched the reviews off. Every switching off records
+  its moment (`repositories.reviews_disabled_at`), also when the reviews
+  were off already; at the very same instant, the switching off wins.
+
+Limits to know:
+
+- While an installation event (removal, transfer, suspension, uninstall)
+  is changing a repository, a withdrawal or a switch for it answers 409
+  "The repository is being changed right now. Try again." A person's
+  request never waits behind an event (that is what rules out deadlocks),
+  and the event ends the consent and the reviews anyway.
+- The lists (`GET /api/v1/repos`, `GET /api/v1/admin/repositories`) show
+  the gate's answer too. Nothing shows the stored switch.
+- An installation with more than `CONSENT_CHECK_MAX_REQUESTS` x 100
+  repositories visible to the user cannot be verified: giving and
+  withdrawing both answer 503 there. Raise the setting (up to 50).
+- Somebody who was made administrator on GitHub a moment ago can give
+  consent only after their next access sync (the stored permission must
+  say so too). Somebody whose stored `admin` GitHub contradicts loses
+  sight of the repository until their next sync.
+- "Ended after GitHub was asked" compares times written by the API and by
+  the worker: their clocks have to agree to well within a second.
+- The consent routes exist on this machine only until rate limiting is
+  built (Phase 4.5): each change makes CodeSage send requests to GitHub.
+- After a suspension is lifted, reviews stay off for every repository of
+  the installation until an administrator consents again and switches
+  them on again, repository by repository.
+- **Withdrawal stops new processing only.** Code that was already sent to
+  OpenAI cannot be recalled; the consent text says so.
+- **Secret detection is not guaranteed** (it is built in Phase 5); the
+  consent text says that too.
+- Consent given by somebody who later loses the `admin` role stays, until
+  an administrator withdraws it.
+- Deliveries that overtake each other are covered for suspensions and
+  removals. If a repository is transferred away and back, and the "added" of
+  the other installation arrives only after the return, that event alone
+  does not end the earlier consent; the "removed" of its own installation does.
+- `TRUNCATE` and dropping the table are not covered by the trigger; the
+  application's database user owns the table.
+
 ### GitHub webhooks (development)
 
 `POST /webhooks/github` is where GitHub delivers events. Each request is
@@ -470,6 +690,56 @@ uv run poe dev             # terminal 1: the API
 uv run poe webhook-check   # terminal 2: eight signed and unsigned requests
 uv run poe worker          # terminal 2: runs the queued job; Ctrl+C to stop
 ```
+
+#### Pull request events
+
+No pull request is reviewed yet. The worker only decides whether an event
+MAY be reviewed, and records the ones that may not. It asks nobody: no
+request to GitHub, none to OpenAI, no diff, no comment.
+
+| Event | Result of the delivery | Row in `review_runs` |
+|---|---|---|
+| any action but `opened`, `synchronize`, `reopened`, `ready_for_review` | `ignored_action` | none |
+| the payload has the wrong shape | `invalid_payload` | none |
+| the repository is unknown, or no longer in the event's installation | `skipped_no_consent` | none |
+| no consent that counts for this event | `skipped_no_consent` | `skipped_no_consent` |
+| consent, but the reviews are switched off | `skipped_reviews_off` | `skipped_reviews_off` |
+| consent, and the reviews are switched on | `not_implemented` | none |
+
+**Which consent counts for an event.** One that was valid when the event
+was received and is valid when it is processed. An event can wait (a queue,
+a retry, a redelivery), so the consent that counts now must also have been
+given *before* the time the delivery first reached CodeSage. A consent that
+was withdrawn and given again is a new one: it does not cover what was
+already waiting. At the very same instant, the answer is no.
+
+"Allowed" is an answer for that moment. It is not stored, and the later
+review has to ask again right before it calls GitHub or OpenAI. The
+question takes no lock on the repository or its consent: pull requests never
+make somebody who withdraws consent wait or try again.
+
+**What is stored** in `review_runs`: the repository, the installation it
+belonged to, the delivery id, the number of the pull request, the status and
+two times. No title, author, branch, commit or code. The row is written in
+the transaction that marks the delivery as processed, and the delivery id is
+unique: one event is one row, however often it is delivered or tried.
+
+A repository that is transferred keeps its row in `repositories`, but its
+runs stay with the former owner: only runs recorded under the repository's
+present installation are ever shown. (No route shows runs yet.) An App that
+is uninstalled and installed again has a new installation id, so earlier runs
+are not shown to the same owner either.
+
+Limits to know:
+
+- The switch is looked at when the event is processed, not when it was
+  received. Only consent is needed at both moments.
+- If `CONSENT_TEXT_VERSION` is changed and changed back, an event that was
+  received in between counts as covered by the older consent, provided that
+  consent was never ended.
+- Rows in `review_runs` are kept without a time limit, also after the App is
+  uninstalled. Delivery records are deleted after 30 days, runs are not:
+  there is no clean-up job for them yet.
 
 #### How a delivery is processed
 
@@ -549,6 +819,10 @@ uv run poe db-current   # show which migration the database is at
 | `0003` | `users`, `user_credentials`, `sessions` |
 | `0004` | `repo_access`; three sync timestamps on `users` |
 | `0005` | `audit_log`, with the trigger that makes it append-only |
+| `0006` | `repo_consents`, with the trigger that keeps every consent on record |
+| `0007` | one more reason a consent can end: the App was suspended |
+| `0008` | `repositories.reviews_disabled_at`; two triggers: reviews need an open consent, and an ended consent switches them off |
+| `0009` | `review_runs`: pull request events that were not reviewed, and why |
 
 Run `db-upgrade` once after cloning and again whenever a new migration
 arrives. The tests migrate the throwaway test database themselves. There is
@@ -575,7 +849,9 @@ Rows are marked, never deleted. The rules:
 - **Everything starts switched off.** A repository has `reviews_enabled`
   and `sandbox_approved`, both `false`. No event can switch either on. A
   repository that is removed, or that comes back under another installation,
-  is switched off again.
+  is switched off again. Reviews are switched on by an administrator of
+  the repository only, and only while it has a consent (see "Consent to AI
+  reviews").
 - **Uninstalled is final.** GitHub gives a re-installation a new id, so no
   later event revives an uninstalled row.
 - **Late events cannot restore access.** Each change carries a clock:
@@ -603,10 +879,12 @@ Set-Location backend
 uv run poe installation-check
 ```
 
-It plays one made-up installation through ten steps (install, duplicate,
-add, remove, late events, suspend, unsuspend, permissions, uninstall),
-looks into the database after each and deletes its records at the end:
-the installation, its repositories and the delivery records of its events.
+It plays one made-up installation through twelve steps (install, duplicate,
+add, remove, late events, two pull requests that are skipped because there
+is no consent, suspend, unsuspend, permissions, uninstall), looks into the
+database after each and deletes its records at the end: the installation, its
+repositories, the runs recorded for them and the delivery records of its
+events.
 The ids it uses have nineteen digits, far above anything GitHub hands out,
 and the cleanup deletes only rows that match them and the account name
 `codesage-synthetic`.
@@ -626,6 +904,14 @@ their data in memory only, mount no volume and read no `.env`. Their
 credentials are labelled dummy values. The test fixtures refuse every other
 database and every other Redis, including the development ones on 55432 and
 56379.
+
+Two more things keep a test away from the development services. The settings a
+test gets from `make_settings()` point at the two test services unless it names
+another target. And a guard (`backend/tests/support/connection_guard.py`),
+active for the whole run, checks every PostgreSQL and Redis connection the test
+process opens: any other target is refused before a socket is opened, and the
+test fails even if the application swallowed the error. The guard covers the
+test process only, not a subprocess a test might start.
 
 No test talks to the real GitHub: every outgoing HTTP request that a test did
 not mock fails, and the key used for signing is generated in memory for each

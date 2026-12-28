@@ -1,4 +1,5 @@
-"""The four contexts of the data-access layer, and who can get one."""
+"""The four contexts of the data-access layer and the live admin proof,
+and who can get one."""
 
 import copy
 import dataclasses
@@ -11,14 +12,17 @@ from app.auth.permissions import Permission
 from app.repositories import context
 from app.repositories.context import (
     AdminContext,
+    LiveAdminProof,
     RepoGrant,
     StaleGrantError,
     SystemContext,
     UserContext,
     issue_admin_context,
+    issue_live_admin_proof,
     issue_repo_grant,
     require_admin,
     require_grant,
+    require_live_admin_proof,
     require_user,
 )
 from support.accounts import SessionFactory
@@ -379,3 +383,160 @@ async def test_grant_does_not_show_its_transaction_when_printed(
 def test_the_seal_is_one_private_object() -> None:
     # Not a string, a number or a flag somebody could pass by accident.
     assert type(context._SEAL) is object
+
+
+# --- LiveAdminProof -----------------------------------------------------------
+
+ASKED_AT = datetime(2026, 12, 23, 12, 0, tzinfo=UTC)
+
+
+def _proof(**changes: object) -> LiveAdminProof | None:
+    values: dict[str, object] = {
+        "user_id": 7,
+        "github_repository_id": 701,
+        "github_installation_id": 4242,
+        "answered": "admin",
+        "asked_at": ASKED_AT,
+    }
+    return issue_live_admin_proof(**{**values, **changes})  # type: ignore[arg-type]
+
+
+def test_a_proof_is_issued_when_github_answered_admin() -> None:
+    proof = _proof()
+
+    assert proof is not None
+    assert (
+        proof.user_id,
+        proof.github_repository_id,
+        proof.github_installation_id,
+        proof.asked_at,
+    ) == (7, 701, 4242, ASKED_AT)
+
+
+@pytest.mark.parametrize(
+    "answered",
+    [
+        "maintain",
+        "write",
+        "triage",
+        "read",
+        None,
+        "",
+        "Admin",
+        "admin ",
+        "ADMIN",
+        True,
+        1,
+        ["admin"],
+        b"admin",
+        "owner",
+    ],
+)
+def test_no_proof_for_any_other_answer(answered: object) -> None:
+    assert _proof(answered=answered) is None
+
+
+def test_an_answer_that_is_the_role_itself_counts() -> None:
+    assert _proof(answered=Permission.ADMIN) is not None
+    assert _proof(answered=Permission.MAINTAIN) is None
+
+
+@pytest.mark.parametrize(
+    "field", ["user_id", "github_repository_id", "github_installation_id"]
+)
+@pytest.mark.parametrize("bad", BAD_IDS)
+def test_no_proof_without_real_ids(field: str, bad: object) -> None:
+    assert _proof(**{field: bad}) is None
+
+
+@pytest.mark.parametrize(
+    "asked_at",
+    [None, "2026-12-23T12:00:00Z", 1_798_000_000, datetime(2026, 12, 23, 12, 0)],
+    ids=["nothing", "text", "number", "no time zone"],
+)
+def test_a_proof_needs_the_moment_github_was_asked(asked_at: object) -> None:
+    with pytest.raises(ValueError, match="the moment GitHub was asked"):
+        _proof(asked_at=asked_at)
+
+
+def test_a_wrong_answer_is_refused_before_the_moment_is_looked_at() -> None:
+    # "No" stays "no", whatever else is wrong with the call.
+    assert _proof(answered="read", asked_at=None) is None
+
+
+def test_a_proof_cannot_be_built_altered_or_retargeted_by_hand() -> None:
+    with pytest.raises(TypeError, match="issued by the live check only"):
+        LiveAdminProof(
+            user_id=7,
+            github_repository_id=701,
+            github_installation_id=4242,
+            asked_at=ASKED_AT,
+            seal=object(),
+        )
+    with pytest.raises(TypeError):
+        LiveAdminProof(  # type: ignore[call-arg]
+            user_id=7,
+            github_repository_id=701,
+            github_installation_id=4242,
+            asked_at=ASKED_AT,
+        )
+    proof = _proof()
+    assert proof is not None
+    with pytest.raises(dataclasses.FrozenInstanceError):
+        proof.user_id = 8  # type: ignore[misc]
+    with pytest.raises(dataclasses.FrozenInstanceError):
+        proof.asked_at = datetime(2030, 1, 1, tzinfo=UTC)  # type: ignore[misc]
+    # A copy "for somebody else" or "from later" needs the seal again.
+    with pytest.raises(ValueError, match="seal"):
+        dataclasses.replace(proof, user_id=8)  # type: ignore[call-arg]
+    with pytest.raises(ValueError, match="seal"):
+        dataclasses.replace(proof, github_repository_id=702)  # type: ignore[call-arg]
+    with pytest.raises(ValueError, match="seal"):
+        dataclasses.replace(proof, asked_at=FRESH_AFTER)  # type: ignore[call-arg]
+    with pytest.raises(TypeError, match="issued by the live check only"):
+        dataclasses.replace(proof, user_id=8, seal=object())
+
+
+def test_a_proof_does_not_carry_the_seal() -> None:
+    proof = _proof()
+
+    assert proof is not None
+    assert "seal" not in vars(proof)
+    assert "seal" not in repr(proof)
+    assert [f.name for f in dataclasses.fields(proof)] == [
+        "user_id",
+        "github_repository_id",
+        "github_installation_id",
+        "asked_at",
+    ]
+
+
+@pytest.mark.parametrize(
+    "ctx",
+    [
+        None,
+        7,
+        "proof",
+        object(),
+        UserContext(7),
+        SystemContext("context_tests"),
+        issue_admin_context(user_id=7, github_user_id=5, admin_github_ids={5}),
+    ],
+)
+def test_require_live_admin_proof_accepts_a_proof_only(ctx: object) -> None:
+    with pytest.raises(TypeError, match="a LiveAdminProof is required"):
+        require_live_admin_proof(ctx)
+    proof = _proof()
+    assert require_live_admin_proof(proof) is proof
+
+
+def test_something_that_only_looks_like_a_proof_is_refused() -> None:
+    @dataclasses.dataclass(frozen=True)
+    class Lookalike:
+        user_id: int = 7
+        github_repository_id: int = 701
+        github_installation_id: int = 4242
+        asked_at: datetime = ASKED_AT
+
+    with pytest.raises(TypeError, match="a LiveAdminProof is required"):
+        require_live_admin_proof(Lookalike())

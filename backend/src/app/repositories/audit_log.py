@@ -3,9 +3,20 @@
 There is no function that changes or deletes a row, and the database
 refuses both as well (trigger in migration ``0005``).
 
-Both functions need an ``AdminContext``, the proof that the administrator
-check was made. The actor of a new row is taken from that context, not
-from an argument: a caller cannot record somebody else as the actor.
+Who may write:
+
+- ``add_entry``: an administrator of CodeSage, proven by an
+  ``AdminContext``.
+- ``add_repository_entry``: an administrator of ONE repository, proven by
+  a ``RepoGrant`` that carries ``admin``, for something that was done to
+  that repository outside the usual rules (so far one thing: consent
+  withdrawn while GitHub could not confirm the permission).
+
+The actor of a new row is taken from the context or the grant, not from an
+argument: a caller cannot record somebody else as the actor, and a
+repository entry cannot name another repository than the grant's.
+
+Reading needs an ``AdminContext``.
 """
 
 from dataclasses import dataclass
@@ -14,8 +25,17 @@ from datetime import datetime
 from sqlalchemy import insert, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.models import AuditLog
-from app.repositories.context import AdminContext, require_admin
+from app.auth.permissions import Permission, allows
+from app.models import AuditLog, User
+from app.repositories.context import (
+    AdminContext,
+    RepoGrant,
+    require_admin,
+    require_grant,
+)
+
+# What a repository entry points at.
+REPOSITORY_TARGET = "repository"
 
 MAX_PAGE_SIZE = 100
 # One more than a page: the extra row answers "is there a next page?".
@@ -61,6 +81,46 @@ async def add_entry(
             route=route,
             target_type=target_type,
             target_id=target_id,
+            request_id=request_id,
+        )
+        .returning(AuditLog.id)
+    )
+    return int(result.scalar_one())
+
+
+async def add_repository_entry(
+    session: AsyncSession,
+    ctx: RepoGrant,
+    *,
+    action: str,
+    method: str,
+    route: str,
+    request_id: str,
+    now: datetime,
+) -> int:
+    """Record that the grant's user did ``action`` to the grant's
+    repository. Returns the row's id.
+
+    Runs in the caller's transaction, next to what it records: either both
+    are stored or neither is.
+    """
+    grant = require_grant(session, ctx)
+    if not allows(grant.permission, Permission.ADMIN):
+        raise TypeError("a repository entry needs a grant with admin")
+    result = await session.execute(
+        insert(AuditLog)
+        .values(
+            occurred_at=now,
+            actor_user_id=grant.user_id,
+            # GitHub's id of the actor is read from the user's own row.
+            actor_github_user_id=select(User.github_user_id)
+            .where(User.id == grant.user_id)
+            .scalar_subquery(),
+            action=action,
+            method=method,
+            route=route,
+            target_type=REPOSITORY_TARGET,
+            target_id=grant.repository_id,
             request_id=request_id,
         )
         .returning(AuditLog.id)

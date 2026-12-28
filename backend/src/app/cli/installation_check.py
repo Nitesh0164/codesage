@@ -12,8 +12,12 @@ Nothing comes from GitHub and nothing is sent to GitHub. The events are
 built here, signed with the webhook secret from the settings and posted to
 127.0.0.1. The records they create use fixed made-up ids (see
 ``app.services.synthetic``) and are deleted again at the end, also when a
-step fails: the installation, its repositories and the delivery records of
-these events. Leftovers of an interrupted run are deleted at the start.
+step fails: the installation, its repositories, the review runs recorded for
+them and the delivery records of these events. Leftovers of an interrupted
+run are deleted at the start.
+
+Two of the events are about pull requests. The made-up repositories have no
+consent, so the worker records the first as skipped and reviews nothing.
 
 The secret is used for signing only. Nothing secret is printed.
 """
@@ -38,18 +42,24 @@ from app.core.redis_client import create_redis
 from app.github.token_cache import InstallationTokenCache
 from app.github.tokens import UNRESTRICTED, InstallationToken
 from app.github.webhook_check import Answer, post, signed_headers
-from app.models import DeliveryStatus
+from app.models import DeliveryStatus, ReviewRunStatus
 from app.repositories.installations import SyntheticCleanupRefusedError
 from app.services.synthetic import (
     SYNTHETIC_ACCOUNT_ID,
     SYNTHETIC_ACCOUNT_LOGIN,
     SYNTHETIC_INSTALLATION_ID,
     SYNTHETIC_REPOSITORY_IDS,
+    SYNTHETIC_UNKNOWN_REPOSITORY_ID,
     SyntheticRecords,
+    SyntheticRun,
     SyntheticState,
 )
 
 REPO_A, REPO_B, REPO_C = SYNTHETIC_REPOSITORY_IDS
+PULL_REQUEST_NUMBER = 1
+NO_CONSENT = ReviewRunStatus.SKIPPED_NO_CONSENT.value
+# What the pull request step leaves behind: one run, however often it is sent.
+SKIPPED_RUN = SyntheticRun(REPO_B, PULL_REQUEST_NUMBER, NO_CONSENT)
 WORKER_WAIT_SECONDS = 15.0
 POLL_SECONDS = 0.1
 
@@ -71,6 +81,8 @@ class Step:
     plant_cache_entry: bool = False
     # Send the same delivery a second time and expect "duplicate".
     send_twice: bool = False
+    # The word the worker must leave on the delivery, if the step says one.
+    result: str | None = None
     delivery_id: str = field(default_factory=lambda: str(uuid.uuid4()))
 
 
@@ -122,6 +134,16 @@ def _repositories_event(
     }
 
 
+def _pull_request_event(repository_id: int) -> dict[str, Any]:
+    # Here GitHub sends the installation's id without its account.
+    return {
+        "action": "opened",
+        "number": PULL_REQUEST_NUMBER,
+        "installation": {"id": SYNTHETIC_INSTALLATION_ID},
+        "repository": {"id": repository_id},
+    }
+
+
 def _expect(
     *,
     active: set[int],
@@ -129,6 +151,7 @@ def _expect(
     suspended: bool = False,
     uninstalled: bool = False,
     cache_entry_gone: bool | None = None,
+    runs: tuple[SyntheticRun, ...] | None = None,
 ) -> Expectation:
     def check(state: SyntheticState | None, gone: bool) -> str | None:
         if state is None:
@@ -145,6 +168,8 @@ def _expect(
             return "a repository has reviews or the sandbox switched on"
         if cache_entry_gone is not None and gone != cache_entry_gone:
             return "the cached token entry was not dropped"
+        if runs is not None and state.runs != runs:
+            return f"{len(state.runs)} runs, or not the expected ones"
         return None
 
     return check
@@ -183,6 +208,22 @@ def build_steps(start: datetime) -> list[Step]:
             "installation_repositories",
             _repositories_event("added", at(2), REPO_A),
             _expect(active={REPO_B, REPO_C}, removed={REPO_A}),
+        ),
+        Step(
+            "pull request without consent; sent twice, one skipped run",
+            "pull_request",
+            _pull_request_event(REPO_B),
+            _expect(active={REPO_B, REPO_C}, removed={REPO_A}, runs=(SKIPPED_RUN,)),
+            send_twice=True,
+            result=NO_CONSENT,
+        ),
+        Step(
+            "pull request of a repository it does not have; no run",
+            "pull_request",
+            _pull_request_event(SYNTHETIC_UNKNOWN_REPOSITORY_ID),
+            # Still only the run of the step before.
+            _expect(active={REPO_B, REPO_C}, removed={REPO_A}, runs=(SKIPPED_RUN,)),
+            result=NO_CONSENT,
         ),
         Step(
             "suspend",
@@ -301,6 +342,10 @@ class InstallationCheck:
             again = await self._send(body, headers)
             if (again.status_code, again.status) != (202, "duplicate"):
                 return f"second answer {again.status_code} {again.status}"
+        if step.result is not None:
+            delivery = await self._records.delivery(step.delivery_id)
+            if delivery is None or delivery.result != step.result:
+                return f"result {delivery.result if delivery else None}"
         gone = await self._cache_entry_gone()
         return step.expect(await self._records.state(), gone)
 

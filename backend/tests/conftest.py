@@ -2,11 +2,26 @@
 
 The most important one is ``_isolate_settings``: it runs around EVERY test
 and guarantees that no test can read a real ``.env`` file or inherit a real
-environment variable. Tests only ever see the dummy values below.
+environment variable. Tests only ever see dummy, test-only values.
+
+``make_settings`` is the second line of defence: the settings it hands out
+point at the throwaway test PostgreSQL and the throwaway test Redis unless a
+test asks for something else by name. The application's own defaults are the
+development services, and a test must never reach those by forgetting an
+argument.
+
+The connection guard (``support/connection_guard.py``) is the third: from the
+moment this file is imported, this process can open PostgreSQL and Redis
+connections to the two test services only, whoever asks and with whatever
+settings. ``_fail_on_refused_connections`` runs around EVERY test and fails it
+if the guard had to refuse something, even if the application swallowed the
+error. A test that provokes a refusal on purpose says so with
+``expecting_refusals()``.
 
 Database fixtures (``db_engine``, ``db_session``) connect to the throwaway
-test database only; see ``tests/support/database.py`` for the guard.
-``redis_client`` does the same for the throwaway test Redis.
+test database only, and make the server prove that it is the one; see
+``tests/support/database.py``. ``redis_client`` does the same for the
+throwaway test Redis.
 
 ``http_mock`` runs around every test as well: any outgoing HTTP request that
 a test did not explicitly mock fails, so no test can reach the real GitHub.
@@ -33,6 +48,7 @@ from app.core.logging import configure_logging
 from app.core.redis_client import create_redis
 from app.github.app_key import AppPrivateKey
 from app.main import create_app
+from support import connection_guard
 from support.database import (
     START_COMMAND,
     TEST_DB_HOST,
@@ -58,12 +74,15 @@ from support.redis import (
     mark_redis_tests,
 )
 
-# DUMMY, TEST-ONLY VALUES - not secrets. Long enough for the 32-character
-# rule. The real passwords exist only in .env, which no test can read.
-# pragma: allowlist nextline secret
-TEST_POSTGRES_PASSWORD = "test-only-postgres-password-000000000001"
-# pragma: allowlist nextline secret
-TEST_REDIS_PASSWORD = "test-only-redis-password-0000000000000002"
+# At import time, not in a fixture and not in a hook: pytest imports this file
+# before any test module of the folder, so not even code that runs while a test
+# module is imported can connect elsewhere. If the guard cannot be installed,
+# this raises and no test runs at all.
+connection_guard.install()
+
+# The two required passwords come from TEST_DB_SETTINGS and
+# TEST_REDIS_SETTINGS: the labelled dummy values of the test containers. The
+# real passwords exist only in .env, which no test can read.
 
 # DUMMY, TEST-ONLY VALUE - not a secret. Stands in for the GitHub webhook
 # secret; the real one exists only in .env and at GitHub.
@@ -86,8 +105,65 @@ def pytest_collection_modifyitems(items: list[pytest.Item]) -> None:
     mark_redis_tests(items)
 
 
+def _repair_connection_guard() -> str:
+    """Close any gap in the guard and name what was open; "" if nothing was.
+
+    Repaired before anything is reported, so that only the culprit fails. If
+    it cannot be repaired this raises, for every test from then on.
+    """
+    lost = ", ".join(str(point) for point in connection_guard.unguarded())
+    if lost:
+        connection_guard.install()
+    return lost
+
+
 @pytest.fixture(autouse=True)
-def _isolate_settings(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
+def _fail_on_refused_connections() -> Iterator[None]:
+    """Fail a test that tried to reach anything but the two test services.
+
+    The guard refused the connection already. This is for the case where the
+    application caught the error (a readiness check does) and the test would
+    stay green.
+
+    It also checks, before and after the test, that the guard still stands in
+    front of the library functions, and repairs it if not. The check before is
+    for code outside any test: a test module while it is imported, or a
+    fixture that lives longer than one test.
+
+    It must be set up first and torn down last, so that refusals during the
+    teardown of other fixtures count as well. Its place in this file does not
+    achieve that: pytest sets up the autouse fixtures of a file in the
+    alphabetical order of their names. So it asks for no other fixture, and
+    every other autouse fixture here asks for this one.
+    """
+    lost = _repair_connection_guard()
+    if lost:
+        pytest.fail(
+            "Something that ran before this test (the import of a test module, "
+            f"or a longer-lived fixture) took the connection guard off: {lost}.",
+            pytrace=False,
+        )
+    yield
+    problems = [str(refusal) for refusal in connection_guard.take_unexpected_refusals()]
+    if problems:
+        problems.append(
+            "Build the settings with make_settings(), which names the test "
+            "services. If the refusal is the point of the test, wrap that part "
+            "in expecting_refusals() from support.connection_guard."
+        )
+    lost = _repair_connection_guard()
+    if lost:
+        problems.append(
+            f"This test took the connection guard off and did not put it back: {lost}."
+        )
+    if problems:
+        pytest.fail("\n".join(problems), pytrace=False)
+
+
+@pytest.fixture(autouse=True)
+def _isolate_settings(
+    _fail_on_refused_connections: None, monkeypatch: pytest.MonkeyPatch
+) -> Iterator[None]:
     # 1. Settings() must not look for a .env file.
     monkeypatch.setitem(Settings.model_config, "env_file", None)
     # 2. Settings() must not see variables from the developer's shell.
@@ -101,11 +177,25 @@ def _isolate_settings(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
 
 @pytest.fixture
 def make_settings() -> SettingsFactory:
+    """Build ``Settings`` for a test. Without arguments: the test services.
+
+    The application's defaults for PostgreSQL and Redis are the DEVELOPMENT
+    services. If this factory left them alone, any test that builds the app
+    from ``make_settings()`` and lets the app open its own connection would
+    knock on the development database. So the test values are the default
+    here: host, port, user, database name and the dummy passwords of the two
+    throwaway containers (``TEST_DB_SETTINGS`` and ``TEST_REDIS_SETTINGS``).
+
+    The caller's keyword arguments come last and win. A test that needs
+    another target, for example to show that a guard refuses it, has to
+    spell that target out.
+    """
+
     def _make(**overrides: Any) -> Settings:
         values: dict[str, Any] = {
             "app_env": "test",
-            "postgres_password": TEST_POSTGRES_PASSWORD,
-            "redis_password": TEST_REDIS_PASSWORD,
+            **TEST_DB_SETTINGS,
+            **TEST_REDIS_SETTINGS,
             **overrides,
         }
         return Settings(**values)
@@ -151,6 +241,9 @@ async def db_engine(make_settings: SettingsFactory) -> AsyncIterator[AsyncEngine
     loop, and an asyncpg connection belongs to the loop that opened it. A
     shared engine would hand a later test a connection from a dead loop.
     """
+    # The test values are make_settings' default anyway. They are named here
+    # as well: this fixture must stay on the test database even if that
+    # default were ever changed.
     engine = create_engine(make_settings(**TEST_DB_SETTINGS))
     try:
         # 1. Before any connection: is the target really the test database?
@@ -230,6 +323,7 @@ async def redis_client(make_settings: SettingsFactory) -> AsyncIterator[Redis]:
     Built by the app's own factory. Function-scoped for the same reason as
     ``db_engine``: a connection belongs to the event loop that opened it.
     """
+    # Named explicitly for the same reason as in ``db_engine``.
     client = create_redis(make_settings(**TEST_REDIS_SETTINGS))
     try:
         # 1. Before any command: is the target really the test Redis?
@@ -261,7 +355,7 @@ async def redis_client(make_settings: SettingsFactory) -> AsyncIterator[Redis]:
 
 
 @pytest.fixture(autouse=True)
-def http_mock() -> Iterator[respx.MockRouter]:
+def http_mock(_fail_on_refused_connections: None) -> Iterator[respx.MockRouter]:
     """Intercept every outgoing HTTP request made through httpx.
 
     ``assert_all_mocked=True``: a request no test registered a route for

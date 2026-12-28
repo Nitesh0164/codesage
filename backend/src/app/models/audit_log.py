@@ -1,7 +1,10 @@
 """What administrators did, and when. Written once, never changed.
 
 Every request to an ``/admin`` route adds a row BEFORE the route's code
-runs. The row holds ids and fixed names only:
+runs. One more kind of row is written by a repository's own administrator:
+consent withdrawn while GitHub could not be asked whether they still are
+one (``target_type`` "repository", in the same transaction as the
+withdrawal). A row holds ids and fixed names only:
 
     who     actor_user_id (ours) and actor_github_user_id (GitHub's)
     what    action (a fixed name such as ``admin.audit_log.read``),

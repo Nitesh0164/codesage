@@ -192,9 +192,34 @@ async def snapshot(sessions: SessionFactory) -> list[tuple[Any, ...]]:
         return [tuple(r) for r in installations] + [tuple(r) for r in repositories]
 
 
+# Whoever "switched on" in ``switch_on``. Nobody signs in as them.
+SWITCHER_GITHUB_ID = 777001
+
+
 async def switch_on(sessions: SessionFactory, repository_id: int) -> None:
-    """What a person does in a later phase: turn both switches on."""
+    """What people do: an administrator consents and switches the reviews
+    on, and an operator approves the sandbox. Written straight into the
+    tables here; the database insists on the consent before the switch."""
     async with sessions() as session, session.begin():
+        await session.execute(
+            text(
+                "INSERT INTO users (github_user_id, github_login, last_login_at) "
+                "VALUES (:github_id, 'switch-on-login-marker', now()) "
+                "ON CONFLICT (github_user_id) DO NOTHING"
+            ),
+            {"github_id": SWITCHER_GITHUB_ID},
+        )
+        await session.execute(
+            text(
+                "INSERT INTO repo_consents (repository_id, installation_id, "
+                "granted_by_user_id, granted_by_github_user_id, "
+                "consent_text_version, granted_at) "
+                "SELECT r.id, r.installation_id, u.id, u.github_user_id, 'v1', "
+                "r.created_at FROM repositories r, users u "
+                "WHERE r.github_repository_id = :id AND u.github_user_id = :github_id"
+            ),
+            {"id": repository_id, "github_id": SWITCHER_GITHUB_ID},
+        )
         await session.execute(
             text(
                 "UPDATE repositories SET reviews_enabled = true, "

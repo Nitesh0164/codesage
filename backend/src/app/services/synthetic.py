@@ -5,9 +5,13 @@ made-up installation. Its ids are fixed and far above anything GitHub hands
 out (GitHub's ids are around ten digits, these have nineteen), so they can
 never collide with a real installation, account or repository.
 
+One more id stands for a repository the installation does not have. No row
+is ever created for it.
+
 The cleanup deletes exactly these records: the installation must match in
 its GitHub id, its account id and its account name, and only the listed
-repository ids are deleted with it. Of the delivery records, only those
+repository ids are deleted with it, together with the review runs recorded
+for them. Of the delivery records, only those
 that name the synthetic installation are deleted.
 """
 
@@ -21,6 +25,7 @@ from app.repositories.installations import (
     get_installation,
     list_repositories,
 )
+from app.repositories.review_runs import list_installation_runs
 from app.repositories.webhook_deliveries import (
     delete_installation_deliveries,
     get_delivery,
@@ -34,6 +39,7 @@ SYNTHETIC_REPOSITORY_IDS = (
     9_000_000_000_000_000_012,
     9_000_000_000_000_000_013,
 )
+SYNTHETIC_UNKNOWN_REPOSITORY_ID = 9_000_000_000_000_000_019
 
 CHECK = SystemContext("synthetic_installation_check")
 
@@ -44,6 +50,13 @@ class SyntheticRepository:
     removed: bool
     reviews_enabled: bool
     sandbox_approved: bool
+
+
+@dataclass(frozen=True)
+class SyntheticRun:
+    github_repository_id: int
+    pull_request_number: int
+    status: str
 
 
 @dataclass(frozen=True)
@@ -58,6 +71,8 @@ class SyntheticState:
     suspended: bool
     uninstalled: bool
     repositories: tuple[SyntheticRepository, ...]
+    # The pull request events recorded for these repositories.
+    runs: tuple[SyntheticRun, ...] = ()
 
     def active_repository_ids(self) -> set[int]:
         return {r.github_repository_id for r in self.repositories if not r.removed}
@@ -80,6 +95,8 @@ class SyntheticRecords:
             if row is None:
                 return None
             repositories = await list_repositories(session, CHECK, row)
+            github_ids = {r.id: r.github_repository_id for r in repositories}
+            runs = await list_installation_runs(session, CHECK, row)
             return SyntheticState(
                 suspended=row.suspended_at is not None,
                 uninstalled=row.uninstalled_at is not None,
@@ -91,6 +108,14 @@ class SyntheticRecords:
                         sandbox_approved=r.sandbox_approved,
                     )
                     for r in repositories
+                ),
+                runs=tuple(
+                    SyntheticRun(
+                        github_repository_id=github_ids[run.repository_id],
+                        pull_request_number=run.pull_request_number,
+                        status=run.status,
+                    )
+                    for run in runs
                 ),
             )
 
@@ -107,9 +132,10 @@ class SyntheticRecords:
     async def remove(self) -> tuple[int, int, int]:
         """Delete the synthetic records.
 
-        Returns (installations, repositories, delivery records). The
-        delivery records go first: a delivery that is still waiting would
-        otherwise be processed later and create the installation again.
+        Returns (installations, repositories, delivery records). The runs
+        are not counted: they go with their repositories. The delivery
+        records go first: a delivery that is still waiting would otherwise
+        be processed later and create the installation again.
         """
         async with self._sessions() as session, session.begin():
             deliveries = await delete_installation_deliveries(

@@ -36,6 +36,7 @@ from app.repositories.context import (
     require_user,
 )
 from app.repositories.repo_access import effective_rows
+from app.repositories.reviews import reviews_allowed
 
 MAX_PAGE_SIZE = 100
 # One more than a page: the extra row answers "is there a next page?".
@@ -62,10 +63,14 @@ class VisibleRepository:
     full_name: str
     private: bool
     permission: Permission
+    # Whether reviews may run: switched on AND a consent that counts for
+    # the current text. Without a ``current_version`` it is always False.
     reviews_enabled: bool
 
 
-def _visible(user_id: int, fresh_after: datetime) -> Select[*tuple[Any, ...]]:
+def _visible(
+    user_id: int, fresh_after: datetime, current_version: str | None
+) -> Select[*tuple[Any, ...]]:
     """The user's effective rows, with the columns a user may see."""
     return effective_rows(user_id, fresh_after).with_only_columns(
         Repository.id,
@@ -73,7 +78,8 @@ def _visible(user_id: int, fresh_after: datetime) -> Select[*tuple[Any, ...]]:
         Repository.full_name,
         Repository.private,
         RepoAccess.permission,
-        Repository.reviews_enabled,
+        # Not the stored switch: whether reviews may run (the one gate).
+        reviews_allowed(current_version).label("reviews_enabled"),
     )
 
 
@@ -146,7 +152,7 @@ async def authorize_repository(
 
 
 async def get_repository(
-    session: AsyncSession, ctx: RepoGrant
+    session: AsyncSession, ctx: RepoGrant, *, current_version: str | None = None
 ) -> VisibleRepository | None:
     """The repository of a grant, as its user may see it.
 
@@ -157,7 +163,7 @@ async def get_repository(
     """
     require_grant(session, ctx)
     found = await session.execute(
-        _visible(ctx.user_id, ctx.fresh_after).where(
+        _visible(ctx.user_id, ctx.fresh_after, current_version).where(
             RepoAccess.repository_id == ctx.repository_id
         )
     )
@@ -172,6 +178,7 @@ async def list_repositories(
     fresh_after: datetime,
     limit: int,
     after_id: int | None = None,
+    current_version: str | None = None,
 ) -> list[VisibleRepository]:
     """The repositories this user may see right now, by id, one page.
 
@@ -182,7 +189,7 @@ async def list_repositories(
     require_user(ctx)
     if type(limit) is not int or not 1 <= limit <= MAX_ROWS:
         raise ValueError("limit is out of range")
-    statement = _visible(ctx.user_id, fresh_after)
+    statement = _visible(ctx.user_id, fresh_after, current_version)
     if after_id is not None:
         statement = statement.where(Repository.id > after_id)
     rows = await session.execute(statement.order_by(Repository.id).limit(limit))

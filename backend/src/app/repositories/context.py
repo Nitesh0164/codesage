@@ -1,7 +1,8 @@
 """On whose behalf does a query run?
 
 Every function of the data-access layer takes one of four objects as its
-second argument and refuses to run without the right one:
+second argument and refuses to run without the right one (a fifth object,
+``LiveAdminProof``, is evidence handed over IN ADDITION to a grant):
 
 ``SystemContext``
     The system itself is acting (a webhook job, the access sync, a command).
@@ -22,11 +23,18 @@ second argument and refuses to run without the right one:
 ``AdminContext``
     Proof that the administrator check was made for this signed-in user.
 
-``RepoGrant`` and ``AdminContext`` are sealed: their constructors refuse to
-run unless they are called by the one function below that makes the check
-part of creating the object. Python cannot make that airtight (anything
-can be reached by somebody who tries), but it turns "forgot the check" from
-an easy mistake into something a reviewer and a guard test will see.
+``LiveAdminProof``
+    GitHub itself said, a moment ago and asked with the user's own token,
+    that this user administers this repository. A grant says what CodeSage
+    has STORED about a user (up to ``ACCESS_MAX_AGE_MINUTES`` old); a proof
+    says what GitHub answers NOW. Giving consent needs both.
+
+``RepoGrant``, ``AdminContext`` and ``LiveAdminProof`` are sealed: their
+constructors refuse to run unless they are called by the one function below
+that makes the check part of creating the object. Python cannot make that
+airtight (anything can be reached by somebody who tries), but it turns
+"forgot the check" from an easy mistake into something a reviewer and a
+guard test will see.
 """
 
 from collections.abc import Collection
@@ -182,6 +190,64 @@ def issue_admin_context(
     return AdminContext(user_id=user_id, github_user_id=github_user_id, seal=_SEAL)
 
 
+@dataclass(frozen=True)
+class LiveAdminProof:
+    """GitHub answered: this user administers this repository.
+
+    Not bound to a transaction (GitHub is never asked while one is open).
+    It is bound to a MOMENT instead: ``asked_at`` is when the question was
+    sent, on our own clock. Whoever takes a proof decides how old it may
+    be and compares it with what the database says under a lock (see
+    ``app.repositories.consents``).
+
+    GitHub's ids, not ours: they are what GitHub was asked about. If the
+    repository belongs to another installation by the time the proof is
+    used, the ids no longer match and the proof is worth nothing.
+    """
+
+    user_id: int
+    github_repository_id: int
+    github_installation_id: int
+    asked_at: datetime
+    seal: InitVar[object]
+
+    def __post_init__(self, seal: object) -> None:
+        if seal is not _SEAL:
+            raise TypeError("a LiveAdminProof is issued by the live check only")
+
+
+def issue_live_admin_proof(
+    *,
+    user_id: int,
+    github_repository_id: int,
+    github_installation_id: int,
+    answered: object,
+    asked_at: datetime,
+) -> LiveAdminProof | None:
+    """A proof, if GitHub's answer is ``admin``. Otherwise ``None``.
+
+    ``answered`` is the strongest role GitHub reported for the user on the
+    repository, as text. The comparison happens HERE: no caller can obtain
+    a proof for an answer that was anything else, or for no answer at all.
+    """
+    if Permission.parse(answered) is not Permission.ADMIN:
+        return None
+    if not all(
+        _is_id(value)
+        for value in (user_id, github_repository_id, github_installation_id)
+    ):
+        return None
+    if type(asked_at) is not datetime or asked_at.tzinfo is None:
+        raise ValueError("a proof needs the moment GitHub was asked")
+    return LiveAdminProof(
+        user_id=user_id,
+        github_repository_id=github_repository_id,
+        github_installation_id=github_installation_id,
+        asked_at=asked_at,
+        seal=_SEAL,
+    )
+
+
 # --- What a data-access function calls first --------------------------------
 #
 # `type(...) is`, not `isinstance`: a subclass could override anything, and
@@ -209,3 +275,10 @@ def require_admin(ctx: object) -> AdminContext:
     if type(ctx) is not AdminContext:
         raise TypeError("an AdminContext is required")
     return ctx
+
+
+def require_live_admin_proof(proof: object) -> LiveAdminProof:
+    """Refuse anything that is not a ``LiveAdminProof``."""
+    if type(proof) is not LiveAdminProof:
+        raise TypeError("a LiveAdminProof is required")
+    return proof

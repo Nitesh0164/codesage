@@ -17,7 +17,7 @@ from typing import Any
 from pydantic import SecretStr
 from sqlalchemy import select, text
 
-from app.github.errors import GitHubAppError
+from app.github.errors import GitHubAppError, UserRequestRefusedError
 from app.github.oauth import UserTokens
 from app.github.user_api import (
     RepositoryPermissions,
@@ -94,6 +94,14 @@ class StubGitHub:
         self.midway: Hook | None = None
         self.tokens_seen: list[str] = []
         self.requests = 0
+        # --- The question about ONE repository (the live admin check) ---
+        # Raised instead of an answer, one per question, first in first
+        # out. When the list is empty the stand-in answers again.
+        self.fail_find: list[GitHubAppError] = []
+        # Awaited after GitHub "answered" and before the caller gets the
+        # answer: something happens while GitHub is being asked.
+        self.during_find: Hook | None = None
+        self.finds = 0
 
     def grant(self, installation_id: int, **repositories: str | None) -> "StubGitHub":
         """``grant(4242, r701="admin")``: keyword names are ``r<id>``."""
@@ -140,6 +148,40 @@ class StubGitHub:
             )
             for repository_id, permission in self.installations[installation_id].items()
         ]
+
+    async def find_installation_repository(
+        self,
+        access_token: SecretStr,
+        installation_id: int,
+        repository_id: int,
+        budget: RequestBudget,
+    ) -> UserRepository | None:
+        budget.spend()
+        self.requests += 1
+        self.finds += 1
+        self.tokens_seen.append(access_token.get_secret_value())
+        if self.fail_find:
+            raise self.fail_find.pop(0)
+        if installation_id in self.fail_installation:
+            raise self.fail_installation[installation_id]
+        listed = self.installations.get(installation_id)
+        if self.during_find is not None:
+            hook, self.during_find = self.during_find, None
+            await hook()
+        if listed is None:
+            # GitHub: this user cannot reach that installation.
+            raise UserRequestRefusedError(404)
+        if repository_id not in listed:
+            return None
+        permission = listed[repository_id]
+        return UserRepository(
+            id=repository_id,
+            permissions=(
+                None
+                if permission is None
+                else RepositoryPermissions(**flags_for(permission))
+            ),
+        )
 
 
 class StubOAuth:

@@ -13,6 +13,7 @@ from redis.asyncio import Redis
 
 from app.core.config import Settings
 from app.core.redis_client import create_redis
+from app.jobs.queue import create_job_queue, redis_settings_from
 from support.redis import (
     DEV_REDIS_PORT,
     TEST_REDIS_HOST,
@@ -62,21 +63,60 @@ def test_guard_refuses_everything_else(override: dict[str, Any], part: str) -> N
         assert_safe_test_redis(_client(**override))
 
 
-def test_test_redis_is_not_the_development_redis(
-    make_settings: SettingsFactory,
-) -> None:
+def test_test_redis_is_not_the_development_redis() -> None:
     assert TEST_REDIS_PORT != DEV_REDIS_PORT
-    # The app's default settings point at the development Redis ...
-    assert make_settings().redis_port == DEV_REDIS_PORT
-    # ... and a client built from them is refused.
-    with pytest.raises(UnsafeTestRedisError):
-        assert_safe_test_redis(create_redis(make_settings()))
+    # The app's default settings point at the development Redis. They are
+    # built directly, because make_settings hands out the test Redis ...
+    development = Settings(postgres_password="p" * 32, redis_password="r" * 32)
+    assert development.redis_port == DEV_REDIS_PORT
+    # ... and a client built from them is refused. Building the client
+    # opens no connection, and the guard only reads its settings.
+    with pytest.raises(UnsafeTestRedisError, match="port is"):
+        assert_safe_test_redis(create_redis(development))
 
 
 def test_guard_accepts_a_client_built_by_the_app_factory(
     make_settings: SettingsFactory,
 ) -> None:
     assert_safe_test_redis(create_redis(make_settings(**TEST_REDIS_SETTINGS)))
+
+
+async def test_make_settings_without_arguments_is_the_test_redis(
+    make_settings: SettingsFactory,
+) -> None:
+    # What a test gets when it names no target at all. Both Redis clients
+    # the application builds from it (its own and the job queue's) and the
+    # worker's connection settings must be the test Redis.
+    settings = make_settings()
+    client = create_redis(settings)
+    queue = create_job_queue(settings)
+    try:
+        assert_safe_test_redis(client)
+        assert_safe_test_redis(queue._redis)
+    finally:
+        await queue.aclose()
+        await client.aclose()
+    worker = redis_settings_from(settings)
+    assert (worker.host, worker.port) == (TEST_REDIS_HOST, TEST_REDIS_PORT)
+    assert settings.redis_port != DEV_REDIS_PORT
+    assert settings == make_settings(**TEST_REDIS_SETTINGS)
+
+
+async def test_an_explicit_override_of_make_settings_still_wins(
+    make_settings: SettingsFactory,
+) -> None:
+    # A test may still name another target on purpose, for example a port
+    # nothing listens on. What it does not name stays on the test values.
+    settings = make_settings(redis_port=9)
+    client = create_redis(settings)
+    try:
+        assert client.connection_pool.connection_kwargs["port"] == 9
+        assert client.connection_pool.connection_kwargs["host"] == TEST_REDIS_HOST
+        # The guard is not fooled by where the settings came from.
+        with pytest.raises(UnsafeTestRedisError, match="port is"):
+            assert_safe_test_redis(client)
+    finally:
+        await client.aclose()
 
 
 class _Server:

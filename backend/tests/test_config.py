@@ -9,7 +9,9 @@ import pytest
 from pydantic import ValidationError
 
 from app.core.config import Environment, Settings, get_settings
+from support.database import TEST_DB_SETTINGS
 from support.keys import DUMMY_KEY
+from support.redis import TEST_REDIS_SETTINGS
 
 SettingsFactory = Callable[..., Settings]
 
@@ -33,12 +35,32 @@ def test_defaults_match_the_approved_values(make_settings: SettingsFactory) -> N
     assert settings.budget_account_monthly_usd == Decimal("0.50")
 
 
-def test_default_ports_are_the_codesage_ports(make_settings: SettingsFactory) -> None:
-    settings = make_settings()
+def test_default_ports_are_the_codesage_ports() -> None:
+    # The APPLICATION's defaults: what `poe dev` runs with. Built directly,
+    # because make_settings replaces the two services with the test ones.
+    # Nothing is connected here; only the numbers are read.
+    settings = Settings(postgres_password="p" * 32, redis_password="r" * 32)
 
     assert (settings.api_host, settings.api_port) == ("127.0.0.1", 8100)
     assert (settings.postgres_host, settings.postgres_port) == ("127.0.0.1", 55432)
     assert (settings.redis_host, settings.redis_port) == ("127.0.0.1", 56379)
+
+
+def test_make_settings_swaps_only_the_two_services_for_the_test_ones(
+    make_settings: SettingsFactory,
+) -> None:
+    application = Settings(postgres_password="p" * 32, redis_password="r" * 32)
+    for_tests = make_settings()
+
+    # A test that names no target gets the throwaway test services ...
+    assert for_tests == make_settings(**TEST_DB_SETTINGS, **TEST_REDIS_SETTINGS)
+    assert for_tests.postgres_port != application.postgres_port
+    assert for_tests.redis_port != application.redis_port
+    # ... and every other setting is still the application's own default.
+    swapped = {"app_env", *TEST_DB_SETTINGS, *TEST_REDIS_SETTINGS}
+    assert for_tests.model_dump(exclude=swapped) == application.model_dump(
+        exclude=swapped
+    )
 
 
 def test_environment_variables_override_defaults(

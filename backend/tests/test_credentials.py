@@ -33,6 +33,7 @@ from support.accounts import (
     recorder,
     user_tokens,
 )
+from support.connection_guard import expecting_refusals
 from support.database import TEST_DB_SETTINGS
 from support.keys import DUMMY_KEY, DUMMY_OLD_KEY, DUMMY_OTHER_KEY
 from support.oauth import DUMMY_ACCESS, DUMMY_REFRESH, LOGIN_NAME, NOW
@@ -425,13 +426,20 @@ async def test_rotate_command_without_a_key_does_nothing(
 async def test_rotate_command_says_what_it_needs_when_the_database_is_down(
     make_settings: SettingsFactory,
 ) -> None:
-    # A port nothing listens on.
+    # A port nothing listens on. The connection guard refuses it before it is
+    # dialled, with the error a dead service causes.
     settings = make_settings(
         postgres_host="127.0.0.1", postgres_port=1, token_encryption_keys=DUMMY_KEY
     )
     lines: list[str] = []
 
-    assert await rotate_keys.run(settings, lines.append) == 3
+    with expecting_refusals(as_outage=True) as refusals:
+        assert await rotate_keys.run(settings, lines.append) == 3
+
+    # Only the dead service was asked for, and nothing else.
+    assert {(r.kind, r.part, r.found) for r in refusals} == {
+        ("PostgreSQL", "port", "1")
+    }
 
     printed = "\n".join(lines)
     assert "could not run" in printed

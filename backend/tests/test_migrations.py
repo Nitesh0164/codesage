@@ -28,6 +28,7 @@ from support.database import (
     ALEMBIC_INI,
     APP_TABLES,
     BACKEND_DIR,
+    DEV_DB_PORT,
     TEST_DB_SETTINGS,
     UnsafeTestDatabaseError,
     assert_safe_test_database,
@@ -159,7 +160,7 @@ async def test_upgrading_twice_is_harmless(
         version = (
             await connection.execute(text("SELECT version_num FROM alembic_version"))
         ).scalars()
-        assert list(version) == ["0005"]
+        assert list(version) == ["0009"]
 
 
 async def test_rebuild_discards_whatever_an_earlier_run_left_in_the_database(
@@ -189,12 +190,24 @@ async def test_rebuild_discards_whatever_an_earlier_run_left_in_the_database(
 
 
 async def test_rebuild_refuses_every_database_but_the_test_database(
-    make_settings: SettingsFactory,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    # Built from the default settings: the development port.
-    engine = create_engine(make_settings())
+    # Built from the APPLICATION's default settings: the development port.
+    # Directly, because make_settings hands out the test database.
+    development = Settings(postgres_password="d" * 32, redis_password="r" * 32)
+    engine = create_engine(development)
+    assert engine.url.port == DEV_DB_PORT
+
+    # The refusal has to come before anything is sent. If the guard were
+    # ever lost, this test fails right here instead of knocking on that
+    # database: no engine can open a connection while it runs.
+    def must_not_connect(*args: Any, **kwargs: Any) -> Any:
+        pytest.fail("a rebuild must be refused before a connection is opened")
+
+    monkeypatch.setattr(AsyncEngine, "connect", must_not_connect)
+    monkeypatch.setattr(AsyncEngine, "begin", must_not_connect)
     try:
-        with pytest.raises(UnsafeTestDatabaseError):
+        with pytest.raises(UnsafeTestDatabaseError, match="port is"):
             await rebuild_test_schema(engine)
     finally:
         await engine.dispose()
@@ -210,11 +223,25 @@ def test_revisions_form_one_line_and_are_numbered() -> None:
     scripts = ScriptDirectory.from_config(Config(str(ALEMBIC_INI)))
 
     # One head = no two migrations claim to follow the same parent.
-    assert scripts.get_heads() == ["0005"]
+    assert scripts.get_heads() == ["0009"]
     # Each one follows the one before it: 0001 <- 0002 <- 0003 <- ...
     revisions = list(scripts.walk_revisions())
-    assert [r.revision for r in revisions] == ["0005", "0004", "0003", "0002", "0001"]
+    assert [r.revision for r in revisions] == [
+        "0009",
+        "0008",
+        "0007",
+        "0006",
+        "0005",
+        "0004",
+        "0003",
+        "0002",
+        "0001",
+    ]
     assert [r.down_revision for r in revisions] == [
+        "0008",
+        "0007",
+        "0006",
+        "0005",
         "0004",
         "0003",
         "0002",
@@ -281,7 +308,7 @@ async def test_env_builds_its_connection_from_the_application_settings(
     printed = io.StringIO()
     await asyncio.to_thread(command.current, Config(str(ALEMBIC_INI), stdout=printed))
 
-    assert "0005 (head)" in printed.getvalue()
+    assert "0009 (head)" in printed.getvalue()
 
 
 async def test_offline_mode_is_refused(
@@ -307,5 +334,9 @@ def test_migrations_ship_inside_the_package() -> None:
         "0003_users_credentials_sessions.py",
         "0004_repo_access.py",
         "0005_audit_log.py",
+        "0006_repo_consents.py",
+        "0007_consent_ends_on_suspension.py",
+        "0008_reviews_need_consent.py",
+        "0009_review_runs.py",
     ]
     assert not Path(BACKEND_DIR / "migrations").exists()

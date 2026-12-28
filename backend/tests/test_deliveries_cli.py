@@ -12,6 +12,7 @@ from sqlalchemy.exc import ProgrammingError
 from app.cli import deliveries as cli
 from app.core.config import Settings
 from app.services.webhook_deliveries import DeliveryReports
+from support.connection_guard import expecting_refusals
 from support.database import TEST_DB_SETTINGS
 from support.deliveries import (
     LEAK_MARKER,
@@ -123,8 +124,13 @@ async def test_unreachable_database_is_explained_without_driver_details(
     settings = make_settings(**(TEST_DB_SETTINGS | {"postgres_port": 1}))
     lines: list[str] = []
 
-    code = await cli.run(settings, out=lines.append)
+    with expecting_refusals(as_outage=True) as refusals:
+        code = await cli.run(settings, out=lines.append)
 
+    # Only the dead service was asked for, and nothing else.
+    assert {(r.kind, r.part, r.found) for r in refusals} == {
+        ("PostgreSQL", "port", "1")
+    }
     printed = "\n".join(lines)
     assert code == 3
     assert "The report could not be read" in lines[0]

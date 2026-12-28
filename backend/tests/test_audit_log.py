@@ -9,15 +9,19 @@ from sqlalchemy import inspect, text
 from sqlalchemy.exc import DBAPIError, IntegrityError
 from sqlalchemy.ext.asyncio import AsyncEngine
 
+from app.auth.permissions import Permission
 from app.models import AuditLog
 from app.repositories import audit_log
 from app.repositories.context import (
     AdminContext,
+    StaleGrantError,
     SystemContext,
     UserContext,
     issue_admin_context,
 )
+from app.services.sessions import SignedInUser
 from support.accounts import SessionFactory
+from support.authz import ALICE_GITHUB_ID, BOB_GITHUB_ID, TwoTenants, two_tenants
 from support.database import (
     APP_TABLES,
     downgrade_test_database,
@@ -173,7 +177,8 @@ def test_there_is_no_function_that_changes_or_deletes() -> None:
         and not dataclasses.is_dataclass(value)
     )
 
-    assert public == ["add_entry", "list_entries"]
+    # Two ways to add a row, one to read. None to change or delete.
+    assert public == ["add_entry", "add_repository_entry", "list_entries"]
 
 
 # --- What the database refuses --------------------------------------------------
@@ -329,7 +334,9 @@ async def test_fifth_migration_adds_and_removes_only_the_audit_log(
     await downgrade_test_database(db_engine, "0004")
     try:
         tables, triggers, functions = await look()
-        assert tables == {"alembic_version", *APP_TABLES} - {"audit_log"}
+        # Without what this migration and the later ones add.
+        later = {"audit_log", "repo_consents", "review_runs"}
+        assert tables == {"alembic_version", *APP_TABLES} - later
         # Nothing is left behind: no trigger and no function either.
         assert triggers == []
         assert functions == []
@@ -338,8 +345,20 @@ async def test_fifth_migration_adds_and_removes_only_the_audit_log(
 
     tables, triggers, functions = await look()
     assert tables == {"alembic_version", *APP_TABLES}
-    assert triggers == ["audit_log_append_only"]
-    assert functions == ["audit_log_refuse_change"]
+    # Its own, the one of the consent table (migration 0006), and the two
+    # that tie the reviews switch to the consent (migration 0008).
+    assert triggers == [
+        "audit_log_append_only",
+        "repo_consents_record_only",
+        "repo_consents_revocation_disables_reviews",
+        "repositories_reviews_need_consent",
+    ]
+    assert functions == [
+        "audit_log_refuse_change",
+        "repo_consents_keep_record",
+        "repo_consents_revocation_disables_reviews",
+        "repositories_reviews_need_consent",
+    ]
     async with db_engine.connect() as connection:
         columns, indexes, keys = await connection.run_sync(
             lambda sync: (
@@ -411,3 +430,182 @@ def test_no_column_could_hold_a_name_a_token_or_a_body() -> None:
         "target_type": 32,
         "request_id": 64,
     }
+
+
+# --- What a repository's administrator did -----------------------------------------
+#
+# The one entry that is not written by an administrator of CodeSage: a
+# repository's own administrator withdrew consent while GitHub could not
+# confirm the permission. It is written with the RepoGrant of that
+# request, so it can only name the grant's user and the grant's repository.
+
+REPOSITORY_ACTION = "consent.withdraw_unverified.github_unavailable"
+REPOSITORY_ROUTE = "/api/v1/repos/{repo_id}/consent"
+
+
+async def _add_for_repository(
+    t: TwoTenants,
+    user: SignedInUser,
+    repository_id: int,
+    needed: Permission = Permission.ADMIN,
+    **changes: Any,
+) -> int:
+    values: dict[str, Any] = {
+        "action": REPOSITORY_ACTION,
+        "method": "DELETE",
+        "route": REPOSITORY_ROUTE,
+        "request_id": "request-0002",
+        "now": NOW,
+        **changes,
+    }
+    async with t.world.factory() as session, session.begin():
+        grant = await t.world.authorizer().require_repo_access(
+            session, user, repository_id, needed
+        )
+        return await audit_log.add_repository_entry(session, grant, **values)
+
+
+async def test_a_repository_entry_names_the_grants_user_and_repository(
+    session_factory: SessionFactory,
+) -> None:
+    t = await two_tenants(session_factory)
+
+    entry_id = await _add_for_repository(t, t.alice, t.repo_a)
+
+    (entry,) = await _list(session_factory)
+    assert entry == audit_log.AuditEntry(
+        id=entry_id,
+        occurred_at=NOW,
+        actor_user_id=t.alice.user_id,
+        actor_github_user_id=ALICE_GITHUB_ID,
+        action=REPOSITORY_ACTION,
+        method="DELETE",
+        route=REPOSITORY_ROUTE,
+        target_type="repository",
+        target_id=t.repo_a,
+        request_id="request-0002",
+    )
+    assert ALICE_GITHUB_ID != BOB_GITHUB_ID
+
+
+async def test_a_repository_entry_takes_nothing_about_who_or_what_from_the_caller(
+    session_factory: SessionFactory,
+) -> None:
+    t = await two_tenants(session_factory)
+
+    for forged in (
+        {"actor_user_id": t.bob.user_id},
+        {"actor_github_user_id": BOB_GITHUB_ID},
+        {"target_id": t.repo_c},
+        {"target_type": "installation"},
+        {"actor": t.bob.user_id},
+        {"repository": t.repo_c},
+    ):
+        with pytest.raises(TypeError, match="unexpected keyword argument"):
+            await _add_for_repository(t, t.alice, t.repo_a, **forged)
+
+    assert await _list(session_factory) == []
+
+
+async def test_a_repository_entry_needs_a_grant_with_admin(
+    session_factory: SessionFactory,
+) -> None:
+    t = await two_tenants(session_factory)
+
+    # Alice reads 702 and Bob writes 703: no record in their name.
+    with pytest.raises(TypeError, match="needs a grant with admin"):
+        await _add_for_repository(t, t.alice, t.repo_b, Permission.READ)
+    with pytest.raises(TypeError, match="needs a grant with admin"):
+        await _add_for_repository(t, t.bob, t.repo_c, Permission.WRITE)
+
+    assert await _list(session_factory) == []
+
+
+@pytest.mark.parametrize(
+    "ctx",
+    [None, 7, "grant", UserContext(7), SystemContext("audit_tests"), ADMIN],
+    ids=["nothing", "number", "text", "user", "system", "codesage admin"],
+)
+async def test_a_repository_entry_is_written_with_nothing_but_a_grant(
+    session_factory: SessionFactory, ctx: object
+) -> None:
+    # Not even with the context of an administrator of CodeSage: that one
+    # names no repository the request was authorized for.
+    async with session_factory() as session, session.begin():
+        with pytest.raises(TypeError, match="a RepoGrant is required"):
+            await audit_log.add_repository_entry(
+                session,
+                ctx,  # type: ignore[arg-type]
+                action=REPOSITORY_ACTION,
+                method="DELETE",
+                route=REPOSITORY_ROUTE,
+                request_id="request-0002",
+                now=NOW,
+            )
+
+    assert await _list(session_factory) == []
+
+
+async def test_a_grant_of_an_earlier_transaction_writes_no_entry(
+    session_factory: SessionFactory,
+) -> None:
+    t = await two_tenants(session_factory)
+    async with session_factory() as session:
+        async with session.begin():
+            grant = await t.world.authorizer().require_repo_access(
+                session, t.alice, t.repo_a, Permission.ADMIN
+            )
+        async with session.begin():
+            with pytest.raises(StaleGrantError):
+                await audit_log.add_repository_entry(
+                    session,
+                    grant,
+                    action=REPOSITORY_ACTION,
+                    method="DELETE",
+                    route=REPOSITORY_ROUTE,
+                    request_id="request-0002",
+                    now=NOW,
+                )
+
+    assert await _list(session_factory) == []
+
+
+async def test_a_repository_entry_obeys_the_same_rules_of_the_table(
+    session_factory: SessionFactory,
+) -> None:
+    t = await two_tenants(session_factory)
+
+    with pytest.raises(IntegrityError, match="action_is_a_fixed_name"):
+        await _add_for_repository(t, t.alice, t.repo_a, action="Consent Withdrawn!")
+    with pytest.raises(DBAPIError):
+        await _add_for_repository(t, t.alice, t.repo_a, request_id="x" * 65)
+
+    assert await _list(session_factory) == []
+
+
+async def test_a_repository_entry_is_stored_or_dropped_with_its_transaction(
+    session_factory: SessionFactory,
+) -> None:
+    t = await two_tenants(session_factory)
+
+    class Boom(Exception):
+        pass
+
+    with pytest.raises(Boom):
+        async with t.world.factory() as session, session.begin():
+            grant = await t.world.authorizer().require_repo_access(
+                session, t.alice, t.repo_a, Permission.ADMIN
+            )
+            await audit_log.add_repository_entry(
+                session,
+                grant,
+                action=REPOSITORY_ACTION,
+                method="DELETE",
+                route=REPOSITORY_ROUTE,
+                request_id="request-0002",
+                now=NOW,
+            )
+            # What the entry records fails afterwards.
+            raise Boom
+
+    assert await _list(session_factory) == []

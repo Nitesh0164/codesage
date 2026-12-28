@@ -51,10 +51,14 @@ class RepositoryService:
         session_factory: async_sessionmaker[AsyncSession],
         *,
         max_age: timedelta,
+        text_version: str | None = None,
         clock: Clock = utc_now,
     ) -> None:
         self._sessions = session_factory
         self._max_age = max_age
+        # The consent text that is current. Without it (None) no consent
+        # counts, and every repository shows its reviews as off.
+        self._text_version = text_version
         self._clock = clock
         self._authorizer = RepoAuthorizer(max_age=max_age, clock=clock)
 
@@ -71,6 +75,7 @@ class RepositoryService:
                 fresh_after=fresh_after,
                 limit=rows_to_fetch(limit),
                 after_id=after_id,
+                current_version=self._text_version,
             )
             synced_at = await tenant.access_synced_at(session, ctx)
         page, has_more = split_page(found, limit)
@@ -89,7 +94,9 @@ class RepositoryService:
             grant = await self._authorizer.require_repo_access(
                 session, user, repository_id, Permission.READ
             )
-            found = await tenant.get_repository(session, grant)
+            found = await tenant.get_repository(
+                session, grant, current_version=self._text_version
+            )
         if found is None:
             raise NotFoundError()
         return found

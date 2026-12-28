@@ -36,7 +36,8 @@ DEV_REDIS_PORT = 56379
 # `--maxmemory 32mb` in docker-compose.test.yml; the development Redis has 96mb.
 TEST_REDIS_MAXMEMORY_BYTES = 32 * 1024 * 1024
 
-# Keyword arguments for the `make_settings` fixture.
+# Keyword arguments for `Settings`. The `make_settings` fixture uses them as
+# its defaults, so a test gets the test Redis unless it names another.
 TEST_REDIS_SETTINGS: dict[str, Any] = {
     "redis_host": TEST_REDIS_HOST,
     "redis_port": TEST_REDIS_PORT,

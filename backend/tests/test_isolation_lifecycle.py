@@ -530,6 +530,336 @@ async def test_a_row_that_names_another_installation_opens_nothing(
     assert await world.problems() == []
 
 
+# --- Consent, through all of the above ------------------------------------------------
+
+
+async def _all_is_as_the_model_says(world: World) -> None:
+    """Everybody asks everything (also every repository's consent and its
+    runs), and the tables hold exactly the model's access rows, open
+    consents and runs."""
+    assert await world.problems() == []
+    assert await world.stored_problems() == []
+    assert await world.run_problems() == []
+
+
+async def test_a_consent_ends_with_what_it_was_given_for_and_never_returns(
+    world: World,
+) -> None:
+    for giver, repo in (("alice", "A1"), ("alice", "S"), ("bob", "B1")):
+        assert await world.give(giver, repo) == 200
+    await _all_is_as_the_model_says(world)
+
+    # A repository leaves the installation and comes back.
+    await world.remove("A1", "acme")
+    assert set(world.model.consents) == {"S", "B1"}
+    await _all_is_as_the_model_says(world)
+    await world.add("A1", "acme")
+    await world.sync("alice")
+    assert world.model.visible("alice")["A1"] == "admin"
+    assert set(world.model.consents) == {"S", "B1"}
+    await _all_is_as_the_model_says(world)
+    # Its administrator can agree again: a new decision.
+    assert await world.give("alice", "A1") == 200
+    await _all_is_as_the_model_says(world)
+
+    # A suspension, and its end.
+    await world.suspend("acme")
+    assert set(world.model.consents) == {"B1"}
+    assert await world.give("alice", "A1") == 404
+    await _all_is_as_the_model_says(world)
+    await world.unsuspend("acme")
+    await world.sync("alice")
+    await world.sync("bob")
+    assert world.model.visible("alice")["A1"] == "admin"
+    assert set(world.model.consents) == {"B1"}
+    await _all_is_as_the_model_says(world)
+
+    # A repository moves to the other installation.
+    await world.move("B1", "acme")
+    assert world.model.consents == {}
+    await world.sync("bob")
+    await _all_is_as_the_model_says(world)
+
+
+async def test_a_consent_outlives_its_givers_access_and_stays_visible_to_readers(
+    world: World,
+) -> None:
+    assert await world.give("alice", "S") == 200
+
+    # alice takes the App's authorization away at GitHub.
+    await world.revoke("alice")
+
+    # The repository's consent stands (it is the repository's, not hers).
+    # bob, who reads S, still sees it; alice sees nothing any more.
+    assert set(world.model.consents) == {"S"}
+    assert world.model.visible("alice") == {}
+    state = await world.call("bob", "GET", world.consent_path("S"))
+    assert (state.status_code, state.json()["active"]) == (200, True)
+    assert state.json()["granted_by_you"] is False
+    await _all_is_as_the_model_says(world)
+
+    # She signs in again: nothing until her sync, then she may withdraw.
+    await world.sign_in("alice")
+    assert await world.withdraw("alice", "S") == 404
+    await world.sync("alice")
+    assert await world.withdraw("alice", "S") == 200
+    assert world.model.consents == {}
+    await _all_is_as_the_model_says(world)
+
+
+async def test_access_that_got_too_old_changes_no_consent(world: World) -> None:
+    assert await world.give("alice", "A1") == 200
+    world.wait(46)
+
+    # GitHub would still say "admin". The stored permission is too old to
+    # count, so nobody asks.
+    assert world.live_github is not None
+    asked = list(world.live_github.questions)
+    assert await world.withdraw("alice", "A1") == 404
+    assert await world.give("alice", "S") == 404
+    assert world.live_github.questions == asked
+
+    assert set(world.model.consents) == {"A1"}
+    await _all_is_as_the_model_says(world)
+    await world.sync("alice")
+    assert await world.withdraw("alice", "A1") == 200
+    await _all_is_as_the_model_says(world)
+
+
+async def test_an_uninstall_ends_every_consent_of_that_installation_only(
+    world: World,
+) -> None:
+    for giver, repo in (("alice", "A1"), ("alice", "S"), ("bob", "B1")):
+        assert await world.give(giver, repo) == 200
+
+    await world.uninstall("acme")
+
+    assert set(world.model.consents) == {"B1"}
+    await _all_is_as_the_model_says(world)
+    assert await world.give("alice", "A1") == 404
+    await _all_is_as_the_model_says(world)
+
+
+# --- The reviews switch, through all of the above -------------------------------------
+
+
+async def _reviewed(world: World) -> None:
+    """alice and bob consent for what they administer and switch its
+    reviews on."""
+    for giver, repo in (("alice", "A1"), ("alice", "S"), ("bob", "B1")):
+        assert await world.give(giver, repo) == 200
+        assert await world.enable(giver, repo) == 200
+    assert world.model.reviews == {"A1", "S", "B1"}
+    await _all_is_as_the_model_says(world)
+
+
+async def test_reviews_end_with_the_consent_and_never_return_by_themselves(
+    world: World,
+) -> None:
+    await _reviewed(world)
+
+    # The administrator withdraws, and agrees again a moment later.
+    assert await world.withdraw("alice", "S") == 200
+    assert world.model.reviews == {"A1", "B1"}
+    await _all_is_as_the_model_says(world)
+    assert await world.give("alice", "S") == 200
+    assert world.model.reviews == {"A1", "B1"}
+    await _all_is_as_the_model_says(world)
+
+    # A repository leaves the installation and comes back.
+    await world.remove("A1", "acme")
+    assert world.model.reviews == {"B1"}
+    await _all_is_as_the_model_says(world)
+    await world.add("A1", "acme")
+    await world.sync("alice")
+    # No consent: the switch cannot be moved. With one: still off, until
+    # somebody says "on".
+    assert await world.enable("alice", "A1") == 409
+    assert await world.give("alice", "A1") == 200
+    assert world.model.reviews == {"B1"}
+    await _all_is_as_the_model_says(world)
+    assert await world.enable("alice", "A1") == 200
+    assert await world.enable("alice", "S") == 200
+    assert world.model.reviews == {"A1", "S", "B1"}
+    await _all_is_as_the_model_says(world)
+
+    # A suspension, and its end.
+    await world.suspend("acme")
+    assert world.model.reviews == {"B1"}
+    assert await world.enable("alice", "A1") == 404
+    assert await world.disable("alice", "A1") == 404
+    await _all_is_as_the_model_says(world)
+    await world.unsuspend("acme")
+    await world.sync("alice")
+    await world.sync("bob")
+    assert world.model.visible("alice")["A1"] == "admin"
+    assert world.model.reviews == {"B1"}
+    assert await world.enable("alice", "A1") == 409
+    await _all_is_as_the_model_says(world)
+
+    # A repository moves to the other installation.
+    await world.move("B1", "acme")
+    assert world.model.reviews == set()
+    await world.sync("bob")
+    await _all_is_as_the_model_says(world)
+
+
+async def test_an_uninstall_ends_the_reviews_of_that_installation_only(
+    world: World,
+) -> None:
+    await _reviewed(world)
+
+    await world.uninstall("acme")
+
+    assert world.model.reviews == {"B1"}
+    await _all_is_as_the_model_says(world)
+    assert await world.enable("alice", "A1") == 404
+    await _all_is_as_the_model_says(world)
+
+
+async def test_the_switch_outlives_its_administrators_access(world: World) -> None:
+    await _reviewed(world)
+
+    # alice takes the App's authorization away at GitHub. The repository
+    # keeps its consent and its switch; she cannot move either any more.
+    await world.revoke("alice")
+
+    assert world.model.reviews == {"A1", "S", "B1"}
+    state = await world.call("bob", "GET", world.consent_path("S"))
+    assert (state.status_code, state.json()["reviews_enabled"]) == (200, True)
+    await _all_is_as_the_model_says(world)
+
+    await world.sign_in("alice")
+    assert await world.disable("alice", "S") == 404
+    await world.sync("alice")
+    assert await world.disable("alice", "S") == 200
+    assert world.model.reviews == {"A1", "B1"}
+    await _all_is_as_the_model_says(world)
+
+
+async def test_access_that_got_too_old_moves_no_switch(world: World) -> None:
+    await _reviewed(world)
+    world.wait(46)
+
+    assert world.live_github is not None
+    asked = list(world.live_github.questions)
+    assert await world.disable("alice", "A1") == 404
+    assert await world.enable("bob", "B1") == 404
+    assert world.live_github.questions == asked
+
+    assert world.model.reviews == {"A1", "S", "B1"}
+    await _all_is_as_the_model_says(world)
+    await world.sync("alice")
+    assert await world.disable("alice", "A1") == 200
+    await _all_is_as_the_model_says(world)
+
+
+# --- The runs of pull request events, through all of the above ------------------------
+
+
+async def test_the_runs_of_a_repository_are_shown_to_those_who_see_it(
+    world: World,
+) -> None:
+    await world.pull_requests_everywhere()
+    await _all_is_as_the_model_says(world)
+
+    # Five repositories, five runs: an event from an installation that does
+    # not have the repository left none.
+    assert len(world.model.runs) == len(REPOS)
+    # Any role will do, and carol and dana (an administrator of CodeSage)
+    # see no repository and so no runs.
+    assert await world.shown_runs("alice", "S") == await world.shown_runs("bob", "S")
+    assert len(await world.shown_runs("bob", "B2") or []) == 1
+    for repo in REPOS:
+        assert await world.shown_runs("carol", repo) is None
+        assert await world.shown_runs("dana", repo) is None
+    assert await world.shown_runs("bob", "A1") is None
+    assert await world.shown_runs("alice", "B1") is None
+
+
+async def test_each_result_of_an_event_follows_the_consent_and_the_switch(
+    world: World,
+) -> None:
+    assert await world.pull_request("A1", "acme") == "skipped_no_consent"
+    assert await world.give("alice", "A1") == 200
+    assert await world.pull_request("A1", "acme") == "skipped_reviews_off"
+    assert await world.enable("alice", "A1") == 200
+    assert await world.pull_request("A1", "acme") == "not_implemented"
+    # One repository's consent is no other's.
+    assert await world.pull_request("S", "acme") == "skipped_no_consent"
+    assert await world.withdraw("alice", "A1") == 200
+    assert await world.pull_request("A1", "acme") == "skipped_no_consent"
+
+    assert [(run.repo, run.status) for run in world.model.runs] == [
+        ("A1", "skipped_no_consent"),
+        ("A1", "skipped_reviews_off"),
+        ("S", "skipped_no_consent"),
+        ("A1", "skipped_no_consent"),
+    ]
+    await _all_is_as_the_model_says(world)
+
+
+async def test_a_moved_repository_takes_none_of_its_runs_along(world: World) -> None:
+    await world.pull_request("A1", "acme")
+    await world.move("A1", "globex")
+    world.say("bob", "globex", "A1", "admin")
+    await world.sync("bob")
+
+    # bob administers it now, and it has no history for him.
+    assert world.model.visible("bob")["A1"] == "admin"
+    assert await world.shown_runs("bob", "A1") == []
+    assert await world.shown_runs("alice", "A1") is None
+    await _all_is_as_the_model_says(world)
+
+    # A late event of the former owner, and one of the new one.
+    await world.pull_request("A1", "acme")
+    assert await world.shown_runs("bob", "A1") == []
+    await world.pull_request("A1", "globex")
+    assert len(await world.shown_runs("bob", "A1") or []) == 1
+    await _all_is_as_the_model_says(world)
+
+    # And back: each side has its own time with the repository, only.
+    await world.move("A1", "acme")
+    await world.sync("alice")
+    await world.pull_request("A1", "acme")
+    assert len(world.model.runs) == 3
+    assert len(await world.shown_runs("alice", "A1") or []) == 2
+    assert await world.shown_runs("bob", "A1") is None
+    await _all_is_as_the_model_says(world)
+
+
+async def test_the_runs_are_out_of_sight_as_long_as_the_repository_is(
+    world: World,
+) -> None:
+    await world.pull_requests_everywhere()
+
+    await world.remove("A1", "acme")
+    assert await world.shown_runs("alice", "A1") is None
+    await _all_is_as_the_model_says(world)
+    await world.add("A1", "acme")
+    await world.sync("alice")
+    # The same owner has it back, and its history with it.
+    assert len(await world.shown_runs("alice", "A1") or []) == 1
+    await _all_is_as_the_model_says(world)
+
+    await world.suspend("acme")
+    assert await world.shown_runs("alice", "S") is None
+    assert await world.shown_runs("bob", "S") is None
+    assert len(await world.shown_runs("bob", "B1") or []) == 1
+    await _all_is_as_the_model_says(world)
+
+    world.wait(46)
+    assert await world.shown_runs("bob", "B1") is None
+    await _all_is_as_the_model_says(world)
+
+    await world.sync("bob")
+    await world.uninstall("globex")
+    assert await world.shown_runs("bob", "B1") is None
+    await _all_is_as_the_model_says(world)
+    # Out of sight, not deleted.
+    assert len(world.model.runs) == len(REPOS)
+
+
 # --- Many things, one after the other -------------------------------------------------
 
 
@@ -557,6 +887,10 @@ async def test_a_walk_of_random_events_never_shows_anybody_too_much(
         # And the table itself: no row written that should not be there,
         # none left that should be gone.
         problems += await world.stored_problems()
+        # Pull requests are opened everywhere, all the time. Whoever sees
+        # a repository now sees the runs of its present owner's time.
+        await world.pull_requests_everywhere()
+        problems += await world.run_problems()
 
         assert problems == [], f"seed {seed}, step {step + 1}: {' -> '.join(trail)}"
     # The walk that ran is the walk the seed stands for.

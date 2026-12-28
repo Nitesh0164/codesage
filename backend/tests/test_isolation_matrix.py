@@ -22,6 +22,7 @@ from sqlalchemy import text
 
 from app.auth.permissions import Permission
 from app.core.errors import NotFoundError
+from support.consent import ACCEPT_V1
 from support.isolation import (
     ACTORS,
     ADMIN_AUDIT,
@@ -141,8 +142,13 @@ async def test_the_check_would_notice_a_role_that_is_too_high(world: World) -> N
 
     problems = await world.problems()
 
-    assert len(problems) == 2
-    assert all("'permission': 'read'" in p and "'admin'" in p for p in problems)
+    # In the list, in the repository itself, and in what its consent page
+    # says bob could do.
+    assert len(problems) == 3
+    shown, consent = problems[:2], problems[2]
+    assert all("'permission': 'read'" in p and "'admin'" in p for p in shown)
+    assert "bob GET /repos/S/consent" in consent
+    assert "'can_change': False" in consent and "'can_change': True" in consent
 
 
 # --- Routes about one repository ---------------------------------------------------
@@ -153,16 +159,33 @@ async def test_a_repository_route_answers_only_who_holds_the_permission(
     world: World, rule: Rule
 ) -> None:
     assert rule.min_permission is not None
+    consent = rule.path.endswith("/consent")
+    reviews = rule.path.endswith("/reviews")
+    if rule.method == "DELETE" or reviews:
+        # Something to withdraw (or to switch reviews on for), given by
+        # those who may.
+        for giver, repo in (("alice", "A1"), ("alice", "S"), ("bob", "B1")):
+            assert await world.give(giver, repo) == 200
+    # What a well-behaved browser sends with a changing request.
+    sent: dict[str, Any] = {}
+    if rule.method == "POST":
+        sent = {"json": ACCEPT_V1}
+    if reviews:
+        # "On" is the direction that needs the most: a consent, the stored
+        # role and GitHub's word.
+        sent = {"json": {"enabled": True}}
     problems: list[str] = []
-    for actor in ACTORS:
+    # Whoever may change something comes last: the others try first, while
+    # there is still something to change.
+    for actor in reversed(ACTORS) if rule.changes else ACTORS:
+        proof = _csrf(world, actor) if rule.changes else None
         held = world.model.visible(actor)
-        nothing = await world.call(actor, rule.method, _address(world, rule, MISSING))
+        nothing = await world.call(
+            actor, rule.method, _address(world, rule, MISSING), headers=proof, **sent
+        )
         for repo in (*REPOS, MISSING):
             answer = await world.call(
-                actor,
-                rule.method,
-                _address(world, rule, repo),
-                headers=_csrf(world, actor) if rule.changes else None,
+                actor, rule.method, _address(world, rule, repo), headers=proof, **sent
             )
             role = Permission.parse(held.get(repo))
             allowed = role is not None and role.rank >= rule.min_permission.rank
@@ -177,8 +200,23 @@ async def test_a_repository_route_answers_only_who_holds_the_permission(
             problems += [f"{what}: shows {x}" for x in world.leaks(actor, answer)]
             if answer.headers.get("cache-control") != "no-store":
                 problems.append(f"{what}: may be stored")
+            if consent and rule.changes:
+                # The model says the same, and now knows what happened.
+                give = rule.method == "POST"
+                if world.model.change_consent(actor, repo, give=give) != expected:
+                    problems.append(f"{what}: the model expects something else")
+            if reviews and (
+                world.model.switch_reviews(actor, repo, on=True) != expected
+            ):
+                problems.append(f"{what}: the model expects something else")
 
     assert problems == []
+    # A changing route changed exactly what its administrators asked for.
+    assert await world.stored_problems() == []
+    assert await world.problems() == []
+    if reviews:
+        # Switched on by their administrators, and nowhere else.
+        assert world.model.reviews == {"A1", "S", "B1"}
 
 
 def _address(world: World, rule: Rule, repo: str) -> str:
@@ -317,6 +355,30 @@ async def test_a_session_route_needs_a_session_and_is_about_its_owner(
     # No two people get the same answer.
     bodies = [answers[person].text for person in PEOPLE]
     assert len(set(bodies)) == len(bodies)
+
+
+@pytest.mark.parametrize("rule", _rules(Kind.SIGNED_IN))
+async def test_a_route_for_everybody_signed_in_says_the_same_to_each_of_them(
+    world: World, rule: Rule
+) -> None:
+    """Needs a session, and then does not care whose: the answer depends
+    on this installation of CodeSage, not on who asks."""
+    answers = {
+        actor: await world.call(actor, rule.method, rule.path) for actor in ACTORS
+    }
+
+    assert answers[VISITOR].status_code == 401
+    assert world.leaks(VISITOR, answers[VISITOR]) == []
+    for person in PEOPLE:
+        answer = answers[person]
+        assert answer.status_code == 200, person
+        assert answer.headers["cache-control"] == "no-store"
+        assert "set-cookie" not in answer.headers, person
+        # Nothing about anybody, the asker included.
+        shown = shown_by(answer)
+        assert [label for label, v in world.names().items() if v in shown] == [], person
+    # Word for word the same, whoever asks.
+    assert len({answers[person].text for person in PEOPLE}) == 1
 
 
 async def test_me_names_the_sender_and_only_the_sender(world: World) -> None:
@@ -549,14 +611,28 @@ def _every_address(world: World) -> list[str]:
     return [p for p in found if p not in ("/auth/logout", "/webhooks/github")]
 
 
+def _administers(world: World, actor: str, path: str) -> bool:
+    """Is ``path`` about a repository this actor is a stored administrator of?"""
+    held = world.model.visible(actor)
+    return any(
+        role == "admin" and f"/{world.repo_ids[repo]}/" in path
+        for repo, role in held.items()
+    )
+
+
 @pytest.mark.parametrize("proof", ["own CSRF token", "no CSRF token"])
 async def test_no_changing_request_changes_anything_for_anybody(
     world: World, proof: str
 ) -> None:
-    """Every address x four changing methods x five actors.
+    """Every address x four changing methods x five actors, each sending
+    a body full of wishes.
 
-    There is no route yet that lets a user change anything about a
-    repository. This pins that down: whatever is sent, nobody's rows move.
+    Two things about a repository can be changed by a user: its consent
+    and its reviews switch (see the sections "Consent" and "The reviews
+    switch" below). Not like this, though: a body that is not exactly an
+    acceptance, or not exactly ``{"enabled": true|false}``, is refused
+    (422), and a withdrawal where nothing was given ends nothing. So
+    whatever is sent here, nobody's rows move.
     """
     before = await world.snapshot(*TENANT_TABLES)
     audit_before = await _audit(world)
@@ -571,7 +647,24 @@ async def test_no_changing_request_changes_anything_for_anybody(
                     json=_WISHES,
                     headers=_csrf(world, actor) if proof == "own CSRF token" else None,
                 )
-                if answer.status_code not in (401, 403, 404, 405):
+                allowed = {401, 403, 404, 405}
+                if path.endswith("/consent") and method == "POST":
+                    # The wishes are not an acceptance.
+                    allowed.add(422)
+                if path.endswith("/reviews") and method == "PUT":
+                    # Nor a switch: `reviews_enabled: true` among other
+                    # wishes is not `{"enabled": true}`.
+                    allowed.add(422)
+                if (
+                    path.endswith("/consent")
+                    and method == "DELETE"
+                    and proof == "own CSRF token"
+                    and _administers(world, actor, path)
+                ):
+                    # The repository's own administrator: "nothing to
+                    # withdraw" is a plain answer.
+                    allowed.add(200)
+                if answer.status_code not in allowed:
                     problems.append(f"{actor} {method} {path}: {answer.status_code}")
                 problems += [
                     f"{actor} {method} {path}: shows {label}"
@@ -585,6 +678,516 @@ async def test_no_changing_request_changes_anything_for_anybody(
     recorded = (await _audit(world))[len(audit_before) :]
     assert {who for _, _, who in recorded} <= {PEOPLE["dana"].github_user_id}
     assert bool(recorded) == (proof == "own CSRF token")
+    # GitHub was not asked a single time.
+    assert world.live_github is not None and world.live_github.questions == []
+    assert await world.problems() == []
+
+
+# --- Consent ------------------------------------------------------------------------
+#
+# The one thing a user can change about a repository. Two things must both
+# say "admin": the stored row (fresh), and GitHub, asked at that moment.
+
+
+def _asked(world: World) -> list[tuple[str, str]]:
+    """Every question the live check sent to GitHub: (about whom, which
+    repository)."""
+    assert world.live_github is not None
+    return world.live_github.questions
+
+
+async def test_consent_is_given_and_withdrawn_only_by_a_repositorys_administrator(
+    world: World,
+) -> None:
+    """Five actors x five repositories (and one that does not exist), give
+    and withdraw. The model says what each answer has to be; ``give`` and
+    ``withdraw`` compare."""
+    others = [table for table in TENANT_TABLES if table != "repo_consents"]
+    before = await world.snapshot(*others)
+
+    # Whoever may not goes first.
+    for actor in reversed(ACTORS):
+        for repo in (*REPOS, MISSING):
+            await world.give(actor, repo)
+
+    # Exactly the three repositories that have an administrator, each
+    # given by that administrator. dana, the administrator of CodeSage,
+    # administers no repository and gave nothing.
+    assert {r: who for r, (who, _) in world.model.consents.items()} == {
+        "A1": "alice",
+        "S": "alice",
+        "B1": "bob",
+    }
+    assert await world.stored_problems() == []
+    assert await world.problems() == []
+    # GitHub was asked by the two administrators about their own
+    # repositories, and by nobody else about anything.
+    assert sorted(_asked(world)) == [("alice", "A1"), ("alice", "S"), ("bob", "B1")]
+
+    for actor in reversed(ACTORS):
+        for repo in (*REPOS, MISSING):
+            await world.withdraw(actor, repo)
+
+    assert world.model.consents == {}
+    assert await world.stored_problems() == []
+    assert await world.problems() == []
+    # Nothing else moved: no access row, no user, no repository.
+    assert await world.snapshot(*others) == before
+    async with world.factory() as session:
+        ended = await session.execute(
+            text(
+                "SELECT repository_id, granted_by_user_id, revoked_by_user_id, "
+                "revoke_reason FROM repo_consents ORDER BY repository_id"
+            )
+        )
+        rows = [tuple(row) for row in ended]
+    alice, bob = world.user_ids["alice"], world.user_ids["bob"]
+    assert sorted(rows) == sorted(
+        [
+            (world.repo_ids["A1"], alice, alice, "user"),
+            (world.repo_ids["S"], alice, alice, "user"),
+            (world.repo_ids["B1"], bob, bob, "user"),
+        ]
+    )
+    # GitHub confirmed every change: none is an exception in the audit
+    # log (which holds dana's own reads from the checks above, only).
+    recorded = await _audit(world)
+    assert [action for action, _, _ in recorded if "consent" in action] == []
+    assert {who for _, _, who in recorded} <= {PEOPLE["dana"].github_user_id}
+
+
+async def test_a_reader_of_a_shared_repository_sees_its_consent_and_cannot_end_it(
+    world: World,
+) -> None:
+    await world.give("alice", "S")
+
+    state = await world.call("bob", "GET", world.consent_path("S"))
+    assert state.status_code == 200
+    assert (
+        state.json()["active"],
+        state.json()["granted_by_you"],
+        state.json()["can_change"],
+    ) == (True, False, False)
+    assert world.leaks("bob", state) == []
+
+    assert await world.withdraw("bob", "S") == 404
+    assert await world.give("bob", "S") == 404
+
+    assert "S" in world.model.consents
+    assert await world.stored_problems() == []
+    assert await world.problems() == []
+
+
+async def test_githubs_word_is_needed_on_top_of_the_stored_role(world: World) -> None:
+    # On GitHub alice was just lowered to "write" on A1. No sync has run:
+    # the stored row still says admin, and it is fresh.
+    world.say("alice", "acme", "A1", "write")
+    assert world.model.visible("alice")["A1"] == "admin"
+
+    assert await world.give("alice", "A1") == 404
+
+    assert _asked(world) == [("alice", "A1")]
+    assert world.model.consents == {}
+    # The stored row GitHub contradicted is gone, hers for S is not.
+    assert "A1" not in world.model.visible("alice")
+    assert world.model.visible("alice")["S"] == "admin"
+    assert await world.stored_problems() == []
+    assert await world.problems() == []
+
+    # The next sync writes what GitHub says: write. Still no consent, and
+    # GitHub is not even asked.
+    await world.sync("alice")
+    assert world.model.visible("alice")["A1"] == "write"
+    assert await world.give("alice", "A1") == 404
+    assert _asked(world) == [("alice", "A1")]
+    assert await world.stored_problems() == []
+    assert await world.problems() == []
+
+
+async def test_a_role_github_gave_a_moment_ago_counts_only_after_a_sync(
+    world: World,
+) -> None:
+    # On GitHub bob was just made administrator of the shared repository.
+    world.say("bob", "acme", "S", "admin")
+
+    # CodeSage has stored "read". GitHub's yes alone is not enough, and
+    # is not even asked for.
+    assert await world.give("bob", "S") == 404
+    assert _asked(world) == []
+
+    await world.sync("bob")
+    assert await world.give("bob", "S") == 200
+
+    assert world.model.consents["S"][0] == "bob"
+    assert await world.stored_problems() == []
+    assert await world.problems() == []
+
+
+async def test_githubs_word_is_needed_to_withdraw_too(world: World) -> None:
+    await world.give("alice", "A1")
+    world.say("alice", "acme", "A1", "maintain")
+
+    assert await world.withdraw("alice", "A1") == 404
+
+    assert "A1" in world.model.consents
+    assert await world.stored_problems() == []
+    assert await world.problems() == []
+
+
+async def test_an_administrator_of_codesage_changes_no_repositorys_consent(
+    world: World,
+) -> None:
+    await world.give("alice", "A1")
+    # Even if GitHub called dana an administrator of A1: nothing stored
+    # says so, and being ``ADMIN_GITHUB_IDS`` is about CodeSage, not
+    # about anybody's repository.
+    world.say("dana", "acme", "A1", "admin")
+
+    assert await world.withdraw("dana", "A1") == 404
+    assert await world.give("dana", "A2") == 404
+
+    assert _asked(world) == [("alice", "A1")]
+    assert set(world.model.consents) == {"A1"}
+    assert await world.stored_problems() == []
+    assert await world.problems() == []
+
+
+async def test_a_consent_request_names_its_repository_in_the_address_only(
+    world: World,
+) -> None:
+    """alice administers A1. Nothing she sends along moves her consent to
+    another repository or puts it in another name."""
+    before = await world.snapshot(*TENANT_TABLES)
+    b1, bob = world.repo_ids["B1"], world.user_ids["bob"]
+    problems: list[str] = []
+    for extra in (
+        {"repository_id": b1},
+        {"repo_id": b1},
+        {"user_id": bob},
+        {"granted_by_user_id": bob},
+        {"installation_id": world.installation_ids["globex"]},
+    ):
+        answer = await world.call(
+            "alice",
+            "POST",
+            world.consent_path("A1"),
+            json={**ACCEPT_V1, **extra},
+            headers=_csrf(world, "alice"),
+        )
+        if answer.status_code != 422:
+            problems.append(f"{extra}: {answer.status_code}")
+
+    assert problems == []
+    assert await world.snapshot(*TENANT_TABLES) == before
+    assert _asked(world) == []
+
+    # In the query string and in headers such things are simply ignored.
+    answer = await world.call(
+        "alice",
+        "POST",
+        world.consent_path("A1"),
+        params={"repo_id": b1, "user_id": bob},
+        json=ACCEPT_V1,
+        headers={**_csrf(world, "alice"), "X-Repository-Id": str(b1)},
+    )
+    assert answer.status_code == 200
+    assert world.model.change_consent("alice", "A1", give=True) == 200
+    assert await world.stored_problems() == []
+    assert await world.problems() == []
+
+
+async def test_somebody_elses_csrf_token_changes_no_consent(world: World) -> None:
+    await world.give("alice", "A1")
+    before = await world.snapshot(*TENANT_TABLES)
+
+    answers = [
+        # alice's session with bob's token, and the other way round.
+        await world.call(
+            "alice",
+            "DELETE",
+            world.consent_path("A1"),
+            headers=_csrf(world, "bob"),
+        ),
+        await world.call(
+            "bob",
+            "POST",
+            world.consent_path("B1"),
+            json=ACCEPT_V1,
+            headers=_csrf(world, "alice"),
+        ),
+        await world.call("alice", "DELETE", world.consent_path("A1")),
+    ]
+
+    assert [a.status_code for a in answers] == [403, 403, 403]
+    assert await world.snapshot(*TENANT_TABLES) == before
+    assert _asked(world) == [("alice", "A1")]
+    assert await world.problems() == []
+
+
+# --- The reviews switch --------------------------------------------------------------
+#
+# The second thing a user can change about a repository. On needs a consent,
+# the stored "admin" and GitHub's word at that moment; off needs the stored
+# "admin" alone.
+
+_ADMINISTERED = (("alice", "A1"), ("alice", "S"), ("bob", "B1"))
+
+
+async def test_reviews_are_switched_only_by_a_repositorys_administrator(
+    world: World,
+) -> None:
+    """Five actors x five repositories (and one that does not exist), on
+    and off. The model says what each answer has to be; ``enable`` and
+    ``disable`` compare."""
+    others = [t for t in TENANT_TABLES if t not in ("repo_consents", "repositories")]
+    before = await world.snapshot(*others)
+    repositories_before = await world.snapshot("repositories")
+
+    # Nobody has consented: nothing can be switched on by anybody. The
+    # administrators are told why (409); everybody else, as always, 404.
+    for actor in reversed(ACTORS):
+        for repo in (*REPOS, MISSING):
+            await world.enable(actor, repo)
+    assert world.model.reviews == set()
+    assert _asked(world) == []
+    assert await world.snapshot("repositories") == repositories_before
+
+    for giver, repo in _ADMINISTERED:
+        assert await world.give(giver, repo) == 200
+    asked = list(_asked(world))
+
+    # Whoever may not goes first.
+    for actor in reversed(ACTORS):
+        for repo in (*REPOS, MISSING):
+            await world.enable(actor, repo)
+
+    assert world.model.reviews == {"A1", "S", "B1"}
+    assert await world.stored_problems() == []
+    assert await world.problems() == []
+    # GitHub was asked by the two administrators about their own
+    # repositories, and by nobody else about anything.
+    assert sorted(_asked(world)[len(asked) :]) == sorted(_ADMINISTERED)
+    asked = list(_asked(world))
+
+    for actor in reversed(ACTORS):
+        for repo in (*REPOS, MISSING):
+            await world.disable(actor, repo)
+
+    assert world.model.reviews == set()
+    assert await world.stored_problems() == []
+    assert await world.problems() == []
+    # Off asks nobody, and the consents stand.
+    assert _asked(world) == asked
+    assert set(world.model.consents) == {"A1", "S", "B1"}
+    # Nothing else moved: no access row, no user, no session.
+    assert await world.snapshot(*others) == before
+    # No switch is an exception: the audit log holds dana's own reads from
+    # the checks above, only.
+    recorded = await _audit(world)
+    assert [action for action, _, _ in recorded if "review" in action] == []
+    assert {who for _, _, who in recorded} <= {PEOPLE["dana"].github_user_id}
+
+
+async def test_a_reader_of_a_shared_repository_sees_its_switch_and_cannot_move_it(
+    world: World,
+) -> None:
+    await world.give("alice", "S")
+    await world.enable("alice", "S")
+
+    state = await world.call("bob", "GET", world.consent_path("S"))
+    assert state.status_code == 200
+    assert (state.json()["reviews_enabled"], state.json()["can_change"]) == (
+        True,
+        False,
+    )
+    assert world.leaks("bob", state) == []
+
+    assert await world.disable("bob", "S") == 404
+    assert await world.enable("bob", "S") == 404
+
+    assert world.model.reviews == {"S"}
+    assert _asked(world) == [("alice", "S"), ("alice", "S")]
+    assert await world.stored_problems() == []
+    assert await world.problems() == []
+
+
+async def test_githubs_word_is_needed_to_switch_on_and_not_to_switch_off(
+    world: World,
+) -> None:
+    for repo in ("A1", "S"):
+        await world.give("alice", repo)
+    await world.enable("alice", "S")
+    asked = list(_asked(world))
+    # On GitHub alice was just lowered on both. No sync has run: the
+    # stored rows still say admin, and they are fresh.
+    world.say("alice", "acme", "A1", "write")
+    world.say("alice", "acme", "S", "write")
+
+    # Off: her stored role is enough, GitHub is not asked. (Stopping
+    # something is never made harder than starting it.)
+    assert await world.disable("alice", "S") == 200
+    assert _asked(world) == asked
+    # On: GitHub is asked, says no, and the row it contradicted is gone.
+    assert await world.enable("alice", "A1") == 404
+    assert _asked(world) == [*asked, ("alice", "A1")]
+    assert "A1" not in world.model.visible("alice")
+
+    assert world.model.reviews == set()
+    assert await world.stored_problems() == []
+    assert await world.problems() == []
+
+
+async def test_a_role_github_gave_a_moment_ago_switches_nothing_before_a_sync(
+    world: World,
+) -> None:
+    await world.give("alice", "S")
+    await world.enable("alice", "S")
+    asked = list(_asked(world))
+    world.say("bob", "acme", "S", "admin")
+
+    assert await world.disable("bob", "S") == 404
+    assert await world.enable("bob", "S") == 404
+    assert _asked(world) == asked
+    assert world.model.reviews == {"S"}
+
+    await world.sync("bob")
+    assert await world.disable("bob", "S") == 200
+    assert world.model.reviews == set()
+    assert await world.stored_problems() == []
+    assert await world.problems() == []
+
+
+async def test_an_administrator_of_codesage_switches_no_repositorys_reviews(
+    world: World,
+) -> None:
+    await world.give("alice", "A1")
+    await world.enable("alice", "A1")
+    asked = list(_asked(world))
+    world.say("dana", "acme", "A1", "admin")
+
+    assert await world.disable("dana", "A1") == 404
+    assert await world.enable("dana", "A1") == 404
+    assert await world.enable("dana", "A2") == 404
+
+    assert _asked(world) == asked
+    assert world.model.reviews == {"A1"}
+    # She sees the truth in her own list, and that is all.
+    assert await world.stored_problems() == []
+    assert await world.problems() == []
+
+
+async def test_a_switch_request_names_its_repository_in_the_address_only(
+    world: World,
+) -> None:
+    """alice administers A1. Nothing she sends along switches another
+    repository's reviews, and nothing but a plain true or false switches
+    hers."""
+    for giver, repo in _ADMINISTERED:
+        await world.give(giver, repo)
+    before = await world.snapshot(*TENANT_TABLES)
+    asked = list(_asked(world))
+    b1, bob = world.repo_ids["B1"], world.user_ids["bob"]
+    problems: list[str] = []
+    for body in (
+        {"enabled": True, "repository_id": b1},
+        {"enabled": True, "repo_id": b1},
+        {"enabled": True, "user_id": bob},
+        {"enabled": True, "reviews_enabled": True},
+        {"enabled": True, "installation_id": world.installation_ids["globex"]},
+        {"enabled": 1},
+        {"enabled": "true"},
+        {"enabled": "yes"},
+        {"enabled": None},
+        {"reviews_enabled": True},
+        {},
+        [True],
+        True,
+    ):
+        answer = await world.call(
+            "alice",
+            "PUT",
+            world.reviews_path("A1"),
+            json=body,
+            headers=_csrf(world, "alice"),
+        )
+        if answer.status_code != 422:
+            problems.append(f"{body}: {answer.status_code}")
+
+    assert problems == []
+    assert await world.snapshot(*TENANT_TABLES) == before
+    assert _asked(world) == asked
+
+    # In the query string and in headers such things are simply ignored.
+    answer = await world.call(
+        "alice",
+        "PUT",
+        world.reviews_path("A1"),
+        params={"repo_id": b1, "user_id": bob, "enabled": "false"},
+        json={"enabled": True},
+        headers={**_csrf(world, "alice"), "X-Repository-Id": str(b1)},
+    )
+    assert answer.status_code == 200
+    assert world.model.switch_reviews("alice", "A1", on=True) == 200
+    assert world.model.reviews == {"A1"}
+    assert await world.stored_problems() == []
+    assert await world.problems() == []
+
+
+async def test_somebody_elses_csrf_token_switches_no_reviews(world: World) -> None:
+    await world.give("alice", "A1")
+    await world.give("bob", "B1")
+    await world.enable("alice", "A1")
+    before = await world.snapshot(*TENANT_TABLES)
+    asked = list(_asked(world))
+
+    answers = [
+        # alice's session with bob's token, and the other way round.
+        await world.call(
+            "alice",
+            "PUT",
+            world.reviews_path("A1"),
+            json={"enabled": False},
+            headers=_csrf(world, "bob"),
+        ),
+        await world.call(
+            "bob",
+            "PUT",
+            world.reviews_path("B1"),
+            json={"enabled": True},
+            headers=_csrf(world, "alice"),
+        ),
+        await world.call(
+            "alice", "PUT", world.reviews_path("A1"), json={"enabled": False}
+        ),
+    ]
+
+    assert [a.status_code for a in answers] == [403, 403, 403]
+    assert await world.snapshot(*TENANT_TABLES) == before
+    assert _asked(world) == asked
+    assert await world.problems() == []
+
+
+async def test_the_lists_show_the_switch_to_those_who_see_the_repository(
+    world: World,
+) -> None:
+    await world.give("alice", "S")
+    await world.enable("alice", "S")
+
+    shown: dict[str, dict[str, bool]] = {}
+    for actor in ("alice", "bob", "carol"):
+        listed = await world.call(actor, "GET", "/api/v1/repos")
+        assert listed.status_code == 200
+        shown[actor] = {
+            item["full_name"]: item["reviews_enabled"]
+            for item in listed.json()["repositories"]
+        }
+
+    for actor, repositories in shown.items():
+        held = world.model.visible(actor)
+        # Exactly their own repositories, S switched on where they see S.
+        assert len(repositories) == len(held), actor
+        assert sum(repositories.values()) == int("S" in held), actor
+    assert sum(shown["alice"].values()) == 1
     assert await world.problems() == []
 
 

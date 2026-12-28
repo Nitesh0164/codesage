@@ -8,6 +8,7 @@ An ``AppError`` message is written by us, for the API client. It must never
 contain repository content, secrets or text copied from another exception.
 """
 
+from collections.abc import Mapping
 from typing import ClassVar
 
 from pydantic import BaseModel
@@ -23,6 +24,12 @@ class AppError(Exception):
     def __init__(self, message: str | None = None) -> None:
         self.message = message or self.default_message
         super().__init__(self.message)
+
+    @property
+    def headers(self) -> Mapping[str, str]:
+        """Response headers that belong to this error. Built from our own
+        values only, never from text somebody sent."""
+        return {}
 
 
 class BadRequestError(AppError):
@@ -69,10 +76,49 @@ class ConflictError(AppError):
     default_message = "The request conflicts with the current state."
 
 
+class ConsentTextMismatchError(ConflictError):
+    """Consent was offered for a text that is not the current one."""
+
+    code = "consent_text_mismatch"
+    default_message = (
+        "This is not the current consent text. Load the current text and "
+        "accept that one."
+    )
+
+
+class ConsentRequiredError(ConflictError):
+    """Reviews were to be switched on for a repository without consent."""
+
+    code = "consent_required"
+    default_message = (
+        "This repository has no consent for the current consent text. "
+        "Accept the text first."
+    )
+
+
+# The longest wait an error asks a client for.
+MAX_RETRY_AFTER_SECONDS = 3600
+
+
 class ServiceUnavailableError(AppError):
     status_code = 503
     code = "service_unavailable"
     default_message = "The service is temporarily unavailable."
+
+    def __init__(
+        self, message: str | None = None, *, retry_after_seconds: int | None = None
+    ) -> None:
+        super().__init__(message)
+        self.retry_after_seconds = retry_after_seconds
+
+    @property
+    def headers(self) -> Mapping[str, str]:
+        seconds = self.retry_after_seconds
+        if type(seconds) is not int:
+            return {}
+        # A whole number of seconds within sensible bounds, whatever the
+        # other side asked for.
+        return {"Retry-After": str(min(max(seconds, 1), MAX_RETRY_AFTER_SECONDS))}
 
 
 class ErrorDetail(BaseModel):
