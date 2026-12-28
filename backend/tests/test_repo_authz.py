@@ -17,7 +17,7 @@ from sqlalchemy import text
 from app.auth.permissions import Permission
 from app.core.errors import NotFoundError
 from app.core.logging import configure_logging
-from app.repositories import tenant
+from app.repositories import tenant, users
 from app.repositories.context import (
     RepoGrant,
     StaleGrantError,
@@ -642,7 +642,7 @@ async def test_a_repository_that_moves_during_a_request_is_not_shown(
     # empty result into the usual 404.
     real = tenant.get_repository
 
-    async def move_first(session: Any, grant: Any) -> Any:
+    async def move_first(session: Any, grant: Any, **more: Any) -> Any:
         await session.execute(
             text(
                 "UPDATE repositories SET installation_id = (SELECT id FROM "
@@ -650,7 +650,7 @@ async def test_a_repository_that_moves_during_a_request_is_not_shown(
             ),
             {"other": OTHER_INSTALLATION_ID, "id": grant.repository_id},
         )
-        return await real(session, grant)
+        return await real(session, grant, **more)
 
     monkeypatch.setattr(tenant, "get_repository", move_first)
 
@@ -716,6 +716,12 @@ async def _is_waiting(task: "asyncio.Task[Any]", seconds: float = 0.6) -> bool:
 
 async def _revoke(t: TwoTenants) -> None:
     async with t.world.factory() as session, session.begin():
+        # As every real caller does (it is ``end_github_access``'s
+        # condition): the user's row first, then the tokens. Without this
+        # line the helper itself took the two locks in the opposite order
+        # to a sync, and the two could deadlock, which is not what the
+        # tests that use it are about.
+        await users.lock_user(session, TEST, t.alice.user_id)
         await end_github_access(session, TEST, t.alice.user_id, t.world.clock())
 
 

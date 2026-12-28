@@ -47,6 +47,7 @@ from support.accounts import (
     active_sessions,
     all_credentials,
 )
+from support.connection_guard import expecting_refusals
 from support.database import (
     APP_TABLES,
     TEST_DB_SETTINGS,
@@ -724,8 +725,13 @@ async def test_command_names_only_the_error_type_when_the_database_is_down(
         token_encryption_keys=DUMMY_KEY,
     )
 
-    code, printed = await _run(settings)
+    with expecting_refusals(as_outage=True) as refusals:
+        code, printed = await _run(settings)
 
+    # Only the dead service was asked for, and nothing else.
+    assert {(r.kind, r.part, r.found) for r in refusals} == {
+        ("PostgreSQL", "port", "1")
+    }
     assert code == 3
     assert "The command could not run (" in printed
     assert "uv run poe db-upgrade" in printed
@@ -829,7 +835,9 @@ async def test_fourth_migration_adds_and_removes_only_the_access_table_and_colum
     await downgrade_test_database(db_engine, "0003")
     try:
         tables, columns = await look()
-        assert tables == {"alembic_version", *APP_TABLES} - {"repo_access", "audit_log"}
+        # Without what this migration and the later ones add.
+        later = {"repo_access", "audit_log", "repo_consents", "review_runs"}
+        assert tables == {"alembic_version", *APP_TABLES} - later
         assert not columns & new_columns
     finally:
         await upgrade_test_database(db_engine)
@@ -1173,13 +1181,22 @@ def test_what_counts_as_access_is_decided_in_one_query() -> None:
     # so "fresh", "latest sync", "not suspended" cannot be forgotten.
     assert readers == ["repositories/repo_access.py", "services/access_sync.py"]
     # Its conditions live in ONE statement, which the queries for signed-in
-    # users (repositories/tenant.py) are built on as well.
+    # users (repositories/tenant.py) are built on as well, and the write
+    # that records a consent (repositories/consents.py): who consents, and
+    # under which installation, is read from an access row that counts.
+    # The runs of a repository (repositories/review_runs.py) are read
+    # through it too.
     builders = sorted(
         path.relative_to(SOURCE_DIR).as_posix()
         for path in SOURCE_DIR.rglob("*.py")
         if "effective_rows(" in path.read_text(encoding="utf-8")
     )
-    assert builders == ["repositories/repo_access.py", "repositories/tenant.py"]
+    assert builders == [
+        "repositories/consents.py",
+        "repositories/repo_access.py",
+        "repositories/review_runs.py",
+        "repositories/tenant.py",
+    ]
     assert "effective_rows(user_id, fresh_after)" in _function(
         "repositories/repo_access.py", "effective_access"
     )

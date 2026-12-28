@@ -23,6 +23,7 @@ from app.core.logging import configure_logging
 from app.jobs.queue import create_job_queue, deserialize_job
 from app.main import create_app
 from app.services.installations import InstallationSyncService
+from support.connection_guard import expecting_refusals
 from support.database import TEST_DB_SETTINGS
 from support.deliveries import (
     SessionFactory,
@@ -246,8 +247,9 @@ async def _post_to_app(
 async def test_database_outage_answers_503_and_queues_nothing(
     make_settings: SettingsFactory, redis_client: Redis
 ) -> None:
-    # Port 1 on this machine: nothing listens there, so the connection is
-    # refused. Without the record there is no delivery, so there is no 202.
+    # Port 1 on this machine: nothing listens there. The connection guard
+    # refuses it with the error a dead service causes. Without the record
+    # there is no delivery, so there is no 202.
     settings = make_settings(
         **TEST_REDIS_SETTINGS,
         postgres_host="127.0.0.1",
@@ -255,8 +257,13 @@ async def test_database_outage_answers_503_and_queues_nothing(
         github_webhook_secret=WEBHOOK_SECRET,
     )
 
-    response = await _post_to_app(settings, payload_bytes())
+    with expecting_refusals(as_outage=True) as refusals:
+        response = await _post_to_app(settings, payload_bytes())
 
+    # Only the dead service was asked for, and nothing else.
+    assert {(r.kind, r.part, r.found) for r in refusals} == {
+        ("PostgreSQL", "port", "1")
+    }
     assert response.status_code == 503
     assert "Redeliver it later" in response.json()["error"]["message"]
     assert await redis_client.dbsize() == 0
@@ -277,8 +284,11 @@ async def test_redis_outage_still_accepts_and_the_worker_finds_the_delivery(
     )
     buffer = io.StringIO()
 
-    response = await _post_to_app(without_redis, payload_bytes(), buffer)
+    with expecting_refusals(as_outage=True) as refusals:
+        response = await _post_to_app(without_redis, payload_bytes(), buffer)
 
+    # Only the dead service was asked for, and nothing else.
+    assert {(r.kind, r.part, r.found) for r in refusals} == {("Redis", "port", "1")}
     # ... but the delivery is safe in PostgreSQL, so the answer is 202.
     assert response.json() == {"status": "accepted", "delivery_id": DELIVERY_ID}
     assert "webhook_enqueue_deferred" in buffer.getvalue()
@@ -289,7 +299,11 @@ async def test_redis_outage_still_accepts_and_the_worker_finds_the_delivery(
     await run_worker(settings)
 
     row = await delivery(committing_sessions, DELIVERY_ID)
-    assert (row.status, row.result, row.attempts) == ("processed", "no_handler", 1)
+    assert (row.status, row.result, row.attempts) == (
+        "processed",
+        "skipped_no_consent",
+        1,
+    )
 
 
 # --- Worker ----------------------------------------------------------------------
@@ -306,8 +320,12 @@ async def test_worker_processes_the_delivery_and_removes_the_payload(
     await run_worker(settings)
 
     row = await delivery(committing_sessions, DELIVERY_ID)
-    # `pull_request` has no handler yet.
-    assert (row.status, row.result, row.attempts) == ("processed", "no_handler", 1)
+    # A repository CodeSage does not know has no consent.
+    assert (row.status, row.result, row.attempts) == (
+        "processed",
+        "skipped_no_consent",
+        1,
+    )
     assert row.payload is None
     assert row.finished_at is not None
     # Nothing is left in Redis: no job, no result, no retry counter.
@@ -535,8 +553,13 @@ async def test_worker_without_a_database_fails_quietly_and_keeps_running(
     buffer = io.StringIO()
     configure_logging("INFO", "json", stream=buffer)
 
-    await run_worker(settings)  # must not raise
+    with expecting_refusals(as_outage=True) as refusals:
+        await run_worker(settings)  # must not raise
 
+    # Only the dead service was asked for, and nothing else.
+    assert {(r.kind, r.part, r.found) for r in refusals} == {
+        ("PostgreSQL", "port", "1")
+    }
     logged = buffer.getvalue()
     lines = [json.loads(line) for line in logged.splitlines() if line.startswith("{")]
     errors = {line["event"]: line for line in lines if line.get("level") == "error"}
@@ -574,7 +597,7 @@ async def test_no_payload_content_in_any_log_line_of_the_flow(
     assert "webhook_duplicate" in logged
     assert "webhook_delivery_conflict" in logged
     assert "webhook_job_finished" in logged
-    assert "no_handler" in logged
+    assert "skipped_no_consent" in logged
     assert JOB_ID in logged
     # ... and none of them contains payload content or a credential.
     assert PAYLOAD_MARKER not in logged

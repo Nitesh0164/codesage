@@ -186,6 +186,21 @@ backup only with my approval.
    technology used, why, how it works, and how it connects to the rest.
 7. Tell me the next step and its estimated time, then STOP.
 
+## Agent strategy (hybrid)
+- Opus 5.6 exclusively, for the lead and every subagent. Set the model
+  explicitly on each agent call.
+- Small and medium tasks: a single agent, no subagents.
+- Security-sensitive tasks (consent, auth, tenant isolation, webhooks,
+  secrets, budget, sandbox): one builder plus one independent reviewer. The
+  reviewer did not write the code and changes nothing.
+- Parallel specialists only when justified: the parts are independent,
+  their files do not overlap, and the plan says why it is worth it.
+- Never more than two active subagents.
+- Only one agent at a time runs database, Redis or mutation tests, and no
+  mutation run happens next to any other test run.
+- All testing and security standards in this file apply to every agent
+  unchanged. The lead checks subagents' work itself before reporting it.
+
 ## NOTES.md templates (append only)
 ## <date> - Phase X.Y: <step>
 Built / Files / How it works / Key concepts / Decisions (+ rejected

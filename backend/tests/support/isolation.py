@@ -27,6 +27,7 @@ moved by hand and the random walk takes a seed.
 """
 
 import io
+import json
 import random
 import re
 from collections.abc import Iterator
@@ -46,21 +47,31 @@ from starlette.routing import Route
 
 from app.auth.permissions import Permission
 from app.auth.session_tokens import csrf_token_for
-from app.github.user_api import RequestBudget, UserRepository
+from app.core.consent_text import LATEST_VERSION
+from app.core.errors import NotFoundError
+from app.github.errors import UserRequestRefusedError
+from app.github.user_api import RepositoryPermissions, RequestBudget, UserRepository
 from app.models import Installation, Repository, User
+from app.repositories import review_runs
 from app.services.access_sync import AccessSyncOutcome
 from app.services.admin import AdminService
-from app.services.installations import SyncResult
+from app.services.admin_check import LiveAdminVerifier
+from app.services.consents import ConsentService, RepositoryConsentService
+from app.services.installations import InstallationSyncService, SyncResult
+from app.services.pull_requests import PullRequestIntake
 from app.services.repo_authz import RepoAuthorizer
 from app.services.repositories import RepositoryService
 from app.services.sessions import SessionService, SignedInUser
+from app.services.webhook_processing import WebhookProcessor, build_handlers
 from support.access import (
     MAX_AGE,
     Hook,
     StubGitHub,
     StubOAuth,
+    flags_for,
     installer,
     sync_service,
+    token_service,
 )
 from support.accounts import (
     IDLE,
@@ -70,7 +81,9 @@ from support.accounts import (
     recorder,
     user_tokens,
 )
-from support.installations import TransactionalSync, envelope
+from support.consent import ACCEPT_V1
+from support.deliveries import delivery, record
+from support.installations import RecordingTokenCache, TransactionalSync, envelope
 from support.oauth import BASE_URL
 from support.webhooks import FakeJobQueue
 
@@ -92,6 +105,17 @@ class Repo:
     key: str
     github_id: int
     name: str
+
+
+@dataclass(frozen=True)
+class Run:
+    """A pull request event that was recorded as skipped."""
+
+    delivery_id: str
+    repo: str
+    # The installation it was recorded under. Never changed afterwards.
+    tenant: str
+    status: str
 
 
 @dataclass(frozen=True)
@@ -210,6 +234,13 @@ class Model:
     has_tokens: dict[str, bool] = field(
         default_factory=lambda: dict.fromkeys(PEOPLE, False)
     )
+    # The consents that count: repository -> (who gave it, when).
+    consents: dict[str, tuple[str, datetime]] = field(default_factory=dict)
+    # The repositories whose reviews are switched on. Only ever a
+    # repository that has a consent: when the consent goes, so does this.
+    reviews: set[str] = field(default_factory=set)
+    # Every skipped pull request event, in the order of processing.
+    runs: list[Run] = field(default_factory=list)
 
     # --- What follows from the state ---
 
@@ -236,6 +267,110 @@ class Model:
     def full_name(self, repo: str) -> str:
         return f"{TENANTS[self.home[repo]].account_login}/{REPOS[repo].name}"
 
+    def github_says_admin(self, person: str, repo: str) -> bool:
+        """What GitHub would answer if asked NOW (no sync in between)."""
+        tenant = self.home[repo]
+        return (
+            self.active(tenant)
+            and repo not in self.removed
+            and self.github[person].get(tenant, {}).get(repo) == "admin"
+        )
+
+    # --- Pull request events ---
+
+    def pull_request(self, delivery_id: str, repo: str, tenant: str) -> str:
+        """An event about ``repo``, sent by ``tenant`` now. Returns the
+        result of its delivery and remembers the run, if it gets one."""
+        if self.home[repo] != tenant:
+            # Not theirs (any more): nobody to file it under.
+            return "skipped_no_consent"
+        consent = self.consents.get(repo)
+        if consent is None or not consent[1] < self.clock.now:
+            status = "skipped_no_consent"
+        elif repo not in self.reviews:
+            status = "skipped_reviews_off"
+        else:
+            return "not_implemented"
+        self.runs.append(Run(delivery_id, repo, tenant, status))
+        return status
+
+    def visible_runs(self, actor: str, repo: str) -> list[str] | None:
+        """The runs of a repository this actor may be shown, newest first.
+        ``None``: there is no such repository for them.
+
+        Seeing the repository is not enough: a run from another owner's
+        time belongs to that owner.
+        """
+        if repo not in self.visible(actor):
+            return None
+        return [
+            run.delivery_id
+            for run in reversed(self.runs)
+            if run.repo == repo and run.tenant == self.home[repo]
+        ]
+
+    # --- Consent ---
+
+    def change_consent(self, actor: str, repo: str, *, give: bool) -> int:
+        """Somebody asks to give or withdraw a repository's consent.
+        Returns the status the API has to answer and applies what follows.
+
+        Two things must both say "admin": the stored row (fresh), and
+        GitHub at this moment. A "no" from GitHub also removes the stored
+        row it contradicts.
+        """
+        if actor not in PEOPLE or not self.signed_in[actor]:
+            return 401
+        if repo == MISSING or self.visible(actor).get(repo) != "admin":
+            return 404
+        if not give and repo not in self.consents:
+            # Nothing to end: nobody is asked, nothing changes.
+            return 200
+        if not self.github_says_admin(actor, repo):
+            del self.rows[actor][repo]
+            return 404
+        if give:
+            self.consents.setdefault(repo, (actor, self.clock.now))
+        else:
+            self._end_consent(repo)
+        return 200
+
+    def switch_reviews(self, actor: str, repo: str, *, on: bool) -> int:
+        """Somebody asks to switch a repository's reviews on or off.
+        Returns the status the API has to answer and applies what follows.
+
+        Off: the stored row is enough. On: a consent, the stored row, and
+        GitHub at this moment (asked only if there is something to switch).
+        """
+        if actor not in PEOPLE or not self.signed_in[actor]:
+            return 401
+        if repo == MISSING or self.visible(actor).get(repo) != "admin":
+            return 404
+        if not on:
+            self.reviews.discard(repo)
+            return 200
+        if repo not in self.consents:
+            return 409
+        if repo in self.reviews:
+            return 200
+        if not self.github_says_admin(actor, repo):
+            del self.rows[actor][repo]
+            return 404
+        self.reviews.add(repo)
+        return 200
+
+    def _end_consent(self, repo: str) -> None:
+        """However a consent ends: the reviews go off with it, and a later
+        consent does not bring them back."""
+        self.consents.pop(repo, None)
+        self.reviews.discard(repo)
+
+    def _end_consents(self, tenant: str) -> None:
+        """An event ended every consent of this installation's repositories."""
+        for repo, home in self.home.items():
+            if home == tenant:
+                self._end_consent(repo)
+
     # --- Events ---
 
     def _installation_event(self, tenant: str) -> None:
@@ -256,6 +391,8 @@ class Model:
     def suspend(self, tenant: str) -> None:
         if tenant not in self.uninstalled:
             self.suspended.add(tenant)
+            # For good: ending the suspension brings nothing back.
+            self._end_consents(tenant)
         self._installation_event(tenant)
 
     def unsuspend(self, tenant: str) -> None:
@@ -267,11 +404,15 @@ class Model:
         # Final: nothing brings an uninstalled installation back.
         self.uninstalled.add(tenant)
         self.removed.update(r for r, home in self.home.items() if home == tenant)
+        self._end_consents(tenant)
         self._installation_event(tenant)
 
     def add(self, repo: str, tenant: str) -> None:
         """'Repository added' sent by ``tenant``: the repository is theirs now."""
         if tenant not in self.uninstalled:
+            if self.home[repo] != tenant:
+                # A transfer: what the old owners agreed to ends.
+                self._end_consent(repo)
             self.home[repo] = tenant
             self.removed.discard(repo)
         self._installation_event(tenant)
@@ -281,6 +422,7 @@ class Model:
         that has the repository can remove it."""
         if tenant not in self.uninstalled and self.home[repo] == tenant:
             self.removed.add(repo)
+            self._end_consent(repo)
         self._installation_event(tenant)
 
     def say(self, person: str, tenant: str, repo: str, role: str | None) -> None:
@@ -330,6 +472,8 @@ class Kind(StrEnum):
     WEBHOOK = "webhook"
     # About the signed-in user themselves.
     SESSION = "session"
+    # For anybody who is signed in; the answer does not depend on who asks.
+    SIGNED_IN = "signed_in"
     # About ONE repository: needs ``min_permission`` there.
     REPOSITORY = "repository"
     # For administrators.
@@ -375,7 +519,14 @@ ROUTES: tuple[Rule, ...] = (
     Rule("POST", "/auth/logout", Kind.SESSION),
     Rule("GET", "/api/v1/me", Kind.SESSION),
     Rule("GET", "/api/v1/repos", Kind.SESSION),
+    Rule("GET", "/api/v1/consent-text", Kind.SIGNED_IN),
     Rule("GET", "/api/v1/repos/{repo_id}", Kind.REPOSITORY, Permission.READ),
+    Rule("GET", "/api/v1/repos/{repo_id}/consent", Kind.REPOSITORY, Permission.READ),
+    Rule("POST", "/api/v1/repos/{repo_id}/consent", Kind.REPOSITORY, Permission.ADMIN),
+    Rule(
+        "DELETE", "/api/v1/repos/{repo_id}/consent", Kind.REPOSITORY, Permission.ADMIN
+    ),
+    Rule("PUT", "/api/v1/repos/{repo_id}/reviews", Kind.REPOSITORY, Permission.ADMIN),
     Rule("GET", "/api/v1/admin/audit-log", Kind.ADMIN),
     Rule("GET", "/api/v1/admin/repositories", Kind.ADMIN),
     *(
@@ -499,6 +650,57 @@ class InterruptibleGitHub(StubGitHub):
         return found
 
 
+class LiveGitHub:
+    """GitHub as the live admin check sees it (stands in for
+    ``GitHubUserClient``): it answers what the model's ``github`` says at
+    the moment of the question, whether or not a sync has stored it yet.
+
+    The asker is known by their token alone, as at the real GitHub. A
+    token nobody of the suite owns is a mistake in a test: it raises.
+    """
+
+    def __init__(self, model: Model) -> None:
+        self.model = model
+        # Every question: (who was asked about, which repository).
+        self.questions: list[tuple[str, str]] = []
+
+    async def find_installation_repository(
+        self,
+        access_token: SecretStr,
+        installation_id: int,
+        repository_id: int,
+        budget: RequestBudget,
+    ) -> UserRepository | None:
+        budget.spend()
+        owners = {person.access_token: key for key, person in PEOPLE.items()}
+        person = owners.get(access_token.get_secret_value())
+        if person is None:
+            raise AssertionError("a token nobody of the suite owns")
+        tenants = {t.installation_id: key for key, t in TENANTS.items()}
+        repos = {r.github_id: key for key, r in REPOS.items()}
+        tenant, repo = tenants.get(installation_id), repos.get(repository_id)
+        self.questions.append((person, repo or "?"))
+        model = self.model
+        if (
+            tenant is None
+            or not model.active(tenant)
+            or tenant not in model.github[person]
+        ):
+            # This user cannot reach that installation (any more).
+            raise UserRequestRefusedError(404)
+        role = None if repo is None else model.github[person][tenant].get(repo)
+        if (
+            repo is None
+            or role is None
+            or repo in model.removed
+            or model.home[repo] != tenant
+        ):
+            return None
+        return UserRepository(
+            id=repository_id, permissions=RepositoryPermissions(**flags_for(role))
+        )
+
+
 @dataclass
 class World:
     factory: SessionFactory
@@ -522,6 +724,9 @@ class World:
     senders: dict[str, str] = field(default_factory=dict)
     # Everything the app logged since the world was built, as JSON lines.
     log: io.StringIO = field(default_factory=io.StringIO)
+    pull_requests: int = 0
+    # GitHub as the live admin check of the consent routes sees it.
+    live_github: LiveGitHub | None = None
 
     # --- Building blocks ---
 
@@ -630,6 +835,51 @@ class World:
         """A transfer, as GitHub reports it: removed there, added here."""
         await self.remove(repo, self.model.home[repo])
         await self.add(repo, tenant)
+
+    async def _pull_request(self, repo: str, tenant: str) -> str:
+        """Record the event and process it, the way the API and the worker
+        do. Returns the result, which must be the model's."""
+        self.pull_requests += 1
+        delivery_id = f"pull-request-{self.pull_requests:05d}"
+        expected = self.model.pull_request(delivery_id, repo, tenant)
+        ids = (TENANTS[tenant].installation_id, REPOS[repo].github_id)
+        payload = {
+            "action": "opened",
+            "number": self.pull_requests,
+            "installation": {"id": ids[0]},
+            "repository": {"id": ids[1], "full_name": self.model.full_name(repo)},
+        }
+        await record(
+            self.factory,
+            delivery_id,
+            json.dumps(payload).encode(),
+            installation_id=ids[0],
+            repository_id=ids[1],
+            received_at=self.clock.now,
+        )
+        handlers = build_handlers(
+            InstallationSyncService(RecordingTokenCache(), clock=self.clock),
+            PullRequestIntake(text_version=LATEST_VERSION),
+        )
+        await WebhookProcessor(self.factory, handlers, clock=self.clock).process(
+            delivery_id
+        )
+        result = str((await delivery(self.factory, delivery_id)).result)
+        assert result == expected, f"{tenant}'s event about {repo}"
+        return result
+
+    async def pull_request(self, repo: str, tenant: str) -> str:
+        """A pull request was opened in ``repo``, says ``tenant``."""
+        self._tick()
+        return await self._pull_request(repo, tenant)
+
+    async def pull_requests_everywhere(self) -> None:
+        """One event from every installation about every repository, also
+        about those it does not have. The clock stands still meanwhile, so
+        this changes nothing for what happens next."""
+        for tenant in TENANTS:
+            for repo in REPOS:
+                await self._pull_request(repo, tenant)
 
     def say(self, person: str, tenant: str, repo: str, role: str | None) -> None:
         self.model.say(person, tenant, repo, role)
@@ -766,6 +1016,77 @@ class World:
         number = NO_SUCH_ID if repo == MISSING else self.repo_ids[repo]
         return f"{REPOS_PATH}/{number}"
 
+    def consent_path(self, repo: str) -> str:
+        return f"{self.repo_path(repo)}/consent"
+
+    # --- Consent, through the real routes ---
+
+    async def _change_consent(self, actor: str, repo: str, *, give: bool) -> int:
+        self._tick()
+        proof = {CSRF: self.csrf(actor)} if actor in self.tokens else {}
+        if give:
+            answer = await self.call(
+                actor, "POST", self.consent_path(repo), json=ACCEPT_V1, headers=proof
+            )
+        else:
+            answer = await self.call(
+                actor, "DELETE", self.consent_path(repo), headers=proof
+            )
+        expected = self.model.change_consent(actor, repo, give=give)
+        what = "give" if give else "withdraw"
+        assert answer.status_code == expected, (
+            f"{actor} {what} {repo}: {answer.status_code}, not {expected}"
+        )
+        assert self.leaks(actor, answer) == [], f"{actor} {what} {repo}"
+        return expected
+
+    def reviews_path(self, repo: str) -> str:
+        return f"{self.repo_path(repo)}/reviews"
+
+    async def _switch_reviews(self, actor: str, repo: str, *, on: bool) -> int:
+        self._tick()
+        proof = {CSRF: self.csrf(actor)} if actor in self.tokens else {}
+        answer = await self.call(
+            actor, "PUT", self.reviews_path(repo), json={"enabled": on}, headers=proof
+        )
+        expected = self.model.switch_reviews(actor, repo, on=on)
+        what = "enable" if on else "disable"
+        assert answer.status_code == expected, (
+            f"{actor} {what} {repo}: {answer.status_code}, not {expected}"
+        )
+        assert self.leaks(actor, answer) == [], f"{actor} {what} {repo}"
+        return expected
+
+    async def enable(self, actor: str, repo: str) -> int:
+        """The actor switches the reviews of this repository on. The answer
+        must be what the model says; returns its status."""
+        return await self._switch_reviews(actor, repo, on=True)
+
+    async def disable(self, actor: str, repo: str) -> int:
+        return await self._switch_reviews(actor, repo, on=False)
+
+    async def give(self, actor: str, repo: str) -> int:
+        """The actor's browser sends "I agree" for this repository. The
+        answer must be what the model says; returns its status."""
+        return await self._change_consent(actor, repo, give=True)
+
+    async def withdraw(self, actor: str, repo: str) -> int:
+        return await self._change_consent(actor, repo, give=False)
+
+    def consent_state(self, actor: str, repo: str) -> dict[str, Any]:
+        """A repository's consent as this actor should be told it."""
+        given = self.model.consents.get(repo)
+        return {
+            "repository_id": self.repo_ids[repo],
+            "active": given is not None,
+            "current_text_version": LATEST_VERSION,
+            "granted_at": None if given is None else given[1],
+            # Whether it was you. Who else it was is not told.
+            "granted_by_you": given is not None and given[0] == actor,
+            "reviews_enabled": repo in self.model.reviews,
+            "can_change": self.model.visible(actor)[repo] == "admin",
+        }
+
     def signed_in_user(self, person: str) -> SignedInUser:
         """What the session layer hands to a route for this person."""
         who = PEOPLE[person]
@@ -792,7 +1113,7 @@ class World:
             "full_name": self.model.full_name(repo),
             "private": True,
             "permission": self.model.visible(actor)[repo],
-            "reviews_enabled": False,
+            "reviews_enabled": repo in self.model.reviews,
         }
 
     def listing(self, actor: str) -> list[dict[str, Any]]:
@@ -810,7 +1131,7 @@ class World:
                     "github_repository_id": REPOS[repo].github_id,
                     "full_name": model.full_name(repo),
                     "private": True,
-                    "reviews_enabled": False,
+                    "reviews_enabled": repo in model.reviews,
                     "sandbox_approved": False,
                     "removed": repo in model.removed,
                     "installation_id": self.installation_ids[model.home[repo]],
@@ -964,6 +1285,29 @@ class World:
                 # Word for word what a repository that does not exist gives.
                 differs(f"{what} body", plain(answer), plain(nothing))
 
+        # --- The consent of each repository ---
+        no_consent: httpx.Response | None = None
+        for repo in (MISSING, *REPOS):
+            answer = await self.call(actor, "GET", self.consent_path(repo))
+            no_consent = no_consent or answer
+            what = f"GET /repos/{repo}/consent"
+            note(what, answer)
+            if not signed_in:
+                differs(what, answer.status_code, 401)
+            elif repo in visible:
+                differs(what, answer.status_code, 200)
+                if answer.status_code == 200:
+                    told = answer.json()
+                    if told.get("granted_at") is not None:
+                        told["granted_at"] = datetime.fromisoformat(told["granted_at"])
+                    differs(what, told, self.consent_state(actor, repo))
+            else:
+                differs(what, answer.status_code, 404)
+                # The same words as for the repository itself.
+                differs(f"{what} body", plain(answer), plain(no_consent))
+                if nothing is not None:
+                    differs(f"{what} wording", plain(answer), plain(nothing))
+
         # --- The admin routes ---
         unknown = await self.call(actor, "GET", NO_SUCH_ADDRESS)
         everything = await self.call(
@@ -1014,7 +1358,9 @@ class World:
             event.remove(target, "before_cursor_execute", record)
 
     async def stored_problems(self) -> list[str]:
-        """The ``repo_access`` table against the model, row by row.
+        """The ``repo_access`` table (and the open rows of
+        ``repo_consents``, and the reviews switches) against the model,
+        row by row.
 
         ``problems()`` asks the API, and the reading side refuses a row
         that should not count. So a sync that WROTE such a row, or an
@@ -1035,15 +1381,83 @@ class World:
                 (people[user], repos[repo], tenants[installation], role)
                 for user, repo, installation, role in rows
             }
+            open_consents = await session.execute(
+                text(
+                    "SELECT repository_id, granted_by_user_id FROM repo_consents "
+                    "WHERE revoked_at IS NULL"
+                )
+            )
+            consents = {(repos[repo], people[user]) for repo, user in open_consents}
+            switched_on = await session.execute(
+                text("SELECT id FROM repositories WHERE reviews_enabled")
+            )
+            switches = {repos[repo] for (repo,) in switched_on}
         expected = {
             (person, repo, tenant, role)
             for person, held in self.model.rows.items()
             for repo, (role, tenant) in held.items()
         }
+        agreed = {(repo, giver) for repo, (giver, _) in self.model.consents.items()}
         return sorted(
             [f"stored but should not be: {row}" for row in stored - expected]
             + [f"missing from the table: {row}" for row in expected - stored]
+            + [f"a consent that should not count: {row}" for row in consents - agreed]
+            + [f"a consent that is missing: {row}" for row in agreed - consents]
+            + [
+                f"reviews on that should be off: {r}"
+                for r in switches - self.model.reviews
+            ]
+            + [
+                f"reviews off that should be on: {r}"
+                for r in self.model.reviews - switches
+            ]
         )
+
+    async def shown_runs(self, person: str, repo: str) -> list[str] | None:
+        """The runs of a repository as this person is shown them: the
+        access check, then the read. ``None``: "no such repository"."""
+        async with self.factory() as session, session.begin():
+            try:
+                grant = await self.authorizer().require_repo_access(
+                    session,
+                    self.signed_in_user(person),
+                    self.repo_ids[repo],
+                    Permission.READ,
+                )
+            except NotFoundError:
+                return None
+            found = await review_runs.list_runs(
+                session, grant, limit=review_runs.MAX_ROWS
+            )
+            return [run.delivery_id for run in found]
+
+    async def run_problems(self) -> list[str]:
+        """Every person asks for the runs of every repository, and the
+        table is compared row by row: no run was lost, moved to another
+        installation or added."""
+        found: list[str] = []
+        for person in PEOPLE:
+            for repo in REPOS:
+                shown = await self.shown_runs(person, repo)
+                expected = self.model.visible_runs(person, repo)
+                if shown != expected:
+                    found.append(f"{person}, runs of {repo}: {shown}, not {expected}")
+        repos = {repo_id: repo for repo, repo_id in self.repo_ids.items()}
+        tenants = {pk: tenant for tenant, pk in self.installation_ids.items()}
+        async with self.factory() as session:
+            rows = await session.execute(
+                text(
+                    "SELECT delivery_id, repository_id, installation_id, status "
+                    "FROM review_runs ORDER BY id"
+                )
+            )
+            stored = [
+                Run(delivery_id, repos[repo], tenants[installation], status)
+                for delivery_id, repo, installation, status in rows
+            ]
+        if stored != self.model.runs:
+            found.append(f"stored runs: {stored}, not {self.model.runs}")
+        return found
 
     async def snapshot(self, *tables: str) -> dict[str, list[tuple[Any, ...]]]:
         """Every row of the given tables, to prove that nothing changed."""
@@ -1062,6 +1476,8 @@ TENANT_TABLES = (
     "installations",
     "repositories",
     "repo_access",
+    "repo_consents",
+    "review_runs",
     "users",
     "user_credentials",
     "sessions",
@@ -1095,6 +1511,7 @@ def attach_services(
     *,
     admins: frozenset[str],
     engine: AsyncEngine | None = None,
+    github: LiveGitHub | None = None,
 ) -> None:
     """Put the real services on an app that was built without its startup.
 
@@ -1104,11 +1521,32 @@ def attach_services(
     app.state.session_factory = factory
     app.state.session_service = SessionService(factory, idle=IDLE, clock=clock)
     app.state.repository_service = RepositoryService(
-        factory, max_age=MAX_AGE, clock=clock
+        factory, max_age=MAX_AGE, text_version=LATEST_VERSION, clock=clock
     )
     app.state.admin_service = AdminService(
         factory,
         admin_github_ids=frozenset(PEOPLE[key].github_user_id for key in admins),
+        text_version=LATEST_VERSION,
+        clock=clock,
+    )
+    app.state.consent_service = ConsentService(text_version=LATEST_VERSION)
+    # The real consent service and the real live check. GitHub is the
+    # stand-in; without one, nobody can be verified (as with no settings).
+    app.state.repository_consent_service = RepositoryConsentService(
+        factory,
+        texts=app.state.consent_service,
+        max_age=MAX_AGE,
+        verifier=(
+            None
+            if github is None
+            else LiveAdminVerifier(
+                factory,
+                token_service(factory, StubOAuth(), clock),
+                github,  # type: ignore[arg-type]
+                max_requests=10,
+                clock=clock,
+            )
+        ),
         clock=clock,
     )
     app.state.job_queue = FakeJobQueue()
@@ -1128,8 +1566,11 @@ async def build_world(
     """Two installations, five repositories, four people, everybody synced."""
     clock = clock or MovingClock()
     model = Model(clock)
+    github = LiveGitHub(model)
     if attach:
-        attach_services(app, factory, clock, admins=model.admins, engine=engine)
+        attach_services(
+            app, factory, clock, admins=model.admins, engine=engine, github=github
+        )
     world = World(
         factory=factory,
         app=app,
@@ -1139,6 +1580,7 @@ async def build_world(
             transport=httpx.ASGITransport(app=app), base_url=BASE_URL
         ),
         engine=engine,
+        live_github=github,
     )
     await world.install(ACME, A1, A2, S)
     await world.install(GLOBEX, B1, B2)

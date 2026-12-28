@@ -178,6 +178,28 @@ async def delete_user_access(
     return len(result.all())
 
 
+async def delete_repository_access(
+    session: AsyncSession, ctx: SystemContext, user_id: int, repository_id: int
+) -> int:
+    """This user may not see this one repository any more. Returns 0 or 1.
+
+    For the one case where CodeSage learns between two syncs that a stored
+    row says too much: GitHub was asked about exactly this user and this
+    repository and said no (``app.services.admin_check``). The next sync
+    writes whatever GitHub says then.
+    """
+    _require(ctx)
+    result = await session.execute(
+        delete(RepoAccess)
+        .where(
+            RepoAccess.user_id == user_id,
+            RepoAccess.repository_id == repository_id,
+        )
+        .returning(RepoAccess.repository_id)
+    )
+    return len(result.all())
+
+
 async def delete_installation_access(
     session: AsyncSession,
     ctx: SystemContext,

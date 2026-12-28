@@ -44,7 +44,9 @@ from app.jobs.webhooks import (
     recover_webhook_deliveries,
 )
 from app.services.access_sync import build_access_sync
+from app.services.consents import ConsentService
 from app.services.installations import InstallationSyncService
+from app.services.pull_requests import PullRequestIntake
 from app.services.sessions import SessionService
 from app.services.webhook_processing import WebhookProcessor, build_handlers
 
@@ -68,11 +70,18 @@ async def startup(ctx: dict[str, Any]) -> None:
     the database engine opens no connection; the first query does.
     """
     settings: Settings = ctx["settings"]
+    # Through the same service as the API: a CONSENT_TEXT_VERSION nobody
+    # registered stops the worker here, before it opens or processes
+    # anything. The version is all the pull request intake is given.
+    consent_service = ConsentService(text_version=settings.consent_text_version)
+    pull_requests = PullRequestIntake(text_version=consent_service.current_version)
     engine = create_engine(settings)
     ctx["db_engine"] = engine
     session_factory = create_session_factory(engine)
     sync = InstallationSyncService(InstallationTokenCache(ctx["redis"]))
-    ctx[PROCESSOR] = WebhookProcessor(session_factory, build_handlers(sync))
+    ctx[PROCESSOR] = WebhookProcessor(
+        session_factory, build_handlers(sync, pull_requests)
+    )
     ctx[SESSIONS] = SessionService(
         session_factory, idle=timedelta(hours=settings.session_idle_hours)
     )

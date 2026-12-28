@@ -45,6 +45,7 @@ from app.repositories.webhook_deliveries import (
     purge_finished_deliveries,
 )
 from app.services.installations import InstallationSyncService
+from app.services.pull_requests import PullRequestIntake
 from app.services.webhook_deliveries import (
     MAX_ATTEMPTS,
     RESULT_ATTEMPTS_EXHAUSTED,
@@ -90,12 +91,15 @@ class RecoveryReport:
     queued: int
 
 
-def build_handlers(sync: InstallationSyncService) -> dict[str, DeliveryHandler]:
-    """event name -> handler. `pull_request` has none yet ("no_handler")."""
+def build_handlers(
+    sync: InstallationSyncService, pull_requests: PullRequestIntake
+) -> dict[str, DeliveryHandler]:
+    """event name -> handler, one for every event the API records."""
     return {
         "installation": sync.on_installation,
         "installation_repositories": sync.on_installation_repositories,
         "github_app_authorization": sync.on_authorization,
+        "pull_request": pull_requests.on_pull_request,
     }
 
 

@@ -6,7 +6,12 @@ the table of *GitHub* repositories.
 Two switches decide what CodeSage does with a repository, and both are OFF
 until a person turns them on:
 
-- ``reviews_enabled``: the owner gave consent (Phase 3).
+- ``reviews_enabled``: an administrator of the repository switched the
+  AI reviews on. It can only be on while the repository has an unrevoked
+  consent, and it goes off the moment that consent ends (two triggers,
+  migration 0008). On its own it decides nothing: whether a review may
+  run is asked through ``app.repositories.reviews``, which also needs the
+  consent to be for the text that is current today.
 - ``sandbox_approved``: an admin approved running its tests (Phase 9).
 
 No webhook can switch either of them on.
@@ -56,6 +61,12 @@ class Repository(Base):
     )
     sandbox_approved: Mapped[bool] = mapped_column(
         Boolean, default=False, server_default=text("false")
+    )
+    # The last time an administrator switched the reviews off. A request
+    # to switch them on that GitHub confirmed BEFORE this moment is too
+    # old to be used after it.
+    reviews_disabled_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True)
     )
 
     # Set when the App lost access to the repository.

@@ -189,21 +189,68 @@ async def test_no_request_of_a_user_reads_stored_tokens(world: World) -> None:
     for statement in statements:
         seen |= tables_of(statement)
 
+    # No ``user_credentials``: reading, also a repository's consent,
+    # needs nobody's token.
     assert seen == {
         "sessions",
         "users",
         "repo_access",
         "repositories",
         "installations",
+        "repo_consents",
         "audit_log",
     }
+
+
+async def test_a_consent_change_reads_the_askers_token_and_nobody_elses(
+    world: World,
+) -> None:
+    """Giving and withdrawing ask GitHub with the user's own token: the
+    one place where a user's request reads ``user_credentials``."""
+    alice = world.user_ids["alice"]
+    with world.watching() as statements:
+        assert await world.give("alice", "A1") == 200
+        assert await world.withdraw("alice", "A1") == 200
+
+    about_tokens = [s for s in statements if "user_credentials" in tables_of(s)]
+    # Once per change, and each time for alice alone.
+    assert len(about_tokens) == 2
+    assert {s.parameters for s in about_tokens} == {(alice,)}
+    assert all(s.sql.lstrip().upper().startswith("SELECT") for s in about_tokens)
+    # Nothing in the two answers' requests wrote to another tenant's rows:
+    # the only writes are the consent itself.
+    written = {
+        table
+        for s in statements
+        if s.sql.lstrip().upper().startswith(("INSERT", "UPDATE", "DELETE"))
+        for table in tables_of(s)
+    }
+    assert written <= {"repo_consents", "sessions"}, written
+    assert "repo_consents" in written
+
+
+async def test_a_refused_consent_change_reads_no_token_at_all(world: World) -> None:
+    with world.watching() as statements:
+        # A reader, another tenant, an administrator of CodeSage, nobody.
+        assert await world.give("bob", "S") == 404
+        assert await world.give("bob", "A1") == 404
+        assert await world.give("dana", "A1") == 404
+        assert await world.give("visitor", "A1") == 401
+
+    seen: set[str] = set()
+    for statement in statements:
+        seen |= tables_of(statement)
+    assert "user_credentials" not in seen
+    assert "repo_consents" not in seen
 
 
 async def test_an_admin_request_reads_two_tables_of_data_and_no_secret(
     world: World,
 ) -> None:
     for path, expected in (
-        (ADMIN_REPOSITORIES, {"repositories", "installations"}),
+        # `repo_consents`: whether reviews may run is the gate's answer,
+        # and the gate asks for a consent that counts.
+        (ADMIN_REPOSITORIES, {"repositories", "installations", "repo_consents"}),
         (ADMIN_AUDIT, set()),
     ):
         with world.watching() as statements:

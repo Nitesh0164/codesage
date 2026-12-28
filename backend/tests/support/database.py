@@ -11,6 +11,9 @@ Two checks enforce that, and both must pass before a test gets a connection:
 2. ``verify_test_database`` asks the server itself who it is, after
    connecting, in case something unexpected listens on the test port.
 
+These two run inside the database fixtures. A connection opened any other way
+is covered by ``support/connection_guard.py``, for the whole test process.
+
 The values below are DUMMY, TEST-ONLY values. They are not secrets, they are
 never read from ``.env``, and they must match ``docker-compose.test.yml``
 (a guard test compares the two).
@@ -43,7 +46,8 @@ DEV_DB_PORT = 55432
 
 START_COMMAND = "uv run poe test-up"
 
-# Keyword arguments for the `make_settings` fixture.
+# Keyword arguments for `Settings`. The `make_settings` fixture uses them as
+# its defaults, so a test gets the test database unless it names another.
 TEST_DB_SETTINGS: dict[str, Any] = {
     "postgres_host": TEST_DB_HOST,
     "postgres_port": TEST_DB_PORT,
@@ -157,6 +161,8 @@ async def rollback_session_factory(
 # The tables the migrations create, children first (the order for TRUNCATE).
 APP_TABLES = (
     "audit_log",
+    "review_runs",
+    "repo_consents",
     "repo_access",
     "sessions",
     "user_credentials",

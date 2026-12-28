@@ -27,6 +27,7 @@ def payload_bytes(**overrides: Any) -> bytes:
     """A small synthetic `pull_request` payload."""
     payload: dict[str, Any] = {
         "action": "opened",
+        "number": 5,
         "installation": {"id": 4242},
         "repository": {"id": 777, "full_name": PAYLOAD_MARKER},
         "pull_request": {"number": 5, "title": PAYLOAD_MARKER},

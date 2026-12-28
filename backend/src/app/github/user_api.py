@@ -12,6 +12,12 @@ Two requests, both part of GitHub's REST API for GitHub Apps:
 "Can reach" is decided by GitHub from the user's real permissions at that
 moment. CodeSage never works this out itself.
 
+The second listing also answers one question about ONE repository: "does
+this user administer it, right now?" (``find_installation_repository``,
+asked before consent is given or withdrawn). The pages are read until the
+repository shows up; "it is not there" is only said after a complete
+listing.
+
 Both answers come in pages of at most 100. A listing is only returned when
 it is COMPLETE: a failed page, a page count beyond the request budget or
 fewer items than GitHub announced raises an error instead. The caller then
@@ -250,6 +256,35 @@ class GitHubUserClient:
             lambda payload: _page(_RepositoriesPage, payload).split(),
         )
 
+    async def find_installation_repository(
+        self,
+        access_token: SecretStr,
+        installation_id: int,
+        repository_id: int,
+        budget: RequestBudget,
+    ) -> UserRepository | None:
+        """One repository of one installation, as this user can reach it
+        right now. ``None``: a COMPLETE listing does not contain it.
+
+        Stops at the page that holds the repository, so the usual cost is
+        one request. "Not there" needs every page: an incomplete listing
+        raises (``GitHubUnavailableError``), it is never taken for a no.
+
+        Raises ``UserRequestRefusedError`` if GitHub answers 403 or 404:
+        the user cannot reach this installation (any more).
+        """
+        found = await self._list(
+            f"/user/installations/{installation_id}/repositories",
+            access_token,
+            budget,
+            lambda payload: _page(_RepositoriesPage, payload).split(),
+            wanted=repository_id,
+        )
+        for repository in found:
+            if repository.id == repository_id:
+                return repository
+        return None
+
     async def describe_installations(
         self, access_token: SecretStr, budget: RequestBudget
     ) -> list[InstallationData]:
@@ -282,7 +317,10 @@ class GitHubUserClient:
         access_token: SecretStr,
         budget: RequestBudget,
         parse: Callable[[Any], tuple[int, tuple[_Item, ...]]],
+        wanted: int | None = None,
     ) -> list[_Item]:
+        """Every item, or, with ``wanted``, just that one as soon as a page
+        holds it (the rest of the listing is then not asked for)."""
         # Keyed by id: an item that shows up on two pages (the list moved
         # while we were reading it) is counted once.
         found: dict[int, _Item] = {}
@@ -296,6 +334,8 @@ class GitHubUserClient:
             announced, items = parse(payload)
             for item in items:
                 found[item.id] = item
+            if wanted is not None and wanted in found:
+                return [found[wanted]]
             received += len(items)
             if len(items) < PER_PAGE or received >= announced:
                 break

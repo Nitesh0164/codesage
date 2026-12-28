@@ -80,9 +80,12 @@ class AdminService:
         session_factory: async_sessionmaker[AsyncSession],
         *,
         admin_github_ids: frozenset[int],
+        text_version: str | None = None,
         clock: Clock = utc_now,
     ) -> None:
         self._sessions = session_factory
+        # The consent text that is current (see RepositoryService).
+        self._text_version = text_version
         # From the settings, read once at startup. Never from a request.
         self._admin_github_ids = frozenset(admin_github_ids)
         self._clock = clock
@@ -174,7 +177,11 @@ class AdminService:
         """Every repository CodeSage knows, across all accounts."""
         async with self._sessions() as session, session.begin():
             found = await admin_queries.list_all_repositories(
-                session, admin, limit=rows_to_fetch(limit), after_id=after_id
+                session,
+                admin,
+                limit=rows_to_fetch(limit),
+                after_id=after_id,
+                current_version=self._text_version,
             )
         page, has_more = split_page(found, limit)
         return AdminRepositoryPage(

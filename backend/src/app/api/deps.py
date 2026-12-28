@@ -28,6 +28,11 @@ from app.core.redis_client import ping_redis
 from app.github.app_auth import GitHubAppAuth
 from app.jobs.queue import JobQueue
 from app.services.admin import AdminContext, AdminService
+from app.services.consents import (
+    ConsentService,
+    RepositoryConsentService,
+    RequestRecord,
+)
 from app.services.health import CheckFn
 from app.services.login import GitHubLoginService
 from app.services.repositories import RepositoryService
@@ -189,6 +194,29 @@ def get_repository_service(request: Request) -> RepositoryService:
 
 def get_admin_service(request: Request) -> AdminService:
     return cast(AdminService, request.app.state.admin_service)
+
+
+def get_consent_service(request: Request) -> ConsentService:
+    return cast(ConsentService, request.app.state.consent_service)
+
+
+def get_repository_consent_service(request: Request) -> RepositoryConsentService:
+    return cast(RepositoryConsentService, request.app.state.repository_consent_service)
+
+
+def get_request_record(request: Request) -> RequestRecord:
+    """What the audit log may store about this request.
+
+    Taken from the ROUTE, like the admin gate does: the method, the path
+    template (``/api/v1/repos/{repo_id}/consent``, not the address the
+    caller typed) and the request id the log lines carry.
+    """
+    route = request.scope["route"]
+    return RequestRecord(
+        method=request.method,
+        route=_route_template(str(route.path)),
+        request_id=str(request.state.request_id),
+    )
 
 
 def _route_template(path: str) -> str:

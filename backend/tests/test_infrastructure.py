@@ -73,32 +73,85 @@ async def test_checks_run_at_the_same_time() -> None:
 # --- Connection factories ----------------------------------------------------
 
 
-async def test_engine_targets_codesage_postgres_and_hides_the_password(
+def _application_defaults() -> Settings:
+    """The APPLICATION's own settings: the ones `poe dev` runs with.
+
+    Built directly, with dummy passwords, and never through
+    ``make_settings``, which hands out the test services instead. They
+    describe the development services, so the tests below only LOOK at the
+    objects built from them. Building an engine or a Redis client opens no
+    connection, and none of these tests sends anything.
+    """
+    return Settings(postgres_password="p" * 32, redis_password="r" * 32)
+
+
+async def test_engine_targets_codesage_postgres_and_hides_the_password() -> None:
+    settings = _application_defaults()
+    engine = create_engine(settings)
+    password = settings.postgres_password.get_secret_value()
+
+    try:
+        assert engine.url.drivername == "postgresql+asyncpg"
+        assert (engine.url.host, engine.url.port) == ("127.0.0.1", 55432)
+        assert (engine.url.username, engine.url.database) == ("codesage", "codesage")
+        assert password not in str(engine.url)
+        assert password not in repr(engine)
+        assert engine.sync_engine.hide_parameters is True
+    finally:
+        await engine.dispose()
+
+
+async def test_engine_is_built_from_the_settings_it_is_given(
     make_settings: SettingsFactory,
 ) -> None:
+    # The factory has no target of its own: other settings, other engine.
     settings = make_settings()
     engine = create_engine(settings)
     password = settings.postgres_password.get_secret_value()
 
-    assert engine.url.drivername == "postgresql+asyncpg"
-    assert (engine.url.host, engine.url.port) == ("127.0.0.1", 55432)
-    assert (engine.url.username, engine.url.database) == ("codesage", "codesage")
-    assert password not in str(engine.url)
-    assert password not in repr(engine)
-    assert engine.sync_engine.hide_parameters is True
-    await engine.dispose()
+    try:
+        assert (engine.url.host, engine.url.port) == (
+            settings.postgres_host,
+            settings.postgres_port,
+        )
+        assert (engine.url.username, engine.url.database) == (
+            settings.postgres_user,
+            settings.postgres_db,
+        )
+        assert engine.url.port != _application_defaults().postgres_port
+        assert password not in str(engine.url)
+        assert password not in repr(engine)
+        assert engine.sync_engine.hide_parameters is True
+    finally:
+        await engine.dispose()
 
 
-async def test_redis_client_targets_codesage_redis(
-    make_settings: SettingsFactory,
-) -> None:
-    client = create_redis(make_settings())
+async def test_redis_client_targets_codesage_redis() -> None:
+    client = create_redis(_application_defaults())
     connection_settings = client.connection_pool.connection_kwargs
 
-    assert connection_settings["host"] == "127.0.0.1"
-    assert connection_settings["port"] == 56379
-    assert connection_settings["socket_timeout"] == 2.0
-    await client.aclose()
+    try:
+        assert connection_settings["host"] == "127.0.0.1"
+        assert connection_settings["port"] == 56379
+        assert connection_settings["socket_timeout"] == 2.0
+    finally:
+        await client.aclose()
+
+
+async def test_redis_client_is_built_from_the_settings_it_is_given(
+    make_settings: SettingsFactory,
+) -> None:
+    settings = make_settings()
+    client = create_redis(settings)
+    connection_settings = client.connection_pool.connection_kwargs
+
+    try:
+        assert connection_settings["host"] == settings.redis_host
+        assert connection_settings["port"] == settings.redis_port
+        assert connection_settings["port"] != _application_defaults().redis_port
+        assert connection_settings["socket_timeout"] == 2.0
+    finally:
+        await client.aclose()
 
 
 async def test_ping_redis_awaits_the_reply_and_propagates_failures() -> None:

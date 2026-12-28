@@ -34,6 +34,7 @@ from support.installations import (
     at,
     installation_row,
     repository_rows,
+    switch_on,
 )
 
 TEST = SystemContext("test")
@@ -200,6 +201,8 @@ async def test_database_refuses_a_removed_repository_with_a_switch_on(
     session_factory: SessionFactory, switch: str
 ) -> None:
     await _create(session_factory, _snapshot(), (REPO_A,))
+    # On, the way the database allows it (reviews need a consent first).
+    await switch_on(session_factory, REPO_A)
     async with session_factory() as session:
         with pytest.raises(IntegrityError, match="removed_has_nothing_enabled"):
             # The column name comes from the parametrize list above.

@@ -470,14 +470,15 @@ def _depends_on(route: APIRoute, target: Callable[..., Any]) -> bool:
     return False
 
 
-def _all_routes() -> dict[str, APIRoute]:
-    """Every route of every module in ``app/api/routes``, by path."""
-    found: dict[str, APIRoute] = {}
+def _all_routes() -> dict[str, list[APIRoute]]:
+    """Every route of every module in ``app/api/routes``, by path. One
+    path can have several routes (one per method)."""
+    found: dict[str, list[APIRoute]] = {}
     for module in pkgutil.iter_modules(route_modules.__path__):
         router = importlib.import_module(f"app.api.routes.{module.name}").router
         for route in router.routes:
             assert isinstance(route, APIRoute)
-            found[route.path] = route
+            found.setdefault(route.path, []).append(route)
     return found
 
 
@@ -487,19 +488,24 @@ def test_no_changing_route_can_skip_the_check(make_settings: SettingsFactory) ->
     served = set(create_app(make_settings(app_env="local")).openapi()["paths"])
     # One route is left out of the API description on purpose: the admin
     # catch-all, which answers 404 for everything under /admin.
-    hidden = {path for path, route in routes.items() if not route.include_in_schema}
+    hidden = {
+        path
+        for path, found in routes.items()
+        if not all(route.include_in_schema for route in found)
+    }
     assert hidden == {"/admin/{rest:path}"}
     assert {path.removeprefix("/api/v1") for path in served} == set(routes) - hidden
-    changing = {
-        path: route
-        for path, route in routes.items()
+    # Every route with a changing method, one by one: a path with a
+    # reading and a changing route has both looked at.
+    changing = [
+        (path, route)
+        for path, found in routes.items()
+        for route in found
         if set(route.methods or ()) - {"GET", "HEAD", "OPTIONS"}
-    }
+    ]
 
     unchecked = {
-        path
-        for path, route in changing.items()
-        if not _depends_on(route, get_optional_user)
+        path for path, route in changing if not _depends_on(route, get_optional_user)
     }
 
     # The webhook has no browser and no cookie: GitHub signs its body, and
@@ -508,13 +514,24 @@ def test_no_changing_route_can_skip_the_check(make_settings: SettingsFactory) ->
     assert unchecked == {"/webhooks/github"}
     # The admin catch-all takes every method (it answers 404 to all of
     # them); it is behind the same check, as the line above shows.
-    assert set(changing) == {
-        "/webhooks/github",
-        "/auth/logout",
-        "/admin/{rest:path}",
-    }
-    # And reading "who am I" goes through the same dependency.
-    assert _depends_on(routes["/me"], get_optional_user)
+    assert sorted(
+        (path, method)
+        for path, route in changing
+        for method in sorted(set(route.methods or ()) - {"GET", "HEAD", "OPTIONS"})
+        if path != "/admin/{rest:path}"
+    ) == [
+        ("/auth/logout", "POST"),
+        # Giving and withdrawing a repository's consent (Phase 3.2).
+        ("/repos/{repo_id}/consent", "DELETE"),
+        ("/repos/{repo_id}/consent", "POST"),
+        ("/repos/{repo_id}/reviews", "PUT"),
+        ("/webhooks/github", "POST"),
+    ]
+    assert "/admin/{rest:path}" in {path for path, _ in changing}
+    # And reading goes through the same dependency: "who am I", and a
+    # repository's consent.
+    for path in ("/me", "/repos/{repo_id}/consent", "/consent-text"):
+        assert all(_depends_on(r, get_optional_user) for r in routes[path]), path
 
 
 def test_only_one_place_reads_the_session_cookie() -> None:

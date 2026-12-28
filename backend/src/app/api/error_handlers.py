@@ -59,7 +59,7 @@ async def _handle_app_error(request: Request, exc: Exception) -> JSONResponse:
         # An error is the answer to THIS request (not signed in, not
         # allowed, not available right now). Nobody may keep a copy and
         # serve it to a later one.
-        headers={"Cache-Control": "no-store"},
+        headers={**exc.headers, "Cache-Control": "no-store"},
     )
 
 

@@ -20,11 +20,13 @@ from app.main import create_app
 from app.services import admin as admin_service
 from support.access import MAX_AGE
 from support.accounts import MovingClock
+from support.database import APP_TABLES
 from support.isolation import (
     ADMIN,
     PEOPLE,
     REPOS,
     ROUTES,
+    TENANT_TABLES,
     TENANTS,
     WALK_SEEDS,
     WALK_STEPS,
@@ -116,6 +118,15 @@ def test_the_hidden_admin_route_is_seen_with_all_its_methods(app: FastAPI) -> No
     hidden = {m for m, path in served_routes(app) if path == f"{ADMIN}/{{rest:path}}"}
 
     assert hidden == {"GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS"}
+
+
+def test_every_kind_of_route_is_used_and_has_its_test() -> None:
+    # A new kind of route (say, one about a single review) needs a test of
+    # its own in the matrix; a rule alone would only put it on a list.
+    assert {rule.kind for rule in ROUTES} == set(Kind)
+    matrix = (TESTS / "test_isolation_matrix.py").read_text(encoding="utf-8")
+    for kind in Kind:
+        assert f"_rules(Kind.{kind.name})" in matrix, kind
 
 
 def test_the_audit_log_accepts_every_method_the_admin_router_answers() -> None:
@@ -286,6 +297,41 @@ def test_model_a_revocation_ends_everything_of_one_person(model: Model) -> None:
     assert not model.has_tokens["alice"]
     assert model.visible("bob") == {"B1": "admin", "B2": "read", "S": "read"}
     assert model.signed_in["bob"]
+
+
+def test_model_a_run_belongs_to_the_owner_of_its_day(model: Model) -> None:
+    assert model.pull_request("one", "A1", "acme") == "skipped_no_consent"
+    # Not theirs: refused, and nothing is filed.
+    assert model.pull_request("two", "A1", "globex") == "skipped_no_consent"
+    assert model.visible_runs("alice", "A1") == ["one"]
+    assert model.visible_runs("bob", "A1") is None
+
+    model.remove("A1", "acme")
+    model.add("A1", "globex")
+    model.say("bob", "globex", "A1", "read")
+    model.sync("bob")
+    model.pull_request("three", "A1", "globex")
+
+    assert model.visible_runs("bob", "A1") == ["three"]
+    assert model.visible_runs("alice", "A1") is None
+
+
+def test_model_a_consent_counts_for_later_events_only(model: Model) -> None:
+    model.consents["A1"] = ("alice", model.clock.now)
+    assert model.pull_request("same moment", "A1", "acme") == "skipped_no_consent"
+    model.clock.advance(seconds=1)
+    assert model.pull_request("later", "A1", "acme") == "skipped_reviews_off"
+    model.reviews.add("A1")
+    assert model.pull_request("switched on", "A1", "acme") == "not_implemented"
+    assert [run.delivery_id for run in model.runs] == ["same moment", "later"]
+
+
+def test_every_table_is_one_of_this_suite_or_belongs_to_nobody() -> None:
+    # A new table has to be put on one of the two sides, on purpose.
+    nobodys = {"webhook_deliveries", "audit_log"}
+
+    assert set(TENANT_TABLES) | nobodys == set(APP_TABLES)
+    assert not set(TENANT_TABLES) & nobodys
 
 
 # --- Deterministic ---------------------------------------------------------------

@@ -22,6 +22,8 @@ from urllib.parse import urlsplit
 from pydantic import Field, SecretStr, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
+from app.core.consent_text import LATEST_VERSION, is_known_version
+
 # Same minimum the containers enforce in docker-compose.yml.
 MIN_PASSWORD_LENGTH = 32
 
@@ -180,6 +182,19 @@ class Settings(BaseSettings):
     # somebody else, the id of an account never changes.
     admin_github_ids: str = ""
 
+    # --- Consent ---------------------------------------------------------------
+    # Which consent text is shown, and the only one whose acceptance counts.
+    # Must name a text registered in app.core.consent_text. Consent given
+    # for any other version is worth nothing: changing this value switches
+    # reviews off everywhere until an administrator accepts the new text.
+    consent_text_version: str = LATEST_VERSION
+    # Before consent is given or withdrawn, GitHub is asked whether the
+    # user administers the repository: one request per 100 repositories of
+    # the installation, until the repository shows up. A check that would
+    # need more requests than this is not made; the answer is then "could
+    # not be verified", never a guess.
+    consent_check_max_requests: Annotated[int, Field(ge=1, le=50)] = 10
+
     # --- GitHub webhooks -------------------------------------------------------
     # The shared secret GitHub signs every delivery with. Empty = the webhook
     # endpoint answers 503 and accepts nothing.
@@ -277,6 +292,15 @@ class Settings(BaseSettings):
             raise ValueError("must not contain the same id twice")
         # Stored without the spaces around the commas.
         return ",".join(parts)
+
+    @field_validator("consent_text_version")
+    @classmethod
+    def _consent_text_exists(cls, value: str) -> str:
+        version = value.strip()
+        if not is_known_version(version):
+            # The value is not echoed: start-up errors end up in logs.
+            raise ValueError("names no registered consent text (see consent_text.py)")
+        return version
 
     @field_validator("app_base_url")
     @classmethod

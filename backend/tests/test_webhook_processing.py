@@ -22,6 +22,7 @@ from app.github.webhook_events import WebhookEnvelope
 from app.models import Installation
 from app.services import webhook_processing
 from app.services.installations import InstallationSyncService
+from app.services.pull_requests import PullRequestIntake
 from app.services.webhook_deliveries import (
     FINAL_ATTEMPT_GRACE,
     MAX_ATTEMPTS,
@@ -712,7 +713,8 @@ def _sync_processor(
     sessions: SessionFactory, clock: MovableClock, tokens: RecordingTokenCache
 ) -> WebhookProcessor:
     sync = InstallationSyncService(tokens, clock=clock)
-    return WebhookProcessor(sessions, build_handlers(sync), clock=clock)
+    handlers = build_handlers(sync, PullRequestIntake(text_version="v1"))
+    return WebhookProcessor(sessions, handlers, clock=clock)
 
 
 async def test_cached_tokens_are_dropped_before_the_event_is_committed(
@@ -899,14 +901,17 @@ async def test_error_message_of_a_handler_is_stored_and_logged_nowhere(
     assert LEAK_MARKER not in " ".join(str(value) for value in tuple(row))
 
 
-def test_handlers_exist_for_the_installation_events_only() -> None:
-    handlers = build_handlers(InstallationSyncService(RecordingTokenCache()))
+def test_handlers_exist_for_the_installation_and_pull_request_events_only() -> None:
+    intake = PullRequestIntake(text_version="v1")
+    handlers = build_handlers(InstallationSyncService(RecordingTokenCache()), intake)
 
     assert set(handlers) == {
         "installation",
         "installation_repositories",
         "github_app_authorization",
+        "pull_request",
     }
-    # `pull_request` is recorded and ends as "no_handler" until Phase 4.
+    assert handlers["pull_request"] == intake.on_pull_request
+    # Still the word for an event without a handler, should one be recorded.
     assert webhook_processing.RESULT_NO_HANDLER == "no_handler"
     assert Installation.__tablename__ == "installations"

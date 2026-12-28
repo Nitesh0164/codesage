@@ -752,3 +752,193 @@ async def test_rate_limited_refresh_reports_its_waiting_time(
         await _refresh(oauth)
 
     assert caught.value.retry_after_seconds == 45
+
+
+# --- One repository: "does this user administer it, right now?" -----------------------
+
+
+def _many(count: int, *, admin_of: int | None = None) -> list[dict[str, Any]]:
+    """``count`` repositories with the ids 1..count, all readable; one of
+    them administered."""
+    return [
+        _repository(number, "admin" if number == admin_of else "read")
+        for number in range(1, count + 1)
+    ]
+
+
+async def test_one_repository_is_found_with_the_users_permissions(
+    client: GitHubUserClient, http_mock: respx.MockRouter
+) -> None:
+    route = _pages(http_mock, REPOSITORIES, "repositories", _many(3, admin_of=2))
+
+    found = await client.find_installation_repository(TOKEN, 4242, 2, _budget())
+
+    assert found == UserRepository(
+        id=2, permissions=RepositoryPermissions(**flags_for("admin"))
+    )
+    assert found is not None and found.permission() == "admin"
+    # The user's own token, to exactly this installation's listing.
+    request = route.calls.last.request
+    assert request.headers["authorization"] == f"Bearer {DUMMY_ACCESS}"
+    assert request.url.path == "/user/installations/4242/repositories"
+    assert dict(request.url.params) == {"per_page": str(PER_PAGE), "page": "1"}
+
+
+async def test_the_listing_is_read_only_as_far_as_the_repository(
+    client: GitHubUserClient, http_mock: respx.MockRouter
+) -> None:
+    items = _many(3 * PER_PAGE, admin_of=PER_PAGE + 7)
+    route = _pages(http_mock, REPOSITORIES, "repositories", items)
+    budget = _budget()
+
+    found = await client.find_installation_repository(TOKEN, 4242, PER_PAGE + 7, budget)
+
+    assert found is not None and found.permission() == "admin"
+    # Page two holds it. Page three is never asked for.
+    assert route.call_count == 2
+    assert budget.used == 2
+
+
+@pytest.mark.parametrize(
+    ("count", "requests"), [(0, 1), (3, 1), (PER_PAGE, 1), (2 * PER_PAGE + 5, 3)]
+)
+async def test_not_there_is_said_only_after_the_whole_listing(
+    client: GitHubUserClient, http_mock: respx.MockRouter, count: int, requests: int
+) -> None:
+    route = _pages(http_mock, REPOSITORIES, "repositories", _many(count))
+
+    found = await client.find_installation_repository(TOKEN, 4242, 999_999, _budget())
+
+    assert found is None
+    assert route.call_count == requests
+
+
+async def test_an_incomplete_listing_is_never_taken_for_a_no(
+    client: GitHubUserClient, http_mock: respx.MockRouter
+) -> None:
+    # GitHub announces 5 and delivers 3. The repository may be among the
+    # two that are missing: this is "could not answer", not "not there".
+    _pages(http_mock, REPOSITORIES, "repositories", _many(3), total=5)
+
+    with pytest.raises(GitHubUnavailableError) as caught:
+        await client.find_installation_repository(TOKEN, 4242, 999_999, _budget())
+
+    assert caught.value.reason == "incomplete listing"
+
+
+async def test_a_later_page_that_fails_is_not_a_no_either(
+    client: GitHubUserClient, http_mock: respx.MockRouter
+) -> None:
+    items = _many(2 * PER_PAGE)
+
+    def answer(request: httpx.Request) -> httpx.Response:
+        if request.url.params["page"] == "2":
+            return httpx.Response(502)
+        return httpx.Response(
+            200, json={"total_count": len(items), "repositories": items[:PER_PAGE]}
+        )
+
+    http_mock.get(REPOSITORIES).mock(side_effect=answer)
+
+    with pytest.raises(GitHubUnavailableError):
+        await client.find_installation_repository(TOKEN, 4242, PER_PAGE + 1, _budget())
+
+
+async def test_a_question_that_needs_too_many_requests_is_not_asked_to_the_end(
+    client: GitHubUserClient, http_mock: respx.MockRouter
+) -> None:
+    route = _pages(
+        http_mock, REPOSITORIES, "repositories", _many(3 * PER_PAGE, admin_of=250)
+    )
+
+    with pytest.raises(ListingTooLargeError):
+        await client.find_installation_repository(TOKEN, 4242, 250, _budget(2))
+
+    # Two requests were allowed and made; the page that holds it was not.
+    assert route.call_count == 2
+
+
+@pytest.mark.parametrize(
+    ("permission", "expected"),
+    [
+        ("maintain", "maintain"),
+        ("write", "write"),
+        ("triage", "triage"),
+        ("read", "read"),
+        (None, None),
+    ],
+)
+async def test_a_repository_that_is_listed_without_admin_is_not_administered(
+    client: GitHubUserClient,
+    http_mock: respx.MockRouter,
+    permission: str | None,
+    expected: str | None,
+) -> None:
+    _pages(http_mock, REPOSITORIES, "repositories", [_repository(7, permission)])
+
+    found = await client.find_installation_repository(TOKEN, 4242, 7, _budget())
+
+    assert found is not None
+    assert found.permission() == expected
+    assert found.permission() != "admin"
+
+
+@pytest.mark.parametrize("flag", ["true", 1, "yes", None])
+async def test_an_admin_flag_that_is_not_a_real_true_proves_nothing(
+    client: GitHubUserClient, http_mock: respx.MockRouter, flag: Any
+) -> None:
+    item = _repository(7, "read")
+    item["permissions"]["admin"] = flag
+    _pages(http_mock, REPOSITORIES, "repositories", [item])
+
+    # The answer cannot be read as it stands: no yes, and no "no" either.
+    with pytest.raises(GitHubUnavailableError) as caught:
+        await client.find_installation_repository(TOKEN, 4242, 7, _budget())
+
+    assert caught.value.reason == "unexpected answer"
+
+
+async def test_the_question_gets_the_same_errors_as_the_listing(
+    client: GitHubUserClient, http_mock: respx.MockRouter
+) -> None:
+    answers: list[tuple[httpx.Response, type[GitHubAppError]]] = [
+        (httpx.Response(401, json={}), UserTokenRejectedError),
+        (httpx.Response(403, json={}), UserRequestRefusedError),
+        (httpx.Response(404, json={}), UserRequestRefusedError),
+        (httpx.Response(429, json={}), GitHubUnavailableError),
+        (httpx.Response(500), GitHubUnavailableError),
+        (httpx.Response(200, text="<html>"), GitHubUnavailableError),
+        (
+            httpx.Response(302, headers={"location": "https://example.invalid/"}),
+            GitHubUnavailableError,
+        ),
+    ]
+    for answer, expected in answers:
+        route = http_mock.get(REPOSITORIES).mock(return_value=answer)
+        asked_before = route.call_count
+
+        with pytest.raises(expected) as caught:
+            await client.find_installation_repository(TOKEN, 4242, 7, _budget())
+
+        # Exactly that class: a refusal is never an outage or vice versa.
+        assert type(caught.value) is expected, answer.status_code
+        # Asked once: no retry, and no redirect followed.
+        assert route.call_count == asked_before + 1
+        assert DUMMY_ACCESS not in _everything_about(caught.value)
+        assert caught.value.__context__ is None
+
+
+async def test_a_rate_limited_question_says_how_long_to_wait(
+    client: GitHubUserClient, http_mock: respx.MockRouter
+) -> None:
+    http_mock.get(REPOSITORIES).mock(
+        return_value=httpx.Response(429, json={}, headers={"retry-after": "77"})
+    )
+
+    with pytest.raises(GitHubUnavailableError) as caught:
+        await client.find_installation_repository(TOKEN, 4242, 7, _budget())
+
+    assert (caught.value.reason, caught.value.retry_after_seconds) == (
+        "rate limited",
+        77,
+    )

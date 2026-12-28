@@ -228,7 +228,7 @@ def test_the_seal_never_leaves_its_module() -> None:
 
 def test_grants_and_admin_contexts_are_only_built_by_their_issuers() -> None:
     for relative, _ in _files():
-        for name in ("RepoGrant", "AdminContext"):
+        for name in ("RepoGrant", "AdminContext", "LiveAdminProof"):
             calls = _calls(relative, name)
             if relative == "repositories/context.py":
                 continue
@@ -238,8 +238,37 @@ def test_grants_and_admin_contexts_are_only_built_by_their_issuers() -> None:
     assert "AdminContext(" in _function(
         "repositories/context.py", "issue_admin_context"
     )
+    assert "LiveAdminProof(" in _function(
+        "repositories/context.py", "issue_live_admin_proof"
+    )
     assert len(_calls("repositories/context.py", "RepoGrant")) == 1
     assert len(_calls("repositories/context.py", "AdminContext")) == 1
+    assert len(_calls("repositories/context.py", "LiveAdminProof")) == 1
+
+
+def test_a_live_proof_is_issued_in_one_place_from_githubs_own_answer() -> None:
+    callers = [
+        relative
+        for relative, _ in _files()
+        if _calls(relative, "issue_live_admin_proof")
+    ]
+
+    assert callers == ["services/admin_check.py"]
+    (call,) = _calls("services/admin_check.py", "issue_live_admin_proof")
+    assert {keyword.arg: ast.unparse(keyword.value) for keyword in call.keywords} == {
+        "user_id": "user.user_id",
+        "github_repository_id": "target.github_repository_id",
+        "github_installation_id": "target.github_installation_id",
+        # What GitHub reported, straight from the answer.
+        "answered": "found.permission()",
+        "asked_at": "asked_at",
+    }
+    # The comparison with "admin" is the issuer's, not the caller's.
+    issuer = _function("repositories/context.py", "issue_live_admin_proof")
+    assert "Permission.parse(answered) is not Permission.ADMIN" in issuer
+    check = _source("services/admin_check.py")
+    for own_comparison in ('== "admin"', "Permission.", "allows(", ".permissions"):
+        assert own_comparison not in check, own_comparison
 
 
 def test_a_grant_is_issued_in_one_place_after_the_row_was_locked() -> None:
@@ -272,7 +301,8 @@ def test_the_access_check_has_one_caller() -> None:
     users = [
         relative for relative, _ in _files() if _calls(relative, "require_repo_access")
     ]
-    assert users == ["services/repositories.py"]
+    # Reading a repository, and giving or withdrawing its consent.
+    assert users == ["services/consents.py", "services/repositories.py"]
 
 
 def test_an_admin_context_is_issued_in_one_place_from_the_session_and_settings() -> (
@@ -329,8 +359,10 @@ def test_a_system_context_is_a_named_constant_of_a_service() -> None:
     assert set(found) == {
         "services/access_sync.py",
         "services/accounts.py",
+        "services/admin_check.py",
         "services/credentials.py",
         "services/installations.py",
+        "services/pull_requests.py",
         "services/sessions.py",
         "services/synthetic.py",
         "services/user_tokens.py",
@@ -345,6 +377,7 @@ USER_FACING = [
     "api/deps.py",
     "api/routes/admin.py",
     "api/routes/auth.py",
+    "api/routes/consent.py",
     "api/routes/health.py",
     "api/routes/me.py",
     "api/routes/repos.py",
@@ -353,6 +386,7 @@ USER_FACING = [
     "repositories/audit_log.py",
     "repositories/tenant.py",
     "services/admin.py",
+    "services/consents.py",
     "services/paging.py",
     "services/repo_authz.py",
     "services/repositories.py",
@@ -426,7 +460,11 @@ def test_the_modules_for_users_and_admins_hold_these_functions() -> None:
         "get_repository",
         "list_repositories",
     ]
-    assert [f.__name__ for f in _public(audit_log)] == ["add_entry", "list_entries"]
+    assert [f.__name__ for f in _public(audit_log)] == [
+        "add_entry",
+        "add_repository_entry",
+        "list_entries",
+    ]
     assert [f.__name__ for f in _public(admin_queries)] == ["list_all_repositories"]
 
 
@@ -449,7 +487,9 @@ async def test_a_user_context_is_not_a_grant() -> None:
 
 
 @pytest.mark.parametrize(
-    "function", [*_public(audit_log), *_public(admin_queries)], ids=lambda f: f.__name__
+    "function",
+    [audit_log.add_entry, audit_log.list_entries, *_public(admin_queries)],
+    ids=lambda f: f.__name__,
 )
 @pytest.mark.parametrize("ctx", [*WRONG, UserContext(7)])
 async def test_admin_queries_refuse_everything_but_an_admin_context(
@@ -459,6 +499,23 @@ async def test_admin_queries_refuse_everything_but_an_admin_context(
 
     with pytest.raises(TypeError, match="AdminContext"):
         await function(None, ctx, *by_position, **by_keyword)
+
+
+@pytest.mark.parametrize("ctx", [*WRONG, UserContext(7), ADMIN])
+async def test_a_repository_entry_is_written_with_a_grant_and_nothing_else(
+    ctx: object,
+) -> None:
+    # Not even an administrator of CodeSage: the entry is about ONE
+    # repository, and only a grant says which one and who was checked.
+    by_position, by_keyword = _fill(audit_log.add_repository_entry)
+
+    with pytest.raises(TypeError, match="RepoGrant"):
+        await audit_log.add_repository_entry(
+            None,  # type: ignore[arg-type]
+            ctx,  # type: ignore[arg-type]
+            *by_position,
+            **by_keyword,
+        )
 
 
 def test_no_tenant_query_takes_a_user_id_as_an_argument() -> None:
@@ -476,10 +533,12 @@ def test_no_tenant_query_takes_a_user_id_as_an_argument() -> None:
 
 
 def test_reading_a_repository_takes_the_grant_and_no_id() -> None:
-    assert list(inspect.signature(tenant.get_repository).parameters) == [
-        "session",
-        "ctx",
-    ]
+    parameters = inspect.signature(tenant.get_repository).parameters
+    # The grant says which repository. The one other thing a caller may
+    # say is which consent text is current (for the `reviews_enabled`
+    # answer), by name only; it selects no row.
+    assert list(parameters) == ["session", "ctx", "current_version"]
+    assert parameters["current_version"].kind is inspect.Parameter.KEYWORD_ONLY
 
 
 def test_every_tenant_read_is_built_on_the_one_definition_of_access() -> None:
@@ -488,10 +547,10 @@ def test_every_tenant_read_is_built_on_the_one_definition_of_access() -> None:
     assert "effective_rows(user_id, fresh_after)" in _function(
         "repositories/tenant.py", "_visible"
     )
-    assert "_visible(ctx.user_id, ctx.fresh_after)" in _function(
+    assert "_visible(ctx.user_id, ctx.fresh_after, current_version)" in _function(
         "repositories/tenant.py", "get_repository"
     )
-    assert "_visible(ctx.user_id, fresh_after)" in _function(
+    assert "_visible(ctx.user_id, fresh_after, current_version)" in _function(
         "repositories/tenant.py", "list_repositories"
     )
     # Nothing here selects from `repositories` on its own.
@@ -526,7 +585,10 @@ def test_check_and_read_share_one_transaction() -> None:
     inside = ast.unparse(block)
     assert "session.begin()" in inside
     assert inside.index("require_repo_access(") < inside.index("get_repository(")
-    assert "tenant.get_repository(session, grant)" in inside
+    assert (
+        "tenant.get_repository(session, grant, current_version=self._text_version)"
+        in inside
+    )
 
 
 def test_roles_are_compared_in_one_place() -> None:
@@ -693,6 +755,9 @@ def test_admin_code_cannot_reach_tokens_sessions_or_keys(relative: str) -> None:
         assert forbidden not in source, (relative, forbidden)
 
 
+_THE_GATE = "reviews_allowed(current_version).label('reviews_enabled')"
+
+
 def test_the_admin_queries_name_their_columns_one_by_one() -> None:
     for relative in ("repositories/admin.py", "repositories/audit_log.py"):
         for call in ast.walk(_tree(relative)):
@@ -701,7 +766,11 @@ def test_the_admin_queries_name_their_columns_one_by_one() -> None:
             assert isinstance(call, ast.Call)
             for argument in call.args:
                 # `Repository.id`, never a whole `Repository` or `User` row
-                # whose columns somebody may add to later.
+                # whose columns somebody may add to later. The one value
+                # that is not a column is the gate's answer, under the
+                # column's name: nobody is shown the stored switch.
+                if ast.unparse(argument) == _THE_GATE:
+                    continue
                 assert isinstance(argument, ast.Attribute), ast.unparse(call)
     tables = set(
         re.findall(r"\b([A-Z][A-Za-z]+)\.[a-z_]+\b", _source("repositories/admin.py"))

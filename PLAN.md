@@ -56,6 +56,43 @@ verification. Claude never commits, pushes or merges.
 3.4 PR events for repos without consent -> run status skipped_no_consent,
     no GitHub or OpenAI calls. Tests for all paths.
 
+## Mandatory safeguards (added 2026-12-28, after Phase 3)
+Gaps found in Phase 3. Each one has a deadline. A phase that names a
+safeguard as its gate does not start before that safeguard is built, tested
+and manually verified. How each is built is approved in its own step.
+
+S1 Consent version rollback protection. Deadline: before 5.1.
+   Setting CONSENT_TEXT_VERSION back to an earlier version must never make
+   an older consent count again, also where nobody accepted the version in
+   between. It must hold while processes run with different settings.
+S2 Repository transfer and out-of-order events. Deadline: before 5.1.
+   A consent given before a repository left an installation must not count
+   after its return, in whatever order GitHub's deliveries arrive,
+   including transfer away and back with the other installation's "added"
+   arriving last. Events that are late, repeated or missing must fail
+   closed.
+S3 Switching reviews on authorizes nothing from before. Deadline: before
+   5.1. An event is eligible only if consent AND the reviews switch were
+   both on when it was received and still are when it is processed.
+   Switching on, or off and on again, never makes an earlier event
+   eligible, also not through a retry or a redelivery.
+S4 No remaining consent gap before actual review processing. Deadline:
+   before 5.1 for the event times, 5.1 to 7.2 for the gate.
+   - A consent or a switch counts for an event only if it was committed
+     when the event was received; at a tie or in doubt the answer is no.
+   - The gate is asked again, with the event's own arrival time, right
+     before every GitHub fetch, every OpenAI call and every publication.
+     "Allowed" is never stored or passed on as a fact.
+S5 Sandbox approval is revoked like consent. Deadline: before Phase 9.
+   Everything that ends a repository's consent through GitHub (removal,
+   transfer, suspension, uninstall), also when the event arrives late,
+   clears sandbox_approved. It never comes back by itself.
+S6 Skipped review runs are deleted after 90 days. Built in 12.3.
+
+Tests for each: the order of events in every permutation that matters,
+races with real commits, retries and redeliveries, and a deliberate
+breakage of the safeguard that a test must catch.
+
 ## Phase 4 — Budget guards and quotas, before any real AI call (feat/budget)
 4.1 Tables: model_prices, budget_periods (scope global|account, period
     day|month, limit_usd, spent_usd, reserved_usd), budget_reservations
@@ -75,8 +112,10 @@ verification. Claude never commits, pushes or merges.
     OFF, $5 minimum top-up, project budget alert) and flip OPENAI_LIVE.
 
 ## Phase 5 — Diff ingestion (feat/diff-ingestion)
+Gate: S1, S2, S3 and the event-time part of S4 are done and verified.
 5.1 pull_request events (consented repos only) -> pull_requests +
-    review_runs(queued).
+    review_runs(queued). The run keeps the event's arrival time; the gate is
+    asked again before every outside call (S4).
 5.2 Fetch files + diff, parse with unidiff, valid comment lines.
 5.3 Filters: Python only; skip vendor/migrations/generated; never read
     .env*, *.pem, *.key, secrets.*; PR size limits.
@@ -105,6 +144,7 @@ verification. Claude never commits, pushes or merges.
     generated, not executed.
 
 ## Phase 9 — Sandbox (feat/sandbox)
+Gate: S5 is done and verified before 9.1.
 9.1 sandbox-image (ARM64 + x86); sandbox worker on its own queue.
 9.2 Egress proxy: Squid container with allowlist pypi.org and
     files.pythonhosted.org:443 only; internal network
@@ -139,7 +179,9 @@ verification. Claude never commits, pushes or merges.
 ## Phase 12 — Hardening (feat/hardening)
 12.1 Job retries, timeouts, stuck-run reaper, re-run button.
 12.2 GitHub 403/429 backoff; secondary rate limits.
-12.3 30-day purge of code-bearing fields; security review; coverage >= 80%.
+12.3 30-day purge of code-bearing fields; skipped review_runs
+     (skipped_no_consent, skipped_reviews_off) deleted 90 days after they
+     were created (S6); security review; coverage >= 80%.
 
 ## Phase 13 — Deploy (feat/ship)
 13.1 Production Dockerfiles (multi-stage, non-root), compose prod profile.

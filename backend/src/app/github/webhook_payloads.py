@@ -18,6 +18,10 @@ _CONFIG = ConfigDict(frozen=True, extra="ignore", hide_input_in_errors=True)
 # The upper bound is the largest value a BIGINT column can hold.
 GitHubId = Annotated[int, Field(strict=True, gt=0, le=2**63 - 1)]
 
+# A pull request's number counts up from 1 within its repository. The upper
+# bound is the largest value an INTEGER column can hold.
+PullRequestNumber = Annotated[int, Field(strict=True, gt=0, le=2**31 - 1)]
+
 
 class AccountData(BaseModel):
     model_config = _CONFIG
@@ -52,6 +56,29 @@ class SenderData(BaseModel):
     model_config = _CONFIG
 
     id: GitHubId
+
+
+class ReferenceData(BaseModel):
+    """An installation or a repository of which only the id is read."""
+
+    model_config = _CONFIG
+
+    id: GitHubId
+
+
+class PullRequestEvent(BaseModel):
+    """`pull_request`: opened, synchronize, reopened, ...
+
+    Which pull request, of which repository, under which installation, and
+    nothing else. The title, the author, the branch and the commit are not
+    read: whether an event may be reviewed does not depend on them.
+    """
+
+    model_config = _CONFIG
+
+    installation: ReferenceData
+    repository: ReferenceData
+    number: PullRequestNumber
 
 
 class InstallationEvent(BaseModel):

@@ -7,6 +7,7 @@ database. The worker commits for real, so the tables are emptied before and
 after every test (``committing_sessions``).
 """
 
+import dataclasses
 import io
 import json
 import tomllib
@@ -17,6 +18,7 @@ import httpx
 import pytest
 from fastapi import FastAPI
 from redis.asyncio import Redis
+from sqlalchemy import text
 from sqlalchemy.exc import ProgrammingError
 
 from app.cli import installation_check
@@ -32,16 +34,20 @@ from app.jobs.worker import build_worker
 from app.main import create_app
 from app.repositories.installations import SyntheticCleanupRefusedError
 from app.services.installations import InstallationSyncService
+from app.services.pull_requests import PullRequestIntake
 from app.services.synthetic import (
     SYNTHETIC_ACCOUNT_LOGIN,
     SYNTHETIC_INSTALLATION_ID,
     SYNTHETIC_REPOSITORY_IDS,
+    SYNTHETIC_UNKNOWN_REPOSITORY_ID,
     SyntheticDelivery,
     SyntheticRecords,
     SyntheticRepository,
+    SyntheticRun,
     SyntheticState,
 )
 from app.services.webhook_processing import WebhookProcessor
+from support.connection_guard import expecting_refusals
 from support.database import BACKEND_DIR, TEST_DB_SETTINGS
 from support.deliveries import all_deliveries, delivery
 from support.installations import (
@@ -270,8 +276,13 @@ async def test_worker_without_a_database_leaves_the_delivery_for_the_next_one(
     broken = make_settings(
         **TEST_REDIS_SETTINGS, **(TEST_DB_SETTINGS | {"postgres_port": 1})
     )
-    await _run_worker(broken)
+    with expecting_refusals(as_outage=True) as refusals:
+        await _run_worker(broken)
 
+    # Only the dead service was asked for, and nothing else.
+    assert {(r.kind, r.part, r.found) for r in refusals} == {
+        ("PostgreSQL", "port", "1")
+    }
     logged = buffer.getvalue()
     assert "webhook_job_error" in logged
     assert LOGIN_MARKER not in logged
@@ -410,18 +421,21 @@ async def test_check_passes_every_step_and_cleans_up_after_itself(
     code = await run.check.run()
 
     assert code == 0, run.output
-    assert run.output.count("PASS") == 10
+    assert run.output.count("PASS") == 12
     assert "FAIL" not in run.output
-    assert "All 10 checks passed." in run.lines
-    # Ten steps, one of them sent twice under one id: ten delivery records.
+    assert "All 12 checks passed." in run.lines
+    # Twelve steps, two of them sent twice under one id: twelve records.
     assert (
-        "Cleanup: removed 1 installation, 3 repositories and 10 delivery "
+        "Cleanup: removed 1 installation, 3 repositories and 12 delivery "
         "records (the synthetic ones only)." in run.lines
     )
     # Nothing of the check is left: no rows, no cached token entry.
     assert await SyntheticRecords(committing_sessions).state() is None
     assert await repository_rows(committing_sessions) == {}
     assert await all_deliveries(committing_sessions) == []
+    async with committing_sessions() as session:
+        runs = await session.execute(text("SELECT count(*) FROM review_runs"))
+        assert runs.scalar_one() == 0
     assert await redis_client.keys(f"{KEY_PREFIX}:*") == []
     # The secret was used to sign and appears nowhere.
     assert WEBHOOK_SECRET not in run.output
@@ -468,7 +482,7 @@ async def test_check_removes_what_an_interrupted_run_left_behind(
     committing_sessions: SessionFactory,
 ) -> None:
     # An earlier run got as far as the uninstall and was then stopped.
-    for step in build_steps(utc_now())[:9]:
+    for step in build_steps(utc_now())[:11]:
         await _deliver(api, settings, step.event, step.payload, step.delivery_id)
     left = await SyntheticRecords(committing_sessions).state()
     assert left is not None
@@ -530,7 +544,7 @@ async def test_check_reports_a_broken_rule_as_a_failure(
 
     assert code == 4
     assert " 2. FAIL (2 active repositories)  repository added" in run.lines
-    assert any(line.endswith("of 10 checks failed.") for line in run.lines)
+    assert any(line.endswith("of 12 checks failed.") for line in run.lines)
     # Cleaned up all the same.
     assert await SyntheticRecords(committing_sessions).state() is None
 
@@ -669,11 +683,71 @@ def test_check_expectation_names_what_is_wrong(
     assert expectation(state, cache_entry_gone) == problem
 
 
+_RUN = SyntheticRun(1, 1, "skipped_no_consent")
+
+
+@pytest.mark.parametrize(
+    "runs",
+    [
+        (),
+        (_RUN, _RUN),
+        (SyntheticRun(2, 1, "skipped_no_consent"),),
+        (SyntheticRun(1, 2, "skipped_no_consent"),),
+        (SyntheticRun(1, 1, "skipped_reviews_off"),),
+    ],
+)
+def test_check_notices_a_missing_a_second_and_a_wrong_run(
+    runs: tuple[SyntheticRun, ...],
+) -> None:
+    expectation = installation_check._expect(active={1}, runs=(_RUN,))
+    state = _state(active=(1,))
+
+    assert expectation(dataclasses.replace(state, runs=(_RUN,)), True) is None
+    problem = expectation(dataclasses.replace(state, runs=runs), True)
+    assert problem == f"{len(runs)} runs, or not the expected ones"
+
+
+async def test_check_reports_a_pull_request_that_ended_with_another_result(
+    api: httpx.AsyncClient,
+    settings: Settings,
+    redis_client: Redis,
+    committing_sessions: SessionFactory,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    async def lets_everything_through(*args: Any) -> str:
+        return "not_implemented"
+
+    monkeypatch.setattr(PullRequestIntake, "on_pull_request", lets_everything_through)
+    run = _Check(api, settings, redis_client, committing_sessions)
+
+    assert await run.check.run() == 4
+    failed = [line for line in run.lines if "FAIL" in line]
+    assert [line[:3] for line in failed] == [" 5.", " 6."]
+    assert all("(result not_implemented)" in line for line in failed)
+
+
 def test_check_events_are_synthetic_and_carry_no_real_names() -> None:
     steps = build_steps(utc_now())
 
-    assert len(steps) == 10
+    assert len(steps) == 12
+    pull_requests = [step for step in steps if step.event == "pull_request"]
+    # Ids and numbers only: no name, no title, no author.
+    assert [step.payload for step in pull_requests] == [
+        {
+            "action": "opened",
+            "number": 1,
+            "installation": {"id": SYNTHETIC_INSTALLATION_ID},
+            "repository": {"id": repository_id},
+        }
+        for repository_id in (
+            SYNTHETIC_REPOSITORY_IDS[1],
+            SYNTHETIC_UNKNOWN_REPOSITORY_ID,
+        )
+    ]
+    assert SYNTHETIC_UNKNOWN_REPOSITORY_ID not in SYNTHETIC_REPOSITORY_IDS
     for step in steps:
+        if step in pull_requests:
+            continue
         installation = step.payload["installation"]
         assert installation["id"] == SYNTHETIC_INSTALLATION_ID
         assert installation["account"]["login"] == SYNTHETIC_ACCOUNT_LOGIN

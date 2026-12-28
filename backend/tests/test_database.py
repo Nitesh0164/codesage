@@ -95,16 +95,55 @@ def test_test_database_is_not_the_development_database(
     assert test.postgres_user != development.postgres_user
 
 
-async def test_guard_also_covers_an_engine_built_from_default_settings(
+async def test_guard_also_covers_an_engine_built_from_default_settings() -> None:
+    # The APPLICATION's default settings point at the development database.
+    # They are built directly, because make_settings hands out the test
+    # database. The guard must stop such an engine before a connection is
+    # attempted. Building the engine opens none, and the guard only reads
+    # the address.
+    development = Settings(postgres_password="d" * 32, redis_password="r" * 32)
+    assert development.postgres_port == DEV_DB_PORT
+    engine = create_engine(development)
+
+    try:
+        with pytest.raises(UnsafeTestDatabaseError, match="port is"):
+            assert_safe_test_database(engine.url)
+    finally:
+        await engine.dispose()
+
+
+async def test_make_settings_without_arguments_is_the_test_database(
     make_settings: SettingsFactory,
 ) -> None:
-    # make_settings() without the test values points at the development
-    # port. The guard must stop that before a connection is attempted.
-    engine = create_engine(make_settings())
+    # What a test gets when it names no target at all: an engine the app
+    # builds from it must pass the guard.
+    settings = make_settings()
+    engine = create_engine(settings)
 
-    with pytest.raises(UnsafeTestDatabaseError):
+    try:
         assert_safe_test_database(engine.url)
-    await engine.dispose()
+    finally:
+        await engine.dispose()
+    assert settings.postgres_port != DEV_DB_PORT
+    assert settings == make_settings(**TEST_DB_SETTINGS)
+
+
+async def test_an_explicit_override_of_make_settings_still_wins(
+    make_settings: SettingsFactory,
+) -> None:
+    # A test may still name another target on purpose, for example a port
+    # nothing listens on. What it does not name stays on the test values.
+    settings = make_settings(postgres_port=9, postgres_db="somewhere_else")
+    engine = create_engine(settings)
+
+    try:
+        assert (engine.url.port, engine.url.database) == (9, "somewhere_else")
+        assert (engine.url.host, engine.url.username) == (TEST_DB_HOST, TEST_DB_USER)
+        # The guard is not fooled by where the settings came from.
+        with pytest.raises(UnsafeTestDatabaseError, match="port is"):
+            assert_safe_test_database(engine.url)
+    finally:
+        await engine.dispose()
 
 
 async def test_server_identity_check_refuses_a_wrong_database() -> None:
@@ -212,7 +251,8 @@ async def test_ready_wires_the_real_dependencies_to_the_test_database(
     async with app.router.lifespan_context(app):
         # The engine the app built for itself must pass the same guard.
         assert_safe_test_database(app.state.engine.url)
-        # There is no test Redis yet. The client the lifespan created has
+        # This test is about PostgreSQL and is marked `db` only, so it must
+        # not need the test Redis too. The client the lifespan created has
         # never connected; close it and put a fake in its place.
         await app.state.redis.aclose()
         app.state.redis = _FakeRedis()

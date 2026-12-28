@@ -32,6 +32,7 @@ from app.jobs.queue import (
 )
 from app.jobs.worker import MAX_PARALLEL_JOBS, build_worker
 from app.services.installations import InstallationSyncService
+from app.services.pull_requests import PullRequestIntake
 from app.services.webhook_processing import build_handlers
 from support.webhooks import WEBHOOK_SECRET
 
@@ -164,13 +165,13 @@ def test_worker_sweeps_at_startup_and_then_every_minute(
     assert sweep.keep_result_s == 0
 
 
-def test_every_handler_belongs_to_an_event_the_api_records() -> None:
-    # `pull_request` is recorded but has no handler before the review phases.
+def test_every_event_the_api_records_has_a_handler_and_no_other_does() -> None:
     handlers = build_handlers(
-        InstallationSyncService(InstallationTokenCache(None))  # type: ignore[arg-type]
+        InstallationSyncService(InstallationTokenCache(None)),  # type: ignore[arg-type]
+        PullRequestIntake(text_version="v1"),
     )
 
-    assert set(handlers) < HANDLED_EVENTS
+    assert set(handlers) == HANDLED_EVENTS
 
 
 # --- The manual check command ------------------------------------------------

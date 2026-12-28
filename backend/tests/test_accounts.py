@@ -696,6 +696,7 @@ def test_all_queries_of_the_four_modules_are_found() -> None:
         "sessions.purge_ended_sessions",
         "repo_access.replace_user_access",
         "repo_access.delete_user_access",
+        "repo_access.delete_repository_access",
         "repo_access.delete_installation_access",
         "repo_access.delete_expired_access",
         "repo_access.effective_access",

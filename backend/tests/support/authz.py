@@ -22,9 +22,12 @@ from fastapi import FastAPI
 from sqlalchemy import select, text
 
 from app.auth.session_tokens import csrf_token_for, new_session_token
+from app.core.consent_text import LATEST_VERSION
 from app.models import Repository
 from app.services.access_sync import AccessSyncOutcome
 from app.services.admin import AdminService
+from app.services.admin_check import LiveAdminVerifier
+from app.services.consents import ConsentService, RepositoryConsentService
 from app.services.repo_authz import RepoAuthorizer
 from app.services.repositories import RepositoryService
 from app.services.sessions import SignedInUser
@@ -38,6 +41,7 @@ from support.access import (
     sync_service,
 )
 from support.accounts import MemorySessions, MovingClock, SessionFactory
+from support.consent import RoutedGitHub, verifier
 from support.installations import (
     INSTALLATION_ID,
     OTHER_INSTALLATION_ID,
@@ -84,11 +88,43 @@ class Tenants:
     factory: SessionFactory
     clock: MovingClock = field(default_factory=MovingClock)
     github: dict[int, StubGitHub] = field(default_factory=dict)
+    # The access token each user signed in with -> their user id.
+    token_owners: dict[str, int] = field(default_factory=dict)
+    # Answers the token refresh of the live admin check.
+    oauth: StubOAuth = field(default_factory=StubOAuth)
 
     async def user(self, github_user_id: int, login: str) -> SignedInUser:
         user_id = await sign_in(self.factory, self.clock, github_user_id, login=login)
         self.github[user_id] = StubGitHub()
+        self.token_owners[f"dummy-test-only-access-of-{github_user_id}"] = user_id
         return signed_in(user_id, github_user_id, login)
+
+    def live_github(self) -> RoutedGitHub:
+        """GitHub as the live admin check sees it: each user's question is
+        answered by the same stand-in their syncs use."""
+
+        def owner_of(token: str) -> StubGitHub | None:
+            user_id = self.token_owners.get(token)
+            return None if user_id is None else self.github[user_id]
+
+        return RoutedGitHub(owner_of)
+
+    def verifier(self, **limits: Any) -> LiveAdminVerifier:
+        return verifier(
+            self.factory, self.live_github(), self.oauth, self.clock, **limits
+        )
+
+    def consent(
+        self, *, version: str = LATEST_VERSION, **limits: Any
+    ) -> RepositoryConsentService:
+        """The real consent service, on the test's clock and stand-ins."""
+        return RepositoryConsentService(
+            self.factory,
+            texts=ConsentService(text_version=version),
+            max_age=MAX_AGE,
+            verifier=self.verifier(**limits),
+            clock=self.clock,
+        )
 
     async def install(self, installation_id: int, *repositories: int) -> None:
         await install(
@@ -126,7 +162,9 @@ class Tenants:
         return installer(self.factory, self.clock)
 
     def repositories(self) -> RepositoryService:
-        return RepositoryService(self.factory, max_age=MAX_AGE, clock=self.clock)
+        return RepositoryService(
+            self.factory, max_age=MAX_AGE, text_version="v1", clock=self.clock
+        )
 
     def authorizer(self) -> RepoAuthorizer:
         return RepoAuthorizer(max_age=MAX_AGE, clock=self.clock)
@@ -135,6 +173,7 @@ class Tenants:
         return AdminService(
             self.factory,
             admin_github_ids=frozenset(github_user_ids),
+            text_version="v1",
             clock=self.clock,
         )
 
@@ -216,6 +255,8 @@ def build_api(app: FastAPI, world: Tenants, *admin_github_ids: int) -> Api:
     app.state.session_service = sessions
     app.state.repository_service = world.repositories()
     app.state.admin_service = world.admins(*admin_github_ids)
+    app.state.consent_service = ConsentService(text_version=LATEST_VERSION)
+    app.state.repository_consent_service = world.consent()
     return Api(app=app, sessions=sessions)
 
 

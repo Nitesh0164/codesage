@@ -109,8 +109,27 @@ def _data_access_modules() -> list[Path]:
 # For an administrator: the proof of the admin check. Never a SystemContext.
 _FIRST_STATEMENT = {
     "tenant.py": {"require_user(ctx)", "require_grant(session, ctx)"},
-    "audit_log.py": {"require_admin(ctx)"},
+    # The audit log: an administrator of CodeSage, or (for the one entry
+    # about a repository's own administrator) the grant of that request.
+    "audit_log.py": {"require_admin(ctx)", "grant = require_grant(session, ctx)"},
     "admin.py": {"require_admin(ctx)"},
+    # Consent: given and withdrawn with a grant that carries "admin", read
+    # with any grant or by the system, ended by the system.
+    "consents.py": {
+        "grant = _require_admin_grant(session, ctx)",
+        "grant = require_grant(session, ctx)",
+        "_require(ctx)",
+    },
+    # The reviews switch: changed with a grant that carries "admin", read
+    # with any grant, and asked by the system (the gate).
+    "reviews.py": {
+        "grant = _require_admin_grant(session, ctx)",
+        "grant = require_grant(session, ctx)",
+        "_require(ctx)",
+    },
+    # What became of pull request events: written by the system, read with
+    # any grant.
+    "review_runs.py": {"grant = require_grant(session, ctx)", "_require(ctx)"},
 }
 
 
@@ -141,9 +160,12 @@ def test_every_data_access_function_takes_a_context() -> None:
     assert set(counted) == {
         "admin.py",
         "audit_log.py",
+        "consents.py",
         "tenant.py",
         "installations.py",
         "repo_access.py",
+        "review_runs.py",
+        "reviews.py",
         "sessions.py",
         "user_credentials.py",
         "users.py",
@@ -156,8 +178,16 @@ def test_every_data_access_function_takes_a_context() -> None:
     assert counted["users.py"] >= 9
     assert counted["repo_access.py"] >= 5
     assert counted["tenant.py"] >= 4
-    assert counted["audit_log.py"] == 2
+    # Exactly three: add an entry (as an administrator of CodeSage, or
+    # with the grant of a repository's administrator), and read.
+    assert counted["audit_log.py"] == 3
     assert counted["admin.py"] >= 1
+    # Exactly five: switch on, switch off, and the gate for a grant, for
+    # the system and for an event that waited.
+    assert counted["reviews.py"] == 5
+    # Exactly three: record a skipped event, read for a user, and read
+    # for the manual check.
+    assert counted["review_runs.py"] == 3
 
 
 def test_data_access_functions_never_commit() -> None:
@@ -284,7 +314,9 @@ def test_tables_and_their_keys() -> None:
         "audit_log",
         "installations",
         "repo_access",
+        "repo_consents",
         "repositories",
+        "review_runs",
         "sessions",
         "user_credentials",
         "users",
