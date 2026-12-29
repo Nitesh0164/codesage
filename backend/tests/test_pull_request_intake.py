@@ -32,7 +32,7 @@ from app.jobs import worker as worker_module
 from app.jobs.webhooks import PROCESSOR
 from app.models import ReviewRun, ReviewRunStatus
 from app.repositories.context import SystemContext
-from app.repositories.reviews import EventGate, ReviewGate
+from app.repositories.reviews import EventGate, ReceivedEvent, ReviewGate
 from app.services import pull_requests
 from app.services.consents import RequestRecord
 from app.services.installations import InstallationSyncService
@@ -308,7 +308,7 @@ async def test_the_gate_is_asked_about_the_event_as_it_was_received(
             "ctx": pull_requests.INTAKE,
             "github_installation_id": INSTALLATION_ID,
             "github_repository_id": REPO_A,
-            "received_at": T0,
+            "event": ReceivedEvent(T0, None, None),
             "current_version": "v1",
         }
     ]

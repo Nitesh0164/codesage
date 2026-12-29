@@ -26,6 +26,7 @@ from sqlalchemy import (
     DateTime,
     ForeignKey,
     Identity,
+    Integer,
     String,
     text,
 )
@@ -69,12 +70,25 @@ class Repository(Base):
         DateTime(timezone=True)
     )
 
+    # How often the reviews were switched on. Counted by the database (a
+    # trigger, migration 0010); what code writes here is ignored. Two events
+    # with the same number arrived under the same switching on.
+    reviews_switch_on_number: Mapped[int] = mapped_column(
+        Integer, default=0, server_default=text("0")
+    )
+
     # Set when the App lost access to the repository.
     removed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     # The clock of the newest "access granted" or "access removed" event
     # that was applied to this row (see Installation.suspension_github_at).
     access_github_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
     access_received_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    # A consent, or an answer of GitHub to base one on, counts only if it is
+    # YOUNGER than this: up to here, an event says, the repository was away
+    # or the App suspended. Our own clock. It only moves forward.
+    agreements_void_until: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True)
+    )
 
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), server_default=text("now()")

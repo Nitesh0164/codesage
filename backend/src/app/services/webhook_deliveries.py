@@ -8,6 +8,10 @@ inside one transaction that holds the row's lock:
     same body, given up ("dead")           -> accepted again, with new attempts
     another body or another event name     -> a conflict, refused and counted
 
+With a pull request event the row also records what was authorized for its
+repository at that moment: which consent, which switching on of the reviews.
+Later arrivals never change that (see ``app.models.webhook_delivery``).
+
 The body is compared through its SHA-256 fingerprint, which stays in the row
 after the payload itself has been removed.
 """
@@ -31,6 +35,9 @@ from app.repositories.webhook_deliveries import (
 
 INTAKE = SystemContext("github_webhook_intake")
 REPORT = SystemContext("delivery_report")
+
+# The event for which "was this authorized when it arrived?" is recorded.
+AUTHORIZED_EVENT = "pull_request"
 
 # A delivery is started at most this often.
 MAX_ATTEMPTS = 5
@@ -85,8 +92,12 @@ def give_up(row: WebhookDelivery, reason: str, now: datetime) -> None:
 
 
 class DeliveryIntake:
-    def __init__(self, session_factory: async_sessionmaker[AsyncSession]) -> None:
+    def __init__(
+        self, session_factory: async_sessionmaker[AsyncSession], *, text_version: str
+    ) -> None:
         self._sessions = session_factory
+        # The only version for which a consent counts.
+        self._text_version = text_version
 
     async def record(self, envelope: WebhookEnvelope, raw_body: bytes) -> IntakeOutcome:
         """Store one verified arrival. Committed when this returns."""
@@ -101,6 +112,9 @@ class DeliveryIntake:
             payload_sha256=payload_fingerprint(raw_body),
             received_at=now,
             expires_at=now + QUEUE_TTL,
+            authorize_with=(
+                self._text_version if envelope.event == AUTHORIZED_EVENT else None
+            ),
         )
         # `session.begin()` commits when the block is left, also by `return`.
         async with self._sessions() as session, session.begin():
@@ -114,7 +128,8 @@ class DeliveryIntake:
                 return IntakeOutcome.CONFLICT
             if row.status == DeliveryStatus.DEAD.value:
                 # Redelivered after we gave up: a fresh start. The time of
-                # first arrival stays, so the event keeps its place in time.
+                # first arrival stays, so the event keeps its place in time,
+                # and so does what was authorized then.
                 row.status = DeliveryStatus.QUEUED.value
                 row.payload = raw_body
                 row.result = None

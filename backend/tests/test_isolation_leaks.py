@@ -198,6 +198,8 @@ async def test_no_request_of_a_user_reads_stored_tokens(world: World) -> None:
         "repositories",
         "installations",
         "repo_consents",
+        # Which consent text is in force: a version and a date.
+        "consent_text_activations",
         "audit_log",
     }
 
@@ -250,7 +252,15 @@ async def test_an_admin_request_reads_two_tables_of_data_and_no_secret(
     for path, expected in (
         # `repo_consents`: whether reviews may run is the gate's answer,
         # and the gate asks for a consent that counts.
-        (ADMIN_REPOSITORIES, {"repositories", "installations", "repo_consents"}),
+        (
+            ADMIN_REPOSITORIES,
+            {
+                "repositories",
+                "installations",
+                "repo_consents",
+                "consent_text_activations",
+            },
+        ),
         (ADMIN_AUDIT, set()),
     ):
         with world.watching() as statements:

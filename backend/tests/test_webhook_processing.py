@@ -159,6 +159,9 @@ async def test_delivery_is_processed_and_its_payload_removed(
         "installation_id": 4242,
         "repository_id": 777,
         "received_at": T0,
+        # Nothing was authorized for a repository nobody has heard of.
+        "authorized_consent_id": None,
+        "authorized_switch_on_number": None,
     }
     assert payload["number"] == 7
     row = await delivery(session_factory)

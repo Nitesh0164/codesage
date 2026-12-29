@@ -160,6 +160,7 @@ def test_every_data_access_function_takes_a_context() -> None:
     assert set(counted) == {
         "admin.py",
         "audit_log.py",
+        "consent_activations.py",
         "consents.py",
         "tenant.py",
         "installations.py",
@@ -182,6 +183,8 @@ def test_every_data_access_function_takes_a_context() -> None:
     # with the grant of a repository's administrator), and read.
     assert counted["audit_log.py"] == 3
     assert counted["admin.py"] >= 1
+    # Exactly three: which text is in force; lock, and put a newer one there.
+    assert counted["consent_activations.py"] == 3
     # Exactly five: switch on, switch off, and the gate for a grant, for
     # the system and for an event that waited.
     assert counted["reviews.py"] == 5
@@ -312,6 +315,7 @@ def test_payload_models_cannot_carry_a_switch() -> None:
 def test_tables_and_their_keys() -> None:
     assert set(Base.metadata.tables) == {
         "audit_log",
+        "consent_text_activations",
         "installations",
         "repo_access",
         "repo_consents",

@@ -181,12 +181,13 @@ async def test_events_never_switch_reviews_or_sandbox_on_or_off_for_kept_reposit
 ) -> None:
     # A person enabled REPO_A. Later events about the installation and about
     # other repositories must leave that decision alone, and must not copy
-    # it to anything else.
+    # it to anything else. (An event that ADDS it again ends both: see
+    # test_authorization_events.py.)
     await _installation(service, "created", 1, (REPO_A, REPO_B))
     await switch_on(session_factory, REPO_A)
 
-    await _installation(service, "created", 2, (REPO_A, REPO_B, REPO_C))
-    await _repositories(service, "added", 3, REPO_A)
+    await _repositories(service, "added", 2, REPO_C)
+    await _repositories(service, "removed", 3, REPO_B)
     await _installation(service, "new_permissions_accepted", 4)
 
     repositories = await repository_rows(session_factory)

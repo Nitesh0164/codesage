@@ -121,6 +121,14 @@ class ServiceUnavailableError(AppError):
         return {"Retry-After": str(min(max(seconds, 1), MAX_RETRY_AFTER_SECONDS))}
 
 
+class ConsentTextNotInForceError(ServiceUnavailableError):
+    """This process shows a consent text that is not the one in force: it
+    was not activated yet, or a newer one was. An operator has to act."""
+
+    code = "consent_text_not_in_force"
+    default_message = "Consent cannot be given right now. Try again later."
+
+
 class ErrorDetail(BaseModel):
     """One invalid field of a request. Never contains the submitted value."""
 

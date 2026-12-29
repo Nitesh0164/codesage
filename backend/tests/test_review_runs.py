@@ -31,7 +31,7 @@ from typing import Any
 import pytest
 from sqlalchemy import event, inspect, select, text
 from sqlalchemy.exc import DBAPIError, IntegrityError
-from sqlalchemy.ext.asyncio import AsyncEngine
+from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession
 
 from app.auth.permissions import Permission
 from app.core import consent_text
@@ -39,7 +39,7 @@ from app.core.errors import NotFoundError
 from app.models import ReviewRun, ReviewRunStatus
 from app.repositories import review_runs, reviews
 from app.repositories.context import StaleGrantError, SystemContext, UserContext
-from app.repositories.reviews import EventGate, ReviewGate
+from app.repositories.reviews import EventGate, ReceivedEvent, ReviewGate
 from app.services.consents import RequestRecord
 from app.services.sessions import SignedInUser
 from app.services.synthetic import (
@@ -52,6 +52,7 @@ from app.services.synthetic import (
 from support.access import MAX_AGE
 from support.accounts import SessionFactory
 from support.authz import NO_SUCH_ID, TwoTenants, two_tenants
+from support.consent import put_text_into_force
 from support.database import (
     APP_TABLES,
     downgrade_test_database,
@@ -124,6 +125,23 @@ async def _withdraw(t: TwoTenants) -> None:
     await t.world.consent().withdraw(t.alice, t.repo_a, request=REQUEST)
 
 
+async def _authorized_now(
+    session: AsyncSession, repository: int = REPO_A
+) -> tuple[int | None, int]:
+    """The open consent, if any, and the number of the last switching on."""
+    found = await session.execute(
+        text(
+            "SELECT c.id, r.reviews_switch_on_number FROM repositories r "
+            "LEFT JOIN repo_consents c "
+            "ON c.repository_id = r.id AND c.revoked_at IS NULL "
+            "WHERE r.github_repository_id = :id"
+        ),
+        {"id": repository},
+    )
+    row = found.one_or_none()
+    return (None, 0) if row is None else (row[0], row[1])
+
+
 async def _ask(
     t: TwoTenants,
     received_at: datetime,
@@ -132,13 +150,18 @@ async def _ask(
     repository: int = REPO_A,
     version: str = V1,
 ) -> EventGate | None:
+    """The gate about an event whose snapshot names whatever is there NOW.
+
+    So the snapshot never decides here; the other conditions do. What it
+    decides is in ``test_authorization_snapshot.py``."""
     async with t.world.factory() as session, session.begin():
+        now = await _authorized_now(session, repository)
         return await reviews.review_gate_for_event(
             session,
             TEST,
             github_installation_id=installation,
             github_repository_id=repository,
-            received_at=received_at,
+            event=ReceivedEvent(received_at, *now),
             current_version=version,
         )
 
@@ -362,6 +385,7 @@ async def test_accepting_a_new_text_does_not_let_through_what_was_waiting(
     t.world.clock.advance(minutes=1)
     waiting_since = t.world.clock()
     t.world.clock.advance(minutes=1)
+    await put_text_into_force(t.world.factory, V2)
     new_at = await _give(t, version=V2)
     # Switching on is refused at the very moment a consent was replaced.
     t.world.clock.advance(seconds=1)
@@ -664,7 +688,7 @@ async def test_only_the_system_asks_for_an_event_and_records(ctx: Any) -> None:
             ctx,
             github_installation_id=1,
             github_repository_id=1,
-            received_at=at(0),
+            event=ReceivedEvent(at(0), 1, 1),
             current_version=V1,
         )
     with pytest.raises(TypeError, match="a SystemContext is required"):
@@ -870,7 +894,8 @@ async def test_the_gate_is_one_select_without_a_lock(
     with _watching(db_engine) as statements:
         assert await _gate(live, given_at + MOMENT) is ReviewGate.ALLOWED
 
-    (statement,) = statements
+    # The first one is the test's own: it reads the snapshot to ask with.
+    _, statement = statements
     assert statement.startswith("SELECT")
     assert not re.search(r"\bFOR\s+(NO KEY |KEY )?(UPDATE|SHARE)\b", statement)
     assert "advisory" not in statement
@@ -885,6 +910,7 @@ async def test_a_withdrawal_does_not_wait_for_an_event_that_is_being_processed(
     installation_id = await _installation(live)
 
     async with live.world.factory() as worker, worker.begin():
+        snapshot = await _authorized_now(worker)
 
         async def ask() -> EventGate | None:
             return await reviews.review_gate_for_event(
@@ -892,7 +918,7 @@ async def test_a_withdrawal_does_not_wait_for_an_event_that_is_being_processed(
                 TEST,
                 github_installation_id=INSTALLATION_ID,
                 github_repository_id=REPO_A,
-                received_at=received_at,
+                event=ReceivedEvent(received_at, *snapshot),
                 current_version=V1,
             )
 
@@ -1187,9 +1213,22 @@ async def test_ninth_migration_adds_and_removes_only_the_table_of_runs(
     again = await look()
 
     assert after[0] == {"alembic_version", *APP_TABLES}
-    assert before[0] == after[0] - {"review_runs"}
-    # Nothing else is touched, on the way down or on the way up.
-    assert before[1] == after[1]
+    assert before[0] == after[0] - {"review_runs", "consent_text_activations"}
+    # Nothing else is touched, on the way down or on the way up. (What 0010
+    # adds is the subject of test_consent_activation.py.)
+    later = (
+        "consent_text_activations",
+        "repo_consents_need_current_text",
+        "authorized_",
+        "switch_on",
+        "receipt_is_fixed",
+        "agreements_void_until",
+    )
+    assert before[1] == [
+        row
+        for row in after[1]
+        if not any(name in part for part in row for name in later)
+    ]
     assert again == after
 
     async with db_engine.connect() as connection:

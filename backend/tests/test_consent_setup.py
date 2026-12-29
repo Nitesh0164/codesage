@@ -150,7 +150,7 @@ async def test_sixth_migration_adds_and_removes_only_the_consent_table(
     try:
         tables, triggers, functions = await look()
         # Without what this migration and the later ones add.
-        later = {"repo_consents", "review_runs"}
+        later = {"repo_consents", "review_runs", "consent_text_activations"}
         assert tables == {"alembic_version", *APP_TABLES} - later
         # Nothing is left behind: its trigger and function are gone too.
         assert triggers == ["audit_log_append_only"]
@@ -162,15 +162,23 @@ async def test_sixth_migration_adds_and_removes_only_the_consent_table(
     assert tables == {"alembic_version", *APP_TABLES}
     assert triggers == [
         "audit_log_append_only",
+        "consent_text_activations_forward_only",
+        "repo_consents_need_current_text",
         "repo_consents_record_only",
         "repo_consents_revocation_disables_reviews",
+        "repositories_count_switch_on",
         "repositories_reviews_need_consent",
+        "webhook_deliveries_receipt_is_fixed",
     ]
     assert functions == [
         "audit_log_refuse_change",
+        "consent_text_activations_forward_only",
         "repo_consents_keep_record",
+        "repo_consents_need_current_text",
         "repo_consents_revocation_disables_reviews",
+        "repositories_count_switch_on",
         "repositories_reviews_need_consent",
+        "webhook_deliveries_receipt_is_fixed",
     ]
     async with db_engine.connect() as connection:
         indexes, keys, checks, rows = await connection.run_sync(
@@ -257,7 +265,15 @@ async def test_seventh_migration_changes_only_the_list_of_reasons(
         await upgrade_test_database(db_engine)
 
     # Same tables, same triggers, same constraints by name ...
-    assert before[0] == after[0] == {"alembic_version", *APP_TABLES} - {"review_runs"}
+    assert (
+        before[0]
+        == after[0]
+        == {"alembic_version", *APP_TABLES}
+        - {
+            "review_runs",
+            "consent_text_activations",
+        }
+    )
     assert before[2] == after[2]
     assert set(before[1]) == set(after[1])
     # ... and one of them reads differently: a suspension is a reason now.
@@ -309,6 +325,8 @@ def test_only_the_consent_module_touches_the_table() -> None:
         "migrations/versions/0007_consent_ends_on_suspension.py",
         # The two triggers that tie the reviews switch to the consent.
         "migrations/versions/0008_reviews_need_consent.py",
+        # The trigger that refuses a consent for a text not in force.
+        "migrations/versions/0010_authorization_at_receipt.py",
         "models/repo_consent.py",
         CONSENTS,
     ]
@@ -320,21 +338,32 @@ def test_what_counts_as_consent_is_decided_in_one_query() -> None:
     for condition in (
         "RepoConsent.revoked_at.is_(None)",
         "RepoConsent.consent_text_version == current_version",
+        "is_in_force(current_version)",
+        "RepoConsent.granted_at > Repository.agreements_void_until",
         "RepoConsent.installation_id == Repository.installation_id",
         "Repository.removed_at.is_(None)",
         "Installation.uninstalled_at.is_(None)",
         "Installation.suspended_at.is_(None)",
     ):
         assert condition in query, condition
-    # The question for an event that waited adds one condition to it, and
-    # only adds: the consent is older than the event. Strictly.
+    # The question for an event that waited adds two conditions to it, and
+    # only adds: it is the consent of the snapshot, and older than the
+    # event. Strictly.
     inside = _function(CONSENTS, "repositories_with_consent")
     assert "active_consents(current_version)" in inside
     assert (
         "if granted_before is not None:\n"
         "        found = found.where(RepoConsent.granted_at < granted_before)"
     ) in inside
-    assert inside.count(".where(") == 1
+    assert (
+        "if consent_id is not None:\n"
+        "        found = found.where(RepoConsent.id == consent_id)"
+    ) in inside
+    assert inside.count(".where(") == 2
+    # The snapshot itself asks the same question.
+    assert "active_consents(current_version)" in _function(
+        CONSENTS, "consent_at_receipt"
+    )
     # Both ways of asking are built on it.
     for asker in ("active_consent_for_grant", "active_consent_for_repository"):
         assert "active_consents(current_version)" in _function(CONSENTS, asker)
@@ -434,10 +463,10 @@ def test_events_end_consents_and_do_nothing_else_to_them() -> None:
 
     # Three calls into the data layer, all of which only end consents;
     # the service writes no consent itself.
-    assert events.count("consents.") == 3
+    assert events.count(" consents.") == 3
     assert "consents.end_invalid_consents(session, WEBHOOK, row.id, now=now)" in events
     assert "consents.end_consents_given_until(" in events
-    assert "consents.end_consents_from_before_return(" in events
+    assert "consents.end_consents_of_repositories_seen_elsewhere(" in events
     for word in ("record_consent", "withdraw_consent", "RepoConsent"):
         assert word not in events, word
     # Everything that ends a consent for good is in the one sweep:
@@ -446,38 +475,48 @@ def test_events_end_consents_and_do_nothing_else_to_them() -> None:
     for word in ("uninstalled_at", "suspended_at", "removed_at"):
         assert word in sweep, word
     assert "Repository.installation_id != RepoConsent.installation_id" in sweep
+    # And a return, whether or not the removal before it was ever seen.
+    # Our own clock on both sides, GitHub's clock on neither.
+    assert "RepoConsent.granted_at <= Repository.agreements_void_until" in sweep
+    assert "github_at" not in sweep
 
 
 def test_a_late_suspension_is_looked_for_after_every_suspend_event() -> None:
     handler = _function(EVENTS, "on_installation")
-    late = _function(EVENTS, "_end_consents_of_a_late_suspension")
+    ends = "_end_what_was_agreed_before_a_suspension_ended"
+    late = _function(EVENTS, ends)
 
-    # After the sweep, for a "suspend" only, whatever became of the event.
-    assert handler.index("_end_consents(session, row, now)") < handler.index(
-        "_end_consents_of_a_late_suspension("
-    )
-    assert "if action == 'suspend':" in handler
-    # It ends what was agreed before the "unsuspend" was RECEIVED: our
+    # After the sweep. For a "suspend" whatever became of the event, and for
+    # an "unsuspend" that was applied: it proves the suspension as well.
+    assert handler.index("_end_consents(session, row, now)") < handler.index(f"{ends}(")
+    assert (
+        "if action == 'suspend' or (action == 'unsuspend' and "
+        "result is SyncResult.APPLIED):"
+    ) in handler
+    # It ends what was agreed before the newest of them was RECEIVED: our
     # own clock on both sides, GitHub's clock on neither.
-    assert "lifted.received_at" in late
+    assert late.count("newest.received_at") == 2
     assert "github_at" not in late
 
 
-def test_a_late_removal_is_looked_for_after_every_event_that_removes() -> None:
-    handler = _function(EVENTS, "on_installation_repositories")
+def test_news_about_another_installation_is_looked_at_whatever_became_of_it() -> None:
+    late = _function(EVENTS, "_end_what_was_agreed_elsewhere")
+    ends = _function(CONSENTS, "end_consents_of_repositories_seen_elsewhere")
 
-    # After the sweep, whatever became of the event, and for exactly the
-    # repositories it says were removed.
-    assert handler.index("_end_consents(session, row, now)") < handler.index(
-        "_end_consents_of_a_late_removal("
-    )
-    assert "if event.repositories_removed:" in handler
-    assert "session, row, event.repositories_removed, now)" in handler
-    # Measured against the moment the "added" was RECEIVED: our own clock
-    # on both sides, GitHub's clock on neither.
-    ends = _function(CONSENTS, "end_consents_from_before_return")
-    assert "RepoConsent.granted_at <= Repository.access_received_at" in ends
-    assert "access_github_at" not in ends
+    # Both events that give repositories to an installation, after the sweep.
+    for name, given in (
+        ("on_installation", "event.repositories"),
+        (
+            "on_installation_repositories",
+            "event.repositories_added + event.repositories_removed",
+        ),
+    ):
+        handler = _function(EVENTS, name)
+        call = f"_end_what_was_agreed_elsewhere(session, row, {given}, envelope, now)"
+        assert handler.index("_end_consents(session, row, now)") < handler.index(call)
+    assert "seen_at=envelope.received_at" in late
+    assert "RepoConsent.granted_at <= seen_at" in ends
+    assert "Repository.installation_id != installation_id" in ends
 
 
 def test_nothing_un_revokes() -> None:

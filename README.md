@@ -467,13 +467,40 @@ Consent alone switches nothing on. The switch alone is worth nothing.
 **When a consent counts.** One query decides it
 (`active_consents` in `backend/src/app/repositories/consents.py`). All of
 these must hold: not revoked; given for the text version that is
-configured today; given under the installation the repository is in
-today; the repository is not removed; the App is neither uninstalled nor
+configured today, and that version is the one in force; given under the
+installation the repository is in today; the repository is not removed, and
+no event says that it was away, or the App suspended, since the consent
+(`repositories.agreements_void_until`); the App is neither uninstalled nor
 suspended.
 
 **What ends a consent, for good.** Ended is final: the database refuses
 to change a revoked row, and refuses to delete any row. A new consent is
 always a new row.
+
+**A new consent text is put into force by a person, and only forwards.**
+The table `consent_text_activations` holds every version that was put into
+force; the newest one is the text in force (`v1` from the start). A consent
+counts only if it is for the configured version AND that version is in
+force. To publish `v2`:
+
+1. add the text to `consent_text.py` (and its golden copy) and deploy it;
+2. stop the API and the worker, set `CONSENT_TEXT_VERSION=v2`, start both;
+3. activate it: `uv run poe consent-text-activate v2`. This also ends every
+   consent for an older text (`superseded`).
+
+```powershell
+uv run poe consent-text-activate       # only shows both versions
+uv run poe consent-text-activate v2    # for good: v1 never counts again
+```
+
+Between 2 and 3 no consent counts and none can be given (503
+`consent_text_not_in_force`), so reviews are off: that is the safe side. A
+process that still runs with `v1` after step 3 finds no consent either, and
+the database refuses to store one for it (trigger
+`repo_consents_need_current_text`), whatever release it runs. Migration
+`0010` cannot be undone once a newer text than `v1` is in force. Setting
+`CONSENT_TEXT_VERSION` back to `v1` therefore brings nothing back; to
+return to old wording, publish it as `v3`. Withdrawing always works.
 
 | What happened | Recorded reason |
 |---|---|
@@ -489,9 +516,15 @@ again) has **no** consent, and neither has any repository of an
 installation whose suspension was lifted; an administrator has to give it
 again. That also holds when GitHub's deliveries overtake each other: a
 "suspend" that arrives after its own "unsuspend" still ends every consent
-given before the suspension was lifted, and a "removed" that arrives after
-the "added" that followed it still ends the consent given before the
-repository came back. A new
+given before the suspension was lifted, and the "unsuspend" alone does too:
+it proves the suspension. An "added" for a repository that is
+here already proves that it was away: it ends every consent given before
+that "added" was received, whether its "removed" is late or never comes. And
+any event of ANOTHER installation that names the repository ("added",
+"removed", "created", "deleted"), however late, ends the consents given
+before it was received, although it no longer moves the repository. An
+answer from GitHub that is older than such an event is refused as well (409,
+"try again"), also if there was no consent to end. A new
 `CONSENT_TEXT_VERSION` ends nothing in the table, and still switches every
 repository off at once, because consents for the old text no longer count.
 
@@ -601,8 +634,8 @@ whatever the code does:
   is revoked, the switch of its repository goes off in the same
   transaction.
 
-The triggers cannot know which text version is current (a setting, not
-data). That part is the gate's.
+These two do not look at the text version of a consent that is already
+stored. That part is the gate's.
 
 **A request that is older than a decision does not undo it.** Switching on
 uses GitHub's answer under the same rules as giving consent (60 seconds,
@@ -644,10 +677,16 @@ Limits to know:
   consent text says that too.
 - Consent given by somebody who later loses the `admin` role stays, until
   an administrator withdraws it.
-- Deliveries that overtake each other are covered for suspensions and
-  removals. If a repository is transferred away and back, and the "added" of
-  the other installation arrives only after the return, that event alone
-  does not end the earlier consent; the "removed" of its own installation does.
+- CodeSage knows only what GitHub's deliveries tell it. If a repository is
+  transferred away and back and not one of those events is processed (none
+  arrives, or each one is given up after five failed attempts), the earlier
+  consent stays. One is enough, in any order.
+  GitHub's documentation does not say which of these events a transfer
+  sends to the installation that loses the repository, so this has to be
+  tried with a real transfer before reviews run (step 5.1).
+- When in doubt a consent ends. A very late event of an owner BEFORE the
+  present one also ends a consent the present owner gave before it arrived;
+  they have to give it again.
 - `TRUNCATE` and dropping the table are not covered by the trigger; the
   application's database user owns the table.
 
@@ -703,15 +742,28 @@ request to GitHub, none to OpenAI, no diff, no comment.
 | the payload has the wrong shape | `invalid_payload` | none |
 | the repository is unknown, or no longer in the event's installation | `skipped_no_consent` | none |
 | no consent that counts for this event | `skipped_no_consent` | `skipped_no_consent` |
-| consent, but the reviews are switched off | `skipped_reviews_off` | `skipped_reviews_off` |
-| consent, and the reviews are switched on | `not_implemented` | none |
+| consent, but the reviews switch does not count for this event | `skipped_reviews_off` | `skipped_reviews_off` |
+| both count for this event | `not_implemented` | none |
 
-**Which consent counts for an event.** One that was valid when the event
-was received and is valid when it is processed. An event can wait (a queue,
-a retry, a redelivery), so the consent that counts now must also have been
-given *before* the time the delivery first reached CodeSage. A consent that
-was withdrawn and given again is a new one: it does not cover what was
-already waiting. At the very same instant, the answer is no.
+**Which consent and which switch count for an event.** The ones that were
+in effect when the event was received, if they still are when it is
+processed. The `INSERT` that records a pull request delivery also records
+them, in the same statement:
+
+- `authorized_consent_id`: the consent that counted at that moment;
+- `authorized_switch_on_number`: which switching on of the reviews was in
+  effect. The database counts them per repository
+  (`repositories.reviews_switch_on_number`).
+
+One statement sees one committed state of the database, so no clocks are
+compared, and the event and its snapshot are stored together or not at all.
+A trigger refuses every later change of the snapshot, of the arrival time
+and of what the delivery is about; a retry and a redelivery keep them. When
+the event is processed, the same consent must still count, and the reviews
+must be on with the same number. A consent that was withdrawn and given again is another one, and
+off and on again is another number: neither covers what was already waiting.
+An event without a snapshot is not covered. (The consent must also carry an
+earlier time than the event. That is a second check, not the first.)
 
 "Allowed" is an answer for that moment. It is not stored, and the later
 review has to ask again right before it calls GitHub or OpenAI. The
@@ -732,11 +784,11 @@ are not shown to the same owner either.
 
 Limits to know:
 
-- The switch is looked at when the event is processed, not when it was
-  received. Only consent is needed at both moments.
-- If `CONSENT_TEXT_VERSION` is changed and changed back, an event that was
-  received in between counts as covered by the older consent, provided that
-  consent was never ended.
+- "Received" is the moment CodeSage stores the delivery, not the moment
+  something happened at GitHub.
+- Deliveries that are waiting while migration `0010` runs have no snapshot:
+  they are skipped, not reviewed. Stop the API and the worker before that
+  migration: an older worker does not look at the snapshot.
 - Rows in `review_runs` are kept without a time limit, also after the App is
   uninstalled. Delivery records are deleted after 30 days, runs are not:
   there is no clean-up job for them yet.
@@ -823,6 +875,7 @@ uv run poe db-current   # show which migration the database is at
 | `0007` | one more reason a consent can end: the App was suspended |
 | `0008` | `repositories.reviews_disabled_at`; two triggers: reviews need an open consent, and an ended consent switches them off |
 | `0009` | `review_runs`: pull request events that were not reviewed, and why |
+| `0010` | `consent_text_activations`; `repositories.reviews_switch_on_number` and `agreements_void_until`; the snapshot on `webhook_deliveries`; four triggers that keep all of it honest |
 
 Run `db-upgrade` once after cloning and again whenever a new migration
 arrives. The tests migrate the throwaway test database themselves. There is
@@ -848,8 +901,10 @@ Rows are marked, never deleted. The rules:
 
 - **Everything starts switched off.** A repository has `reviews_enabled`
   and `sandbox_approved`, both `false`. No event can switch either on. A
-  repository that is removed, or that comes back under another installation,
-  is switched off again. Reviews are switched on by an administrator of
+  repository that is removed, or that is added (again, or under another
+  installation), loses both, and so does every repository of an installation
+  that is suspended or uninstalled, also when that event arrives late.
+  Reviews are switched on by an administrator of
   the repository only, and only while it has a consent (see "Consent to AI
   reviews").
 - **Uninstalled is final.** GitHub gives a re-installation a new id, so no

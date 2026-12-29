@@ -10,6 +10,19 @@ delivery again. This table is the durable memory of those ids:
 The payload can contain private repository data, so it stays as short as
 possible. A CHECK constraint makes "finished, but the payload is still
 here" impossible to store, whatever the code does.
+
+The authorization snapshot
+--------------------------
+A pull request event may be reviewed only if that was allowed when it
+arrived. "When it arrived" is not reconstructed later from timestamps: the
+INSERT that records the delivery also reads, in the same statement, which
+consent counts for the repository and which switching on of its reviews is
+in effect, and stores the two numbers. It sees committed data only. A
+trigger (migration ``0010``) refuses every later change of them, so a retry
+and a redelivery are judged by the first arrival.
+
+The snapshot is not a permission. It says which consent has to be there
+still when the event is processed (``app.repositories.reviews``).
 """
 
 from datetime import datetime
@@ -62,6 +75,10 @@ class WebhookDelivery(Base):
         CheckConstraint("attempts >= 0", name="attempts_not_negative"),
         CheckConstraint(
             "char_length(payload_sha256) = 64", name="payload_sha256_length"
+        ),
+        CheckConstraint(
+            "authorized_switch_on_number IS NULL OR authorized_consent_id IS NOT NULL",
+            name="no_switch_without_consent",
         ),
         # The worker's sweep asks every minute: "which waiting deliveries
         # are due?". A partial index holds only the waiting rows, so it
@@ -116,6 +133,12 @@ class WebhookDelivery(Base):
     # When this delivery id reached us for the first time. Never changes: a
     # redelivery keeps it, which lets handlers put events in order.
     received_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    # The snapshot, for pull request events: the consent that counted at
+    # that moment, and the repository's `reviews_switch_on_number` if its
+    # reviews were on. NULL = there was none. Not a foreign key: it is a
+    # note about the past, and recording an event must not lock a consent.
+    authorized_consent_id: Mapped[int | None] = mapped_column(BigInteger)
+    authorized_switch_on_number: Mapped[int | None] = mapped_column(Integer)
     # A delivery still waiting at this time is given up and its payload is
     # removed (24 hours after it was queued).
     expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))

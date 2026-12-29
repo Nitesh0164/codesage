@@ -425,10 +425,9 @@ async def test_due_ids_are_the_startable_deliveries_longest_waiting_first(
 async def test_purge_deletes_old_finished_rows_only(
     session_factory: SessionFactory,
 ) -> None:
-    for name in ("old-done", "old-dead", "old-waiting", "new-done"):
-        await record(session_factory, name)
     for name in ("old-done", "old-dead", "old-waiting"):
-        await change(session_factory, name, "received_at = :t", t=later(days=-31))
+        await record(session_factory, name, received_at=later(days=-31))
+    await record(session_factory, "new-done")
     await finish(session_factory, "old-done")
     await finish(session_factory, "old-dead", "dead", "expired")
     await finish(session_factory, "new-done")
@@ -594,7 +593,6 @@ async def test_every_function_refuses_a_caller_without_a_context(
             "status_known",
         ),
         ("attempts = -1", "attempts_not_negative"),
-        ("payload_sha256 = 'abc'", "payload_sha256_length"),
     ],
 )
 async def test_database_refuses_a_row_that_breaks_a_rule(
@@ -604,6 +602,22 @@ async def test_database_refuses_a_row_that_breaks_a_rule(
 
     with pytest.raises(IntegrityError, match=constraint):
         await change(session_factory, "delivery-0001", assignments)
+
+
+async def test_database_refuses_a_fingerprint_of_another_length(
+    session_factory: SessionFactory,
+) -> None:
+    # An INSERT: once stored, a fingerprint cannot be changed at all.
+    async with session_factory() as session:
+        with pytest.raises(IntegrityError, match="payload_sha256_length"):
+            await session.execute(
+                text(
+                    "INSERT INTO webhook_deliveries (delivery_id, event, status, "
+                    "payload, payload_sha256, body_bytes, received_at, expires_at, "
+                    "next_attempt_at) VALUES ('delivery-0001', 'push', 'queued', "
+                    "'x', 'abc', 1, now(), now(), now())"
+                )
+            )
 
 
 async def test_database_refuses_a_second_row_for_the_same_delivery_id(

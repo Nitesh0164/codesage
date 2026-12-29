@@ -328,7 +328,7 @@ def test_model_a_consent_counts_for_later_events_only(model: Model) -> None:
 
 def test_every_table_is_one_of_this_suite_or_belongs_to_nobody() -> None:
     # A new table has to be put on one of the two sides, on purpose.
-    nobodys = {"webhook_deliveries", "audit_log"}
+    nobodys = {"webhook_deliveries", "audit_log", "consent_text_activations"}
 
     assert set(TENANT_TABLES) | nobodys == set(APP_TABLES)
     assert not set(TENANT_TABLES) & nobodys

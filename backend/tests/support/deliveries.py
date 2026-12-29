@@ -66,7 +66,7 @@ async def record(
     **fields: Any,
 ) -> IntakeOutcome:
     """Record one arrival the way the API does."""
-    return await DeliveryIntake(sessions).record(
+    return await DeliveryIntake(sessions, text_version="v1").record(
         envelope(delivery_id, **fields), body() if raw_body is None else raw_body
     )
 

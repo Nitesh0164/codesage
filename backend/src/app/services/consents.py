@@ -46,6 +46,8 @@ Answers
     the repository is changing right now,
     or GitHub's answer is no longer usable      ConflictError (409), try again
     GitHub cannot answer (giving)               ServiceUnavailableError (503)
+    this process shows a text that is not
+    in force (giving)                           ConsentTextNotInForceError (503)
 """
 
 from dataclasses import dataclass
@@ -61,6 +63,7 @@ from app.core.errors import (
     ConflictError,
     ConsentRequiredError,
     ConsentTextMismatchError,
+    ConsentTextNotInForceError,
     NotFoundError,
     ServiceUnavailableError,
 )
@@ -70,6 +73,7 @@ from app.repositories.consents import (
     ConsentBusyError,
     ConsentTarget,
     StaleProofError,
+    TextNotInForceError,
 )
 from app.repositories.context import RepoGrant
 from app.services.admin_check import AdminCheck, LiveAdminVerifier, Verdict
@@ -191,6 +195,12 @@ class RepositoryConsentService:
                 raise ConflictError(_BUSY) from None
             except StaleProofError:
                 raise ConflictError(_ASK_AGAIN) from None
+            except TextNotInForceError:
+                log.error(
+                    "consent_text_not_in_force",
+                    text_version=self._texts.current_version,
+                )
+                raise ConsentTextNotInForceError() from None
             if consent is None:
                 raise NotFoundError()
             state = await self._state(session, grant)

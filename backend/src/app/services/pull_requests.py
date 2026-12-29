@@ -18,18 +18,19 @@ repository and to the installation it was recorded under.
 
 Which consent counts for an event
 ---------------------------------
-One that was valid when the event was RECEIVED and is valid NOW. The gate
-therefore gets the delivery's own ``received_at``, which is stored with the
-delivery and kept by a redelivery and by every retry. It is never the time
-of processing: an event that waited in the queue while the consent was
-withdrawn and given again must not be covered by the new consent. See
+The one that was in effect when the event was RECEIVED, if it still is NOW.
+The same goes for the reviews switch. Both were written down by the INSERT
+that recorded the delivery and never change after it, also not by a
+redelivery or a retry. The gate gets them from there: an event that waited
+while the consent was withdrawn and given again, or while the reviews were
+off and on again, is not covered by what is new. See
 ``app.repositories.reviews.review_gate_for_event``.
 
 "Allowed" is an answer for this moment only
 -------------------------------------------
 It is not stored anywhere. Whoever later fetches a diff from GitHub or
 sends code to OpenAI must ask the gate again right before doing so, with
-the same ``received_at``: a consent can end at any time.
+the same record of the arrival: a consent can end at any time.
 
 Transaction
 -----------
@@ -57,7 +58,11 @@ from app.github.webhook_payloads import PullRequestEvent
 from app.models import ReviewRunStatus
 from app.repositories.context import SystemContext
 from app.repositories.review_runs import record_skipped_run
-from app.repositories.reviews import ReviewGate, review_gate_for_event
+from app.repositories.reviews import (
+    ReceivedEvent,
+    ReviewGate,
+    review_gate_for_event,
+)
 
 log = structlog.get_logger(__name__)
 
@@ -102,7 +107,11 @@ class PullRequestIntake:
             INTAKE,
             github_installation_id=event.installation.id,
             github_repository_id=event.repository.id,
-            received_at=envelope.received_at,
+            event=ReceivedEvent(
+                received_at=envelope.received_at,
+                authorized_consent_id=envelope.authorized_consent_id,
+                authorized_switch_on_number=envelope.authorized_switch_on_number,
+            ),
             current_version=self._text_version,
         )
         if found is None:

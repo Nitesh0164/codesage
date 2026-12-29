@@ -273,7 +273,10 @@ def get_webhook_service(request: Request) -> WebhookService:
     return WebhookService(
         secret=settings.github_webhook_secret,
         intake=DeliveryIntake(
-            cast(async_sessionmaker[AsyncSession], request.app.state.session_factory)
+            cast(async_sessionmaker[AsyncSession], request.app.state.session_factory),
+            text_version=cast(
+                ConsentService, request.app.state.consent_service
+            ).current_version,
         ),
         queue=cast(JobQueue, request.app.state.job_queue),
     )

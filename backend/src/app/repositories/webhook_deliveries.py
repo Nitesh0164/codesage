@@ -11,6 +11,7 @@ that finds a delivery taken moves on instead of waiting behind it.
 from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import datetime
+from typing import Any
 
 from sqlalchemy import and_, delete, func, or_, select
 from sqlalchemy.dialects.postgresql import insert
@@ -19,6 +20,7 @@ from sqlalchemy.orm import undefer
 
 from app.models import DeliveryStatus, WebhookDelivery
 from app.repositories.context import SystemContext
+from app.repositories.reviews import authorization_at_receipt
 
 _QUEUED = DeliveryStatus.QUEUED.value
 
@@ -36,6 +38,9 @@ class NewDelivery:
     payload_sha256: str
     received_at: datetime
     expires_at: datetime
+    # The consent text in use, if what is authorized for the repository has
+    # to be recorded with the event. None = the event needs no authorization.
+    authorize_with: str | None
 
 
 @dataclass(frozen=True)
@@ -63,8 +68,27 @@ async def lock_or_create_delivery(
     requests that arrive at the same moment, PostgreSQL lets exactly one
     insert. The other waits until the first transaction ends, inserts
     nothing, and then reads the row the first one wrote.
+
+    The same INSERT takes the authorization snapshot (see
+    ``app.models.webhook_delivery``). A row that exists keeps the one of its
+    first arrival.
     """
     _require(ctx)
+    snapshot: dict[str, Any] = {}
+    if (
+        new.authorize_with is not None
+        and new.github_installation_id is not None
+        and new.github_repository_id is not None
+    ):
+        consent, switch_on = authorization_at_receipt(
+            new.authorize_with,
+            github_installation_id=new.github_installation_id,
+            github_repository_id=new.github_repository_id,
+        )
+        snapshot = {
+            "authorized_consent_id": consent,
+            "authorized_switch_on_number": switch_on,
+        }
     inserted = await session.execute(
         insert(WebhookDelivery)
         .values(
@@ -81,6 +105,7 @@ async def lock_or_create_delivery(
             expires_at=new.expires_at,
             # Due at once.
             next_attempt_at=new.received_at,
+            **snapshot,
         )
         .on_conflict_do_nothing(index_elements=[WebhookDelivery.delivery_id])
         .returning(WebhookDelivery.id)

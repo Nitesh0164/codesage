@@ -67,6 +67,15 @@ def verifier(
     )
 
 
+async def put_text_into_force(factory: SessionFactory, version: str) -> None:
+    """What ``uv run poe consent-text-activate`` writes."""
+    async with factory() as session, session.begin():
+        await session.execute(
+            text("INSERT INTO consent_text_activations (version_number) VALUES (:n)"),
+            {"n": int(version[1:])},
+        )
+
+
 async def proof_for(
     factory: SessionFactory,
     user: SignedInUser,

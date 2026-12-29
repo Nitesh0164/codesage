@@ -336,6 +336,7 @@ async def test_fifth_migration_adds_and_removes_only_the_audit_log(
         tables, triggers, functions = await look()
         # Without what this migration and the later ones add.
         later = {"audit_log", "repo_consents", "review_runs"}
+        later |= {"consent_text_activations"}
         assert tables == {"alembic_version", *APP_TABLES} - later
         # Nothing is left behind: no trigger and no function either.
         assert triggers == []
@@ -349,15 +350,23 @@ async def test_fifth_migration_adds_and_removes_only_the_audit_log(
     # that tie the reviews switch to the consent (migration 0008).
     assert triggers == [
         "audit_log_append_only",
+        "consent_text_activations_forward_only",
+        "repo_consents_need_current_text",
         "repo_consents_record_only",
         "repo_consents_revocation_disables_reviews",
+        "repositories_count_switch_on",
         "repositories_reviews_need_consent",
+        "webhook_deliveries_receipt_is_fixed",
     ]
     assert functions == [
         "audit_log_refuse_change",
+        "consent_text_activations_forward_only",
         "repo_consents_keep_record",
+        "repo_consents_need_current_text",
         "repo_consents_revocation_disables_reviews",
+        "repositories_count_switch_on",
         "repositories_reviews_need_consent",
+        "webhook_deliveries_receipt_is_fixed",
     ]
     async with db_engine.connect() as connection:
         columns, indexes, keys = await connection.run_sync(

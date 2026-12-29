@@ -160,7 +160,7 @@ async def test_upgrading_twice_is_harmless(
         version = (
             await connection.execute(text("SELECT version_num FROM alembic_version"))
         ).scalars()
-        assert list(version) == ["0009"]
+        assert list(version) == ["0010"]
 
 
 async def test_rebuild_discards_whatever_an_earlier_run_left_in_the_database(
@@ -223,10 +223,11 @@ def test_revisions_form_one_line_and_are_numbered() -> None:
     scripts = ScriptDirectory.from_config(Config(str(ALEMBIC_INI)))
 
     # One head = no two migrations claim to follow the same parent.
-    assert scripts.get_heads() == ["0009"]
+    assert scripts.get_heads() == ["0010"]
     # Each one follows the one before it: 0001 <- 0002 <- 0003 <- ...
     revisions = list(scripts.walk_revisions())
     assert [r.revision for r in revisions] == [
+        "0010",
         "0009",
         "0008",
         "0007",
@@ -238,6 +239,7 @@ def test_revisions_form_one_line_and_are_numbered() -> None:
         "0001",
     ]
     assert [r.down_revision for r in revisions] == [
+        "0009",
         "0008",
         "0007",
         "0006",
@@ -308,7 +310,7 @@ async def test_env_builds_its_connection_from_the_application_settings(
     printed = io.StringIO()
     await asyncio.to_thread(command.current, Config(str(ALEMBIC_INI), stdout=printed))
 
-    assert "0009 (head)" in printed.getvalue()
+    assert "0010 (head)" in printed.getvalue()
 
 
 async def test_offline_mode_is_refused(
@@ -338,5 +340,6 @@ def test_migrations_ship_inside_the_package() -> None:
         "0007_consent_ends_on_suspension.py",
         "0008_reviews_need_consent.py",
         "0009_review_runs.py",
+        "0010_authorization_at_receipt.py",
     ]
     assert not Path(BACKEND_DIR / "migrations").exists()

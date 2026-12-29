@@ -11,6 +11,9 @@ the record, and three rules follow:
   the text changes -> a new entry here -> ``CONSENT_TEXT_VERSION`` names it
   -> every consent given for an older version stops counting at once
   (``app.repositories.consents.active_consents`` compares the version).
+- **Versions only move forward.** A new version also has to be activated
+  (``app.services.consent_activation``), and after that no older one ever
+  counts again. To go back to an older wording, publish it as a new version.
 - **The text is code, not data.** It is reviewed like code and cannot be
   edited at runtime, by anybody.
 
@@ -112,6 +115,14 @@ def is_known_version(version: object) -> bool:
         and _VERSION.fullmatch(version) is not None
         and version in CONSENT_TEXTS
     )
+
+
+def version_number(version: object) -> int | None:
+    """2 for "v2"; None for anything that is not a version. Versions are
+    ordered by this number, not as text ("v10" comes after "v9")."""
+    if not isinstance(version, str) or _VERSION.fullmatch(version) is None:
+        return None
+    return int(version[1:])
 
 
 def text_for(version: str) -> ConsentText:

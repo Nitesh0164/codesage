@@ -89,6 +89,10 @@ S5 Sandbox approval is revoked like consent. Deadline: before Phase 9.
    clears sandbox_approved. It never comes back by itself.
 S6 Skipped review runs are deleted after 90 days. Built in 12.3.
 
+Status: S1, S2, S3, the event-time part of S4, and S5 are built and
+manually verified (migration 0010, 2026-12-29). Open: the gate before every outside
+call (S4, 5.1 to 7.2), the test transfer (S2, first thing in 5.1), S6.
+
 Tests for each: the order of events in every permutation that matters,
 races with real commits, retries and redeliveries, and a deliberate
 breakage of the safeguard that a test must catch.
@@ -113,9 +117,12 @@ breakage of the safeguard that a test must catch.
 
 ## Phase 5 — Diff ingestion (feat/diff-ingestion)
 Gate: S1, S2, S3 and the event-time part of S4 are done and verified.
-5.1 pull_request events (consented repos only) -> pull_requests +
-    review_runs(queued). The run keeps the event's arrival time; the gate is
-    asked again before every outside call (S4).
+5.1 First: a real test transfer, away and back, to see which events GitHub
+    sends (undocumented; S2 depends on at least one of them arriving).
+    Then pull_request events (consented repos only) -> pull_requests +
+    review_runs(queued). The run keeps the event's arrival time and its
+    authorization snapshot; the gate is asked again, with both, before
+    every outside call (S4).
 5.2 Fetch files + diff, parse with unidiff, valid comment lines.
 5.3 Filters: Python only; skip vendor/migrations/generated; never read
     .env*, *.pem, *.key, secrets.*; PR size limits.

@@ -44,7 +44,7 @@ from app.repositories.context import (
 from app.services.sessions import SignedInUser
 from support.accounts import SessionFactory
 from support.authz import ALICE_GITHUB_ID, TwoTenants, two_tenants
-from support.consent import proof_for
+from support.consent import proof_for, put_text_into_force
 from support.installations import (
     INSTALLATION_ID,
     OTHER_INSTALLATION_ID,
@@ -497,6 +497,7 @@ async def test_a_consent_replaced_by_a_newer_one_is_not_an_ending(
     t.world.clock.advance(seconds=5)
     alices = await _asked(t)
     t.world.clock.advance(seconds=5)
+    await put_text_into_force(t.world.factory, V2)
     # The text changed; Carol accepts the new one first. That ends the
     # old consent ("superseded") after Alice's question was sent.
     carols = await _give(t, carol, version=V2)
