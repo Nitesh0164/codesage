@@ -261,6 +261,8 @@ def _envelope(row: WebhookDelivery) -> WebhookEnvelope:
         installation_id=row.github_installation_id,
         repository_id=row.github_repository_id,
         received_at=row.received_at,
+        authorized_consent_id=row.authorized_consent_id,
+        authorized_switch_on_number=row.authorized_switch_on_number,
     )
 
 

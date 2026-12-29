@@ -49,6 +49,11 @@ class WebhookEnvelope(BaseModel):
     # When this delivery id reached us for the first time. A redelivery
     # keeps the original time, which lets handlers put events in order.
     received_at: AwareDatetime
+    # What the database recorded as authorized when it arrived: our id of the
+    # consent, and which switching on of the reviews. Only a worker that read
+    # the stored delivery knows them; without them nothing is authorized.
+    authorized_consent_id: int | None = None
+    authorized_switch_on_number: int | None = None
 
 
 def valid_delivery_id(value: str | None) -> str | None:

@@ -63,7 +63,7 @@ from support.authz import (
     TwoTenants,
     two_tenants,
 )
-from support.consent import proof_for
+from support.consent import proof_for, put_text_into_force
 from support.database import TEST_DB_SETTINGS, assert_safe_test_database
 from support.installations import (
     INSTALLATION_ID,
@@ -338,6 +338,22 @@ async def _removed_before_that(t: TwoTenants) -> None:
     await t.world.events().on_installation_repositories(
         envelope("installation_repositories", "removed", t.world.clock()),
         repositories_payload("removed", at(9), REPO_A),
+    )
+
+
+async def _late_news_of_another_owner(t: TwoTenants) -> None:
+    """An "added" of 5151, older than what is stored: it moves nothing."""
+    t.world.clock.advance(minutes=5)
+    await t.world.events().on_installation_repositories(
+        envelope(
+            "installation_repositories",
+            "added",
+            t.world.clock(),
+            installation_id=OTHER_INSTALLATION_ID,
+        ),
+        repositories_payload(
+            "added", at(-1), REPO_A, installation_id=OTHER_INSTALLATION_ID
+        ),
     )
 
 
@@ -863,6 +879,7 @@ async def test_accepting_the_new_text_does_not_switch_the_reviews_back_on(
 ) -> None:
     await _on(t)
     t.world.clock.advance(seconds=1)
+    await put_text_into_force(t.world.factory, V2)
 
     accepted = await _give(t, version=V2)
 
@@ -1043,6 +1060,7 @@ async def test_a_text_accepted_meanwhile_needs_its_own_switching_on(
     asked_before = await _asked(t, timedelta(seconds=5))
 
     # v2 is accepted now; the proof is from five seconds ago.
+    await put_text_into_force(t.world.factory, V2)
     await _give(t, version=V2)
 
     with pytest.raises(StaleProofError, match="a consent ended"):
@@ -1467,8 +1485,14 @@ async def _until_somebody_waits(t: TwoTenants) -> None:
 
 @pytest.mark.parametrize(
     ("before", "ending"),
-    [(_nothing, _suspend), (_nothing, _uninstall), (_lifted, _suspended_before_that)],
-    ids=["suspended", "uninstalled", "suspended late"],
+    [
+        (_nothing, _suspend),
+        (_nothing, _uninstall),
+        # Ends the consent by itself: it proves the suspension.
+        (_nothing, _lifted),
+        (_nothing, _late_news_of_another_owner),
+    ],
+    ids=["suspended", "uninstalled", "suspension lifted", "late news elsewhere"],
 )
 async def test_an_event_waits_for_the_repository_before_it_touches_the_consent(
     live: TwoTenants, before: Any, ending: Any

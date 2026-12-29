@@ -8,6 +8,7 @@ something behind.
 """
 
 import ast
+import dataclasses
 import inspect as python_inspect
 from pathlib import Path
 
@@ -110,19 +111,26 @@ async def test_eighth_migration_adds_and_removes_only_its_column_and_two_trigger
         await upgrade_test_database(db_engine)
     again = await look()
 
-    # Same tables (but for the one a later migration adds). One column, two
-    # triggers and their two functions more.
-    assert after[0] - before[0] == {"review_runs"}
+    # Same tables (but for those later migrations add). One column, two
+    # triggers and their two functions more, and what 0010 adds.
+    assert after[0] - before[0] == {"review_runs", "consent_text_activations"}
     assert before[0] <= after[0]
-    assert set(after[1]) - set(before[1]) == {
-        "repo_consents_revocation_disables_reviews",
-        "repositories_reviews_need_consent",
+    of_0010 = {
+        "consent_text_activations_forward_only",
+        "repo_consents_need_current_text",
+        "repositories_count_switch_on",
+        "webhook_deliveries_receipt_is_fixed",
     }
-    assert set(after[2]) - set(before[2]) == {
-        "repo_consents_revocation_disables_reviews",
-        "repositories_reviews_need_consent",
+    for kind in (1, 2):
+        assert set(after[kind]) - set(before[kind]) - of_0010 == {
+            "repo_consents_revocation_disables_reviews",
+            "repositories_reviews_need_consent",
+        }
+    assert after[3] - before[3] == {
+        "reviews_disabled_at",
+        "reviews_switch_on_number",
+        "agreements_void_until",
     }
-    assert after[3] - before[3] == {"reviews_disabled_at"}
     # Nothing is left behind by the way down, nothing is lost by it.
     assert set(before[1]) <= set(after[1]) and set(before[2]) <= set(after[2])
     assert before[3] <= after[3]
@@ -180,16 +188,30 @@ def test_the_databases_rule_is_about_the_present_installation() -> None:
 def test_the_gate_is_the_switch_and_a_consent_for_the_current_text() -> None:
     gate = _function(REVIEWS, "reviews_allowed")
 
-    assert (
-        "and_(Repository.reviews_enabled, _has_consent(current_version, "
-        "granted_before))"
-    ) in gate
+    assert ("and_(_switched_on(event), _has_consent(current_version, event))") in gate
+    switched = _function(REVIEWS, "_switched_on")
+    # An event without a snapshot is a no; with one, the switch is on AND
+    # has the number of the snapshot.
+    _in_order(
+        switched,
+        "if event is None:",
+        "return Repository.reviews_enabled.is_(True)",
+        "if event.authorized_switch_on_number is None:",
+        "return false()",
+        "and_(Repository.reviews_enabled, Repository.reviews_switch_on_number == "
+        "event.authorized_switch_on_number)",
+    )
     # Not knowing the current text is a no, for every repository.
     _in_order(gate, "if current_version is None:", "return false()", "and_(")
     # "A consent" is the one definition from the consent module.
-    assert (
-        "repositories_with_consent(current_version, granted_before=granted_before)"
-        in _function(REVIEWS, "_has_consent")
+    has = _function(REVIEWS, "_has_consent")
+    _in_order(
+        has,
+        "repositories_with_consent(current_version)",
+        "if event.authorized_consent_id is None:",
+        "return false()",
+        "repositories_with_consent(current_version, "
+        "granted_before=event.received_at, consent_id=event.authorized_consent_id)",
     )
     assert "active_consents(current_version)" in _function(
         CONSENTS, "repositories_with_consent"
@@ -204,7 +226,8 @@ def test_the_stored_switch_is_read_in_one_place() -> None:
         INSTALLATIONS,
         REVIEWS,
     ]
-    assert _source(REVIEWS).count("Repository.reviews_enabled") == 1
+    assert _source(REVIEWS).count("Repository.reviews_enabled") == 2
+    assert _function(REVIEWS, "_switched_on").count("Repository.reviews_enabled") == 2
     store = _source(INSTALLATIONS)
     assert '"reviews_enabled": True' not in store
     assert "reviews_enabled=True" not in store
@@ -278,7 +301,7 @@ def test_the_gate_for_an_event_needs_the_moment_and_takes_no_lock() -> None:
     for name in (
         "github_installation_id",
         "github_repository_id",
-        "received_at",
+        "event",
         "current_version",
     ):
         parameter = signature.parameters[name]
@@ -287,11 +310,12 @@ def test_the_gate_for_an_event_needs_the_moment_and_takes_no_lock() -> None:
         assert "None" not in str(parameter.annotation), name
     gate = _function(REVIEWS, "review_gate_for_event")
     # Both halves of the answer know when the event arrived.
-    assert (
-        "reviews_allowed(current_version, granted_before=received_at)"
-        ".label('allowed')" in gate
-    )
-    assert "_has_consent(current_version, received_at).label('has_consent')" in gate
+    assert "reviews_allowed(current_version, event=event).label('allowed')" in gate
+    assert "_has_consent(current_version, event).label('has_consent')" in gate
+    # What the record says has no default that could stand in for it.
+    for field in dataclasses.fields(reviews.ReceivedEvent):
+        assert field.default is dataclasses.MISSING, field.name
+        assert field.default_factory is dataclasses.MISSING, field.name
     # One statement, one snapshot, no lock.
     assert gate.count("session.execute(") == 1
     for lock in ("with_for_update", "_take_turns", "_hold_repository"):
@@ -371,15 +395,19 @@ def test_whoever_ends_a_consent_holds_the_repository_first() -> None:
     for name in ("withdraw_consent", "withdraw_consent_unverified"):
         function = _function(CONSENTS, name)
         _in_order(function, "_take_turns(", "_hold_repository(", "_end_by_user(")
-    for name in (
-        "end_invalid_consents",
-        "end_consents_given_until",
-        "end_consents_from_before_return",
-    ):
+    for name in ("end_invalid_consents", "end_consents_given_until"):
         function = _function(CONSENTS, name)
         assert function.index("_lock_repositories_with_open_consents(") < (
             function.index("update(RepoConsent)")
         ), name
+    # Repositories of other installations: the same, by their names.
+    elsewhere = _function(CONSENTS, "end_consents_of_repositories_seen_elsewhere")
+    _in_order(
+        elsewhere,
+        ".order_by(Repository.id)",
+        ".with_for_update(key_share=True)",
+        "update(RepoConsent)",
+    )
     lock = _function(CONSENTS, "_lock_repositories_with_open_consents")
     # In one order for everybody, and without "skip": an event waits.
     assert ".order_by(Repository.id)" in lock

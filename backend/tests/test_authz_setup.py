@@ -360,6 +360,7 @@ def test_a_system_context_is_a_named_constant_of_a_service() -> None:
         "services/access_sync.py",
         "services/accounts.py",
         "services/admin_check.py",
+        "services/consent_activation.py",
         "services/credentials.py",
         "services/installations.py",
         "services/pull_requests.py",

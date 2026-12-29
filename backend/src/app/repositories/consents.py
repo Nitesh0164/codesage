@@ -70,6 +70,7 @@ from typing import Any
 from sqlalchemy import (
     BigInteger,
     Row,
+    ScalarSelect,
     Select,
     any_,
     case,
@@ -85,6 +86,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.auth.permissions import Permission, allows
 from app.models import Installation, RepoAccess, RepoConsent, Repository, User
 from app.repositories import audit_log
+from app.repositories.consent_activations import HOLD_THE_TEXT, is_in_force
 from app.repositories.context import (
     LiveAdminProof,
     RepoGrant,
@@ -117,6 +119,12 @@ class ConsentBusyError(RuntimeError):
     Nothing was written. The same request succeeds or is refused for good
     a moment later, when the event is through.
     """
+
+
+class TextNotInForceError(RuntimeError):
+    """The consent text of this process is not the one in force. Nothing was
+    written: a process that is behind (or ahead) records no consent, and
+    ends none that was given for the text that counts."""
 
 
 class StaleProofError(RuntimeError):
@@ -218,6 +226,7 @@ def _place(grant: RepoGrant) -> Select[*tuple[Any, ...]]:
             User.github_user_id,
             Repository.github_repository_id,
             Installation.github_installation_id,
+            Repository.agreements_void_until,
         )
         .where(RepoAccess.repository_id == grant.repository_id)
     )
@@ -227,6 +236,18 @@ def _require_same_place(proof: LiveAdminProof, place: Row[Any]) -> None:
     asked_about = (proof.github_repository_id, proof.github_installation_id)
     if asked_about != (place.github_repository_id, place.github_installation_id):
         raise StaleProofError("GitHub was asked about another place")
+
+
+def _require_nothing_since(proof: LiveAdminProof, place: Row[Any]) -> None:
+    """Since GitHub was asked, no event told us that the repository was away
+    or the App suspended. There need not have been a consent to end.
+
+    For giving consent and switching on only. Withdrawing never fails for
+    this reason.
+    """
+    void_until = place.agreements_void_until
+    if void_until is not None and proof.asked_at <= void_until:
+        raise StaleProofError("the repository was away after GitHub was asked")
 
 
 async def consent_target(session: AsyncSession, ctx: RepoGrant) -> ConsentTarget | None:
@@ -273,9 +294,17 @@ def active_consents(current_version: str) -> Select[*tuple[Any, ...]]:
             RepoConsent.revoked_at.is_(None),
             # Given for exactly the text that is shown today.
             RepoConsent.consent_text_version == current_version,
+            # And that text is the one in force, not one this process still
+            # (or already) believes in.
+            is_in_force(current_version),
             # Still the installation that had the repository back then.
             RepoConsent.installation_id == Repository.installation_id,
             Repository.removed_at.is_(None),
+            # And has been there without a break since the consent.
+            or_(
+                Repository.agreements_void_until.is_(None),
+                RepoConsent.granted_at > Repository.agreements_void_until,
+            ),
             Installation.uninstalled_at.is_(None),
             Installation.suspended_at.is_(None),
         )
@@ -283,7 +312,10 @@ def active_consents(current_version: str) -> Select[*tuple[Any, ...]]:
 
 
 def repositories_with_consent(
-    current_version: str, *, granted_before: datetime | None = None
+    current_version: str,
+    *,
+    granted_before: datetime | None = None,
+    consent_id: int | None = None,
 ) -> Select[*tuple[Any, ...]]:
     """The ids of the repositories that have a consent that counts, as a
     query of its own (for ``Repository.id.in_(...)`` in another query).
@@ -293,6 +325,8 @@ def repositories_with_consent(
     new row, so a consent that counts now AND was given before a moment
     existed at that moment and at every one since. "Before" is strict: a
     consent from the very same moment is not enough.
+
+    ``consent_id`` asks for this one consent and no other.
     """
     found = (
         active_consents(current_version)
@@ -302,6 +336,8 @@ def repositories_with_consent(
     )
     if granted_before is not None:
         found = found.where(RepoConsent.granted_at < granted_before)
+    if consent_id is not None:
+        found = found.where(RepoConsent.id == consent_id)
     return found
 
 
@@ -314,6 +350,23 @@ def _as_consent(row: Row[Any] | None) -> ActiveConsent | None:
         consent_text_version=row.consent_text_version,
         granted_by_user_id=row.granted_by_user_id,
         granted_at=row.granted_at,
+    )
+
+
+def consent_at_receipt(
+    current_version: str, *, github_installation_id: int, github_repository_id: int
+) -> ScalarSelect[int]:
+    """The id of the consent that counts for a repository, named the way a
+    webhook names it, as an expression for the statement that records the
+    event. NULL if there is none."""
+    return (
+        active_consents(current_version)
+        .with_only_columns(RepoConsent.id)
+        .where(
+            Repository.github_repository_id == github_repository_id,
+            Installation.github_installation_id == github_installation_id,
+        )
+        .scalar_subquery()
     )
 
 
@@ -389,6 +442,9 @@ async def record_consent(
     ``StaleProofError``: GitHub's answer cannot be used (see the class);
     nothing was written.
 
+    ``TextNotInForceError``: ``version`` is not the text in force; nothing
+    was written.
+
     All in the grant's transaction:
 
     1. Wait for the turn (advisory lock), then lock the repository's row
@@ -401,7 +457,8 @@ async def record_consent(
        alone: a repository that changed owner a moment ago must not get a
        consent from its previous administrator under its new owner.
     3. Compare with the proof: the same repository, the same installation,
-       and no consent of the repository ended since GitHub was asked.
+       no consent of the repository ended since GitHub was asked, and no
+       event since then says that the repository was away.
     4. End an unrevoked consent that cannot count any more: for another
        text version, or under another installation.
     5. Insert, unless an unrevoked consent exists (then that one is the
@@ -410,6 +467,8 @@ async def record_consent(
     """
     grant = _require_admin_grant(session, ctx)
     checked = _require_proof(grant, proof, now)
+    # Before any row: an activation takes them in this order too.
+    await session.execute(HOLD_THE_TEXT)
     await _take_turns(session, grant.repository_id)
     locked = await session.execute(
         select(Repository.id)
@@ -419,10 +478,15 @@ async def record_consent(
     )
     if locked.first() is None:
         raise ConsentBusyError("the repository is being changed right now")
+    # No activation can be under way: we hold the text.
+    in_force = await session.execute(select(is_in_force(version)))
+    if in_force.scalar_one() is not True:
+        raise TextNotInForceError("this consent text is not in force")
     access = (await session.execute(_place(grant))).one_or_none()
     if access is None or not allows(access.permission, Permission.ADMIN):
         return None
     _require_same_place(checked, access)
+    _require_nothing_since(checked, access)
     ended_since = await session.execute(
         select(RepoConsent.id)
         .where(
@@ -604,6 +668,13 @@ async def end_invalid_consents(
       installation than the consent names    -> ``repository_moved``
     - whose installation is suspended        -> ``installation_suspended``
     - whose repository is marked as removed  -> ``repository_removed``
+    - that are not younger than the repository's
+      ``agreements_void_until``              -> ``repository_removed``
+
+    The last one needs no event that says "removed". A repository that is
+    here already and is ADDED again was away in between, also if the news
+    of its leaving is late, or never comes. Whatever was agreed before the
+    "added" reached us was agreed about an earlier stay.
 
     Ended is final. A repository that comes back, and an installation
     whose suspension is lifted, need a new consent.
@@ -636,7 +707,13 @@ async def end_invalid_consents(
                 RepoConsent.installation_id == installation_id,
                 Repository.installation_id == installation_id,
             ),
-            or_(uninstalled, moved, suspended, Repository.removed_at.is_not(None)),
+            or_(
+                uninstalled,
+                moved,
+                suspended,
+                Repository.removed_at.is_not(None),
+                RepoConsent.granted_at <= Repository.agreements_void_until,
+            ),
         )
         .values(
             revoked_at=func.greatest(now, RepoConsent.granted_at),
@@ -688,42 +765,89 @@ async def end_consents_given_until(
     return len(result.all())
 
 
-async def end_consents_from_before_return(
+async def end_consents_for_older_texts(
+    session: AsyncSession, ctx: SystemContext, version: str, *, now: datetime
+) -> int:
+    """``version`` was put into force: end every open consent for another
+    text, in every repository. Returns how many."""
+    _require(ctx)
+    older = select(RepoConsent.repository_id).where(
+        RepoConsent.revoked_at.is_(None),
+        RepoConsent.consent_text_version != version,
+    )
+    # Repository rows first, in the order of their ids, as everybody.
+    await session.execute(
+        select(Repository.id)
+        .where(Repository.id.in_(older))
+        .order_by(Repository.id)
+        .with_for_update(key_share=True)
+    )
+    result = await session.execute(
+        update(RepoConsent)
+        .where(
+            RepoConsent.revoked_at.is_(None),
+            RepoConsent.consent_text_version != version,
+        )
+        .values(
+            revoked_at=func.greatest(now, RepoConsent.granted_at),
+            revoke_reason="superseded",
+        )
+        .returning(RepoConsent.id)
+    )
+    return len(result.all())
+
+
+async def end_consents_of_repositories_seen_elsewhere(
     session: AsyncSession,
     ctx: SystemContext,
     installation_id: int,
     github_repository_ids: Sequence[int],
     *,
+    seen_at: datetime,
     now: datetime,
 ) -> int:
-    """End the open consents of repositories that were removed from this
-    installation and are back in it, as far as they were given before the
-    return. Returns how many.
+    """An event says these repositories are, or were, in this installation.
+    End the open consents of those that belong to ANOTHER one now. Returns
+    how many.
 
-    The counterpart of ``end_consents_given_until`` for a "removed" event
-    that arrives AFTER the "added" that followed it: the repository is not
-    removed any more, yet it was. ``access_received_at`` is the moment the
-    "added" was received. A consent given after it was given for the
-    repository that had come back, and stays.
+    Transfer away and back, with the news of the other owner arriving last:
+    the event is stale and moves nothing, but it proves that the repository
+    was gone. Consents given up to ``seen_at``, when the event was received,
+    end; one that was given later was given knowing where the repository is,
+    and stays.
+
+    It can end one consent too many: if an event of an owner BEFORE the
+    present one is delivered after the present one's administrator
+    consented. They have to consent again. The other way round, code would
+    be sent on a consent that had ended.
     """
     _require(ctx)
-    await _lock_repositories_with_open_consents(session, installation_id)
+    # One array, one bound value: an event may name more repositories than
+    # a statement may have values.
+    named = Repository.github_repository_id == any_(
+        literal(list(github_repository_ids), ARRAY(BigInteger))
+    )
+    elsewhere = Repository.installation_id != installation_id
+    # Repository rows first, in the order of their ids (see
+    # `_lock_repositories_with_open_consents`).
+    await session.execute(
+        select(Repository.id)
+        .where(named, elsewhere)
+        .order_by(Repository.id)
+        .with_for_update(key_share=True)
+    )
     result = await session.execute(
         update(RepoConsent)
         .where(
             RepoConsent.repository_id == Repository.id,
-            RepoConsent.installation_id == installation_id,
             RepoConsent.revoked_at.is_(None),
-            Repository.installation_id == installation_id,
-            # One array, one bound value: an event may name more
-            # repositories than a statement may have values.
-            Repository.github_repository_id
-            == any_(literal(list(github_repository_ids), ARRAY(BigInteger))),
-            RepoConsent.granted_at <= Repository.access_received_at,
+            named,
+            elsewhere,
+            RepoConsent.granted_at <= seen_at,
         )
         .values(
             revoked_at=func.greatest(now, RepoConsent.granted_at),
-            revoke_reason="repository_removed",
+            revoke_reason="repository_moved",
         )
         .returning(RepoConsent.id)
     )

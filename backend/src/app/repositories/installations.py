@@ -26,8 +26,21 @@ from dataclasses import dataclass
 from datetime import datetime
 from typing import Any
 
-from sqlalchemy import and_, case, delete, false, func, or_, select, tuple_, update
-from sqlalchemy.dialects.postgresql import insert
+from sqlalchemy import (
+    BigInteger,
+    and_,
+    any_,
+    case,
+    delete,
+    false,
+    func,
+    literal,
+    or_,
+    select,
+    tuple_,
+    update,
+)
+from sqlalchemy.dialects.postgresql import ARRAY, insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models import Installation, Repository
@@ -137,8 +150,8 @@ async def apply_repository_access(
     as removed, so that an older "added" event arriving later is refused.
     """
     _require(ctx)
-    # Always the same order, so two transactions touching the same rows lock
-    # them in the same sequence and cannot deadlock each other.
+    # Always the same order, so two of these statements cannot deadlock each
+    # other. (A whole event locks more: see `end_agreements`.)
     ordered = sorted(
         {item.github_repository_id: item for item in repositories}.values(),
         key=lambda item: item.github_repository_id,
@@ -154,6 +167,7 @@ async def apply_repository_access(
                 "removed_at": None if granted else now,
                 "access_github_at": clock.github_at,
                 "access_received_at": clock.received_at,
+                "agreements_void_until": clock.received_at if granted else None,
             }
             for item in ordered[start : start + _CHUNK]
         ]
@@ -177,13 +191,19 @@ async def apply_repository_access(
                 "installation_id": new.installation_id,
                 "removed_at": None,
                 # A repository that arrives under another installation
-                # starts with both switches off. Otherwise the switches
-                # keep their value: an event never turns one ON.
+                # starts with both switches off. An event never turns one
+                # ON.
                 "reviews_enabled": case(
                     (same_installation, Repository.reviews_enabled), else_=false()
                 ),
-                "sandbox_approved": case(
-                    (same_installation, Repository.sandbox_approved), else_=false()
+                # Off in every case: a repository that is added was not
+                # here before, whether or not we heard of its leaving. The
+                # reviews need no such line: they end with the consents of
+                # the earlier stay (consents.end_invalid_consents).
+                "sandbox_approved": False,
+                # GREATEST ignores NULL.
+                "agreements_void_until": func.greatest(
+                    Repository.agreements_void_until, new.agreements_void_until
                 ),
             }
             condition = stored_clock < new_clock
@@ -211,6 +231,60 @@ async def apply_repository_access(
         )
         changed += len(result.all())
     return changed
+
+
+async def end_agreements(
+    session: AsyncSession,
+    ctx: SystemContext,
+    installation: Installation,
+    *,
+    until: datetime | None,
+    only: Sequence[int] | None = None,
+    elsewhere: bool = False,
+) -> int:
+    """Take back the sandbox approvals, and void what was agreed up to
+    ``until`` (``None``: that moment is on record already). Returns how many
+    approvals ended.
+
+    Of all repositories of the installation, or (``only``) of those with
+    these GitHub ids. ``elsewhere``: of those named in ``only`` that belong
+    to ANOTHER installation.
+
+    For the events that apply_repository_access does not see: a suspension,
+    and news that comes too late to change where a repository is. An
+    approval has no date to compare, so it ends in every case.
+
+    Two events of different installations about each other's repositories may
+    lock rows in opposite orders. PostgreSQL then stops one of them; it is
+    rolled back whole and tried again like any failed delivery.
+    """
+    _require(ctx)
+    if elsewhere and only is None:
+        raise ValueError("say which repositories")
+    here = Repository.installation_id == installation.id
+    conditions = [~here if elsewhere else here]
+    if only is not None:
+        # One array, one bound value, however many repositories.
+        conditions.append(
+            Repository.github_repository_id
+            == any_(literal(list(only), ARRAY(BigInteger)))
+        )
+    if until is None:
+        conditions.append(Repository.sandbox_approved.is_(True))
+    concerned = await session.execute(
+        select(Repository.id, Repository.sandbox_approved)
+        .where(*conditions)
+        .order_by(Repository.id)
+        .with_for_update(key_share=True)
+    )
+    approved = sum(row.sandbox_approved for row in concerned)
+    values: dict[str, Any] = {"sandbox_approved": False, "updated_at": func.now()}
+    if until is not None:
+        values["agreements_void_until"] = func.greatest(
+            Repository.agreements_void_until, until
+        )
+    await session.execute(update(Repository).where(*conditions).values(**values))
+    return approved
 
 
 async def remove_all_repositories(

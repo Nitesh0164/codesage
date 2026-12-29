@@ -72,6 +72,7 @@ from support.authz import (
     TwoTenants,
     two_tenants,
 )
+from support.consent import put_text_into_force
 from support.installations import (
     INSTALLATION_ID,
     REPO_A,
@@ -604,6 +605,7 @@ async def test_the_text_that_was_current_yesterday_cannot_be_accepted_today(
     t: TwoTenants, a_second_text: None
 ) -> None:
     # The page was open since before the text changed.
+    await put_text_into_force(t.world.factory, V2)
     with pytest.raises(ConsentTextMismatchError):
         await _give(t, accepted=V1, version=V2)
     assert await _rows(t) == []
@@ -622,6 +624,7 @@ async def test_a_new_text_needs_consent_again(
     t.world.clock.advance(minutes=1)
 
     # The operator moved to v2: what was given for v1 does not count.
+    await put_text_into_force(t.world.factory, V2)
     state = await _state(t, version=V2)
     assert (state.active, state.granted_at, state.current_text_version) == (
         False,

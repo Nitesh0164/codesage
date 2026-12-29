@@ -32,6 +32,7 @@ from app.repositories.consents import (
     ActiveConsent,
     AdminGrantRequiredError,
     ConsentBusyError,
+    TextNotInForceError,
 )
 from app.repositories.context import (
     LiveAdminProof,
@@ -43,7 +44,7 @@ from app.repositories.context import (
 from app.services.sessions import SignedInUser
 from support.accounts import SessionFactory
 from support.authz import ALICE_GITHUB_ID, TwoTenants, two_tenants
-from support.consent import proof_for
+from support.consent import proof_for, put_text_into_force
 from support.installations import (
     INSTALLATION_ID,
     LOGIN_MARKER,
@@ -629,8 +630,13 @@ async def test_the_system_functions_take_only_the_system(
                 session, ctx, installation_id, t.world.clock(), now=t.world.clock()
             )
         with pytest.raises(TypeError, match="a SystemContext is required"):
-            await consents.end_consents_from_before_return(
-                session, ctx, installation_id, [REPO_A], now=t.world.clock()
+            await consents.end_consents_of_repositories_seen_elsewhere(
+                session,
+                ctx,
+                installation_id,
+                [REPO_A],
+                seen_at=t.world.clock(),
+                now=t.world.clock(),
             )
 
     assert await _active(t) is not None
@@ -707,6 +713,7 @@ async def test_accepting_a_new_text_replaces_the_old_consent(t: TwoTenants) -> N
     old = await _give(t)
     assert old is not None
     t.world.clock.advance(minutes=20)
+    await put_text_into_force(t.world.factory, V2)
 
     new = await _give(t, version=V2)
 
@@ -722,19 +729,18 @@ async def test_accepting_a_new_text_replaces_the_old_consent(t: TwoTenants) -> N
 
 async def test_going_back_to_an_older_text_restores_nothing(t: TwoTenants) -> None:
     await _give(t)
-    await _give(t, version=V2)
+    await put_text_into_force(t.world.factory, V2)
+    renewed = await _give(t, version=V2)
 
     # The setting is turned back to v1. The v1 consent was ended when v2
     # was accepted, and ended is final; the v2 consent is for another text.
     assert await _active(t, version=V1) is None
-    # Asking again is the only way.
-    again = await _give(t, version=V1)
-    assert again is not None
-    assert [row.revoke_reason for row in await _rows(t)] == [
-        "superseded",
-        "superseded",
-        None,
-    ]
+    # Texts only move forward: the old one cannot be consented to again,
+    # and trying does not touch the consent for the new one.
+    with pytest.raises(TextNotInForceError):
+        await _give(t, version=V1)
+    assert [row.revoke_reason for row in await _rows(t)] == ["superseded", None]
+    assert await _active(t, version=V2) == renewed
 
 
 # --- Withdrawing ----------------------------------------------------------------------
@@ -1063,7 +1069,8 @@ async def test_a_suspension_that_arrives_after_its_own_lifting_still_ends(
     await _installation(t, "unsuspend", 10, received=t.world.clock())
     t.world.clock.advance(minutes=5)
     after = await _give(t, t.alice, t.repo_b)
-    assert await _active(t, t.repo_a) == before
+    # The "unsuspend" alone proves the suspension.
+    assert before is not None and await _active(t, t.repo_a) is None
     t.world.clock.advance(minutes=5)
 
     # GitHub's clock says minute 9: older than the "unsuspend".
@@ -1180,22 +1187,23 @@ async def test_a_removal_that_arrives_after_the_return_still_ends(
 ) -> None:
     """The "added" that brought the repositories back is processed first,
     the "removed" that came before it arrives late. They were never seen
-    removed, and the consent from before must go all the same. A consent
-    given after the return stays, and so does that of a repository the
-    late event does not name."""
+    removed, and the consents from before must go all the same: at once,
+    without waiting for the "removed", also for a repository (801) whose
+    "removed" never comes. A consent given after the return stays."""
     everything = {REPO_A: "admin", REPO_B: "admin", 801: "admin"}
     await _add(t, 801, minute=2)
     t.world.clock.advance(minutes=1)
     await t.world.sync(t.alice, i4242=everything)
     unnamed = await _repository_row_id(t, 801)
     await _give(t, t.alice, t.repo_a)
-    kept = await _give(t, t.alice, unnamed)
+    await _give(t, t.alice, unnamed)
     t.world.clock.advance(minutes=5)
     # GitHub's clock says minute 10; we received it now.
     await _add(t, REPO_A, REPO_B, 801, minute=10, received=t.world.clock())
     t.world.clock.advance(minutes=5)
     after = await _give(t, t.alice, t.repo_b)
-    assert await _active(t, t.repo_a) is not None
+    assert await _active(t, t.repo_a) is None
+    assert await _active(t, unnamed) is None
     t.world.clock.advance(minutes=5)
 
     # GitHub's clock says minute 9: older than the "added".
@@ -1203,9 +1211,12 @@ async def test_a_removal_that_arrives_after_the_return_still_ends(
 
     assert await _active(t, t.repo_a) is None
     assert await _active(t, t.repo_b) == after
-    assert await _active(t, unnamed) == kept
     reasons = {row.repository_id: row.revoke_reason for row in await _rows(t)}
-    assert reasons == {t.repo_a: "repository_removed", t.repo_b: None, unnamed: None}
+    assert reasons == {
+        t.repo_a: "repository_removed",
+        t.repo_b: None,
+        unnamed: "repository_removed",
+    }
     # The late event removed nothing: access is intact.
     assert await t.world.repositories().get_for(t.alice, t.repo_a) is not None
 
@@ -1224,12 +1235,11 @@ async def test_a_consent_given_at_the_very_moment_of_the_return_ends(
     assert row.revoked_by_user_id is None
 
 
-async def test_a_late_removal_ends_nothing_of_another_installation(
+async def test_a_late_removal_ends_only_what_was_agreed_before_it_elsewhere(
     t: TwoTenants,
 ) -> None:
     t.world.clock.advance(minutes=1)
     await t.world.sync(t.bob, i5151={REPO_C: "admin"})
-    given = await _give(t, t.bob, t.repo_c)
     await _add(
         t,
         REPO_C,
@@ -1237,11 +1247,18 @@ async def test_a_late_removal_ends_nothing_of_another_installation(
         installation_id=OTHER_INSTALLATION_ID,
         received=t.world.clock(),
     )
+    t.world.clock.advance(minutes=1)
+    given = await _give(t, t.bob, t.repo_c)
 
-    # Installation 4242 says that a repository of 5151 left it.
-    await _remove(t, REPO_C, minute=9, received=t.world.clock())
-
+    # Installation 4242 says that a repository of 5151 left it. Received
+    # before the consent (and processed only now): the consent stays.
+    before = t.world.clock() - timedelta(seconds=1)
+    await _remove(t, REPO_C, minute=9, received=before)
     assert await _active(t, t.repo_c) == given
+
+    # Received after it: proof that the repository was not here all along.
+    await _remove(t, REPO_C, minute=9, received=t.world.clock())
+    assert await _active(t, t.repo_c) is None
 
 
 async def test_ending_is_counted_once_and_logged_without_names(
@@ -1722,7 +1739,7 @@ def test_the_time_is_given_not_read() -> None:
         consents.withdraw_consent,
         consents.end_invalid_consents,
         consents.end_consents_given_until,
-        consents.end_consents_from_before_return,
+        consents.end_consents_of_repositories_seen_elsewhere,
     ):
         parameter = inspect.signature(function).parameters["now"]
         assert parameter.kind is inspect.Parameter.KEYWORD_ONLY

@@ -13,8 +13,9 @@ reviewed:
 this one expression: the lists a user or an operator sees, the state a
 repository's page shows, ``review_gate_for_repository``, which a job asks
 before it touches a pull request, and ``review_gate_for_event``, which adds
-one condition for an event that waited: the consent must have been there
-when the event arrived. Nothing else reads the switch to
+what an event that waited needs: the same consent and the same switching on
+must have been there when the event arrived (``authorization_at_receipt``
+wrote them down at that moment). Nothing else reads the switch to
 decide anything; the stored column alone means "somebody wanted reviews",
 not "reviews may run" (after a change of the consent text it can still be
 on while no consent counts).
@@ -39,7 +40,7 @@ from dataclasses import dataclass
 from datetime import datetime
 from enum import StrEnum
 
-from sqlalchemy import ColumnElement, and_, false, func, select, update
+from sqlalchemy import ColumnElement, ScalarSelect, and_, false, func, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.auth.permissions import Permission, allows
@@ -56,10 +57,12 @@ from app.repositories.consents import (
     _place,
     _require,
     _require_admin_grant,
+    _require_nothing_since,
     _require_proof,
     _require_same_place,
     _take_turns,
     active_consent_for_grant,
+    consent_at_receipt,
     consent_ended_since,
     repositories_with_consent,
 )
@@ -95,16 +98,85 @@ class EventGate:
     gate: ReviewGate
 
 
+@dataclass(frozen=True)
+class ReceivedEvent:
+    """What was recorded about an event when it arrived, all of it final:
+    the moment, and what was authorized for its repository then.
+
+    ``None`` = nothing was. There is no default: whoever asks about an
+    event has to say what its record says.
+    """
+
+    received_at: datetime
+    authorized_consent_id: int | None
+    authorized_switch_on_number: int | None
+
+
+def authorization_at_receipt(
+    current_version: str, *, github_installation_id: int, github_repository_id: int
+) -> tuple[ScalarSelect[int], ScalarSelect[int]]:
+    """The snapshot for an arriving event, as two expressions for the INSERT
+    that records it: the id of the consent that counts for the repository,
+    and the number of the switching on in effect. NULL where there is none.
+
+    Being part of that INSERT is the point. One statement sees one state of
+    the database, and only what is committed. So "was it authorized when
+    the event was recorded?" is answered by PostgreSQL, not by comparing
+    the clocks of two computers, and the event and the answer are stored
+    together or not at all. No lock is taken.
+    """
+    switch_on = (
+        select(Repository.reviews_switch_on_number)
+        .join(Installation, Installation.id == Repository.installation_id)
+        .where(
+            Repository.github_repository_id == github_repository_id,
+            Installation.github_installation_id == github_installation_id,
+            reviews_allowed(current_version),
+        )
+        .scalar_subquery()
+    )
+    consent = consent_at_receipt(
+        current_version,
+        github_installation_id=github_installation_id,
+        github_repository_id=github_repository_id,
+    )
+    return consent, switch_on
+
+
 def _has_consent(
-    current_version: str, granted_before: datetime | None = None
+    current_version: str, event: ReceivedEvent | None = None
 ) -> ColumnElement[bool]:
+    if event is None:
+        return Repository.id.in_(repositories_with_consent(current_version))
+    if event.authorized_consent_id is None:
+        return false()
+    # The very consent of the snapshot, still counting. Its age is checked
+    # too, although a consent that was committed when the event was recorded
+    # is older than the event: two ways to be right are cheap here.
     return Repository.id.in_(
-        repositories_with_consent(current_version, granted_before=granted_before)
+        repositories_with_consent(
+            current_version,
+            granted_before=event.received_at,
+            consent_id=event.authorized_consent_id,
+        )
+    )
+
+
+def _switched_on(event: ReceivedEvent | None) -> ColumnElement[bool]:
+    if event is None:
+        return Repository.reviews_enabled.is_(True)
+    if event.authorized_switch_on_number is None:
+        return false()
+    # On now, and never off since the event arrived: switching on again
+    # would have given it the next number.
+    return and_(
+        Repository.reviews_enabled,
+        Repository.reviews_switch_on_number == event.authorized_switch_on_number,
     )
 
 
 def reviews_allowed(
-    current_version: str | None, *, granted_before: datetime | None = None
+    current_version: str | None, *, event: ReceivedEvent | None = None
 ) -> ColumnElement[bool]:
     """THE gate, as a condition on a ``repositories`` row: the switch is on
     AND a consent counts for the text that is current now.
@@ -112,13 +184,14 @@ def reviews_allowed(
     ``None`` = the caller does not know which text is current. Then no
     consent counts and the answer is no, for every repository.
 
-    ``granted_before``: the consent must also be older than this moment
-    (see ``repositories_with_consent``).
+    ``event``: both must also be the ones that were in effect when this
+    event arrived.
     """
     if current_version is None:
         return false()
     return and_(
-        Repository.reviews_enabled, _has_consent(current_version, granted_before)
+        _switched_on(event),
+        _has_consent(current_version, event),
     )
 
 
@@ -159,18 +232,24 @@ async def review_gate_for_event(
     *,
     github_installation_id: int,
     github_repository_id: int,
-    received_at: datetime,
+    event: ReceivedEvent,
     current_version: str,
 ) -> EventGate | None:
-    """The same gate for a webhook event that arrived at ``received_at``
-    and may have waited since.
+    """The same gate for a webhook event that may have waited since it
+    arrived.
 
-    The consent has to be there at BOTH moments: when the event arrived and
-    now. It must count now, and it must have been given strictly before
-    ``received_at``. Withdrawing closes a consent for good and consenting
-    again makes a new one, so a consent given while the event was waiting
-    never lets it through. ``received_at`` is the delivery's stored time of
-    first arrival; a redelivery does not move it.
+    Consent and switch have to be there at BOTH moments: when the event
+    arrived and now, and without a gap. ``event`` is what the delivery's row
+    recorded at its first arrival (``authorization_at_receipt``):
+
+    - the consent of that moment must still count. Withdrawing closes a
+      consent for good and consenting again makes a new one with another
+      id, so a consent given while the event was waiting covers nothing.
+    - the switch must be on, and still from that same switching on. Off and
+      on again is a new number.
+
+    A redelivery and a retry change none of it. An event without a snapshot
+    was not authorized, whatever holds today.
 
     ``None``: CodeSage knows no such repository under this installation NOW
     (GitHub's ids, as the event names them). An event sent before a
@@ -189,16 +268,16 @@ async def review_gate_for_event(
     _require(ctx)
     # Not only for the type checker: without a moment the consent's age
     # would not be looked at, and every consent of today would do.
-    if type(received_at) is not datetime or received_at.tzinfo is None:
+    if type(event) is not ReceivedEvent:
+        raise TypeError("the gate needs what was recorded at receipt")
+    if type(event.received_at) is not datetime or event.received_at.tzinfo is None:
         raise ValueError("the gate needs the moment the event was received")
     found = await session.execute(
         select(
             Repository.id,
             Repository.installation_id,
-            reviews_allowed(current_version, granted_before=received_at).label(
-                "allowed"
-            ),
-            _has_consent(current_version, received_at).label("has_consent"),
+            reviews_allowed(current_version, event=event).label("allowed"),
+            _has_consent(current_version, event).label("has_consent"),
         )
         .join(Installation, Installation.id == Repository.installation_id)
         .where(
@@ -266,6 +345,7 @@ async def enable_reviews(
     if place is None or not allows(place.permission, Permission.ADMIN):
         return None
     _require_same_place(checked, place)
+    _require_nothing_since(checked, place)
     # Unlike giving consent, a consent that was REPLACED since the question
     # counts too: a new text was accepted, and switching on after that is
     # a decision of its own, to be made with the new text on the table.

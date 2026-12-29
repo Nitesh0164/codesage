@@ -8,6 +8,7 @@ soon as ``app.models`` is imported (the migrations rely on that).
 
 from app.models.audit_log import AuditLog
 from app.models.base import Base
+from app.models.consent_text_activation import ConsentTextActivation
 from app.models.installation import Installation
 from app.models.repo_access import PERMISSION_LEVELS, RepoAccess
 from app.models.repo_consent import REVOKE_REASONS, RepoConsent
@@ -21,6 +22,7 @@ from app.models.webhook_delivery import DeliveryStatus, WebhookDelivery
 __all__ = [
     "AuditLog",
     "Base",
+    "ConsentTextActivation",
     "DeliveryStatus",
     "PERMISSION_LEVELS",
     "Installation",

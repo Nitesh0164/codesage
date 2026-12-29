@@ -21,6 +21,10 @@ Three rules make this safe against duplicates, late and reordered events:
   A change that is not newer than what is stored is "stale" and ignored, so
   running the same event twice changes nothing the second time.
 - An event never switches ``reviews_enabled`` or ``sandbox_approved`` on.
+- News that comes too late to change a row still counts for what had been
+  agreed before it. A repository that was gone in between, and an
+  installation that was suspended in between, have lost their consents and
+  their sandbox approval, in whatever order the events reach us.
 """
 
 from datetime import datetime
@@ -50,6 +54,7 @@ from app.repositories.installations import (
     InstallationSnapshot,
     RepositorySnapshot,
     apply_repository_access,
+    end_agreements,
     lock_installation,
     remove_all_repositories,
 )
@@ -159,16 +164,35 @@ class InstallationSyncService:
         )
         # After the access rows on purpose, see `_end_consents`.
         consents_ended = await _end_consents(session, row, now)
-        if action == "suspend":
-            consents_ended += await _end_consents_of_a_late_suspension(
+        approvals_ended = 0
+        if action == "suspend" or (
+            action == "unsuspend" and result is SyncResult.APPLIED
+        ):
+            ended = await _end_what_was_agreed_before_a_suspension_ended(
                 session, row, now
             )
+            consents_ended += ended[0]
+            approvals_ended = ended[1]
+        elif action in ("created", "deleted"):
+            ended = await _end_what_was_agreed_elsewhere(
+                session, row, event.repositories, envelope, now
+            )
+            consents_ended += ended[0]
+            approvals_ended = ended[1]
         dropped = (
             await self._drop_tokens(session, data.id)
             if action in TOKEN_INVALIDATING_ACTIONS
             else None
         )
-        _log_result(envelope, result, changed, dropped, access_removed, consents_ended)
+        _log_result(
+            envelope,
+            result,
+            changed,
+            dropped,
+            access_removed,
+            consents_ended,
+            approvals_ended,
+        )
         return result
 
     async def on_installation_repositories(
@@ -222,14 +246,37 @@ class InstallationSyncService:
             ),
         )
         consents_ended = await _end_consents(session, row, now)
+        elsewhere_ended, approvals_ended = await _end_what_was_agreed_elsewhere(
+            session,
+            row,
+            event.repositories_added + event.repositories_removed,
+            envelope,
+            now,
+        )
+        consents_ended += elsewhere_ended
         if event.repositories_removed:
-            consents_ended += await _end_consents_of_a_late_removal(
-                session, row, event.repositories_removed, now
+            # Also when the event is too late to remove anything: they were
+            # gone. (Consents from before the return ended when it was
+            # applied, see `end_invalid_consents`.)
+            approvals_ended += await end_agreements(
+                session,
+                WEBHOOK,
+                row,
+                until=None,
+                only=[item.id for item in event.repositories_removed],
             )
         # The set of repositories changed: a token issued for specific
         # repositories may name one that is gone.
         dropped = await self._drop_tokens(session, data.id)
-        _log_result(envelope, result, changed, dropped, access_removed, consents_ended)
+        _log_result(
+            envelope,
+            result,
+            changed,
+            dropped,
+            access_removed,
+            consents_ended,
+            approvals_ended,
+        )
         return result
 
     async def _drop_tokens(self, session: AsyncSession, installation_id: int) -> int:
@@ -435,50 +482,60 @@ async def _end_consents(session: AsyncSession, row: Installation, now: datetime)
     return await consents.end_invalid_consents(session, WEBHOOK, row.id, now=now)
 
 
-async def _end_consents_of_a_late_suspension(
+async def _end_what_was_agreed_before_a_suspension_ended(
     session: AsyncSession, row: Installation, now: datetime
-) -> int:
-    """A "suspend" that arrives after the "unsuspend" that followed it.
+) -> tuple[int, int]:
+    """After a "suspend", and after an "unsuspend" that was applied. Returns
+    (consents ended, sandbox approvals ended).
 
-    Deliveries can overtake each other. The late "suspend" is stale and
-    changes nothing on the installation (it IS unsuspended), so the sweep
-    above finds nothing to end. But the suspension happened, and a
-    suspension ends consent for good: everything that was agreed before
-    the "unsuspend" was received is ended here. What was agreed after it
-    stays.
+    Deliveries can overtake each other, and one can get lost. An "unsuspend"
+    proves that the App was suspended, also if we never heard of it; and a
+    "suspend" that arrives after it changes nothing on the installation (it
+    IS unsuspended), yet the suspension happened. A suspension ends consent
+    for good: everything that was agreed before the newest of the two was
+    received is ended here. What was agreed after it stays.
 
-    When the "suspend" was applied, or the App is uninstalled, the sweep
-    has ended every open consent already and this finds nothing. Without
-    any suspension on record there is no moment to measure against.
+    When a "suspend" was applied, or the App is uninstalled, the sweep has
+    ended every open consent already. The moment is recorded all the same:
+    an answer of GitHub from before it is worth nothing after it.
     """
-    lifted = _suspension_clock(row)
-    if lifted is None:
-        return 0
-    return await consents.end_consents_given_until(
-        session, WEBHOOK, row.id, lifted.received_at, now=now
+    newest = _suspension_clock(row)
+    if newest is None:  # uninstalled before any suspension was heard of
+        return 0, await end_agreements(session, WEBHOOK, row, until=None)
+    ended = await consents.end_consents_given_until(
+        session, WEBHOOK, row.id, newest.received_at, now=now
     )
+    approvals = await end_agreements(session, WEBHOOK, row, until=newest.received_at)
+    return ended, approvals
 
 
-async def _end_consents_of_a_late_removal(
+async def _end_what_was_agreed_elsewhere(
     session: AsyncSession,
     row: Installation,
-    removed: tuple[RepositoryData, ...],
+    named: tuple[RepositoryData, ...],
+    envelope: WebhookEnvelope,
     now: datetime,
-) -> int:
-    """A "removed" that arrives after the "added" that followed it.
+) -> tuple[int, int]:
+    """News of this installation about repositories that belong to another
+    one. Returns (consents ended, sandbox approvals ended).
 
-    The same gap as with a late suspension: the repository is back, so the
-    late event is stale and the sweep above finds nothing to end. But it
-    was removed, and a removal ends consent for good: what was agreed
-    before the "added" was received is ended here, what was agreed after
-    it stays.
-
-    When the "removed" was applied, the sweep has ended every open consent
-    of these repositories already and this finds nothing.
+    Transfer away and back: A had the repository, B got it, A has it again,
+    and an event of B is the last to reach us, or the only one. It moves
+    nothing, so the sweep above sees a repository that never left A. But
+    whether it says "added", "removed" or "uninstalled", it proves that the
+    repository was B's, and that ends consent and approval for good. If the
+    event was applied, the repository is B's now and this finds nothing.
     """
-    return await consents.end_consents_from_before_return(
-        session, WEBHOOK, row.id, [item.id for item in removed], now=now
+    ids = [item.id for item in named]
+    if not ids:
+        return 0, 0
+    ended = await consents.end_consents_of_repositories_seen_elsewhere(
+        session, WEBHOOK, row.id, ids, seen_at=envelope.received_at, now=now
     )
+    approvals = await end_agreements(
+        session, WEBHOOK, row, until=envelope.received_at, only=ids, elsewhere=True
+    )
+    return ended, approvals
 
 
 def _log_result(
@@ -488,6 +545,7 @@ def _log_result(
     dropped: int | None,
     access_removed: int = 0,
     consents_ended: int = 0,
+    approvals_ended: int = 0,
 ) -> None:
     # Ids, names of events and counts. No account or repository names.
     log.info(
@@ -501,4 +559,5 @@ def _log_result(
         cache_entries_dropped=dropped,
         access_rows_removed=access_removed,
         consents_ended=consents_ended,
+        sandbox_approvals_ended=approvals_ended,
     )

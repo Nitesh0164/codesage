@@ -169,6 +169,9 @@ def test_envelope_keeps_ids_and_names_only() -> None:
         "installation_id": 4242,
         "repository_id": 777,
         "received_at": RECEIVED_AT,
+        # A request says nothing about authorization. Only the database does.
+        "authorized_consent_id": None,
+        "authorized_switch_on_number": None,
     }
 
 

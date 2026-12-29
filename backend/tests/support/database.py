@@ -161,6 +161,7 @@ async def rollback_session_factory(
 # The tables the migrations create, children first (the order for TRUNCATE).
 APP_TABLES = (
     "audit_log",
+    "consent_text_activations",
     "review_runs",
     "repo_consents",
     "repo_access",
@@ -231,4 +232,8 @@ async def truncate_app_tables(engine: AsyncEngine) -> None:
         # Table names come from the constant above, never from input.
         await connection.execute(
             text(f"TRUNCATE {', '.join(APP_TABLES)} RESTART IDENTITY")  # noqa: S608
+        )
+        # Not empty after the migrations either: "v1" is in force.
+        await connection.execute(
+            text("INSERT INTO consent_text_activations (version_number) VALUES (1)")
         )

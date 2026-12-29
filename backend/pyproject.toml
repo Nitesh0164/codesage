@@ -178,6 +178,11 @@ help = "Show webhook deliveries: counts per status and the newest ones (ids and 
 cmd = "python -m app.cli.deliveries"
 cwd = ".."
 
+[tool.poe.tasks.consent-text-activate]
+help = "Put a consent text into force, for good: `uv run poe consent-text-activate v2`. Without a version: show which text is configured and which is in force (development database, reads .env)."
+cmd = "python -m app.cli.activate_consent_text"
+cwd = ".."
+
 [tool.poe.tasks.access-check]
 help = "Show the access sync per user (ids, times, counts; changes nothing). Options: --sync, --refresh, --revoke-event, --record-installations (development database, reads .env)."
 cmd = "python -m app.cli.access_check"

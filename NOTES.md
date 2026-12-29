@@ -5939,3 +5939,178 @@ run if the answer is no. The payload is removed in the same commit.
 18. How the handler shows that it makes no outgoing calls.
 19. Why tests need an allowlist for connections and not careful defaults.
 20. What an independent reviewer found that the author's tests did not.
+
+## 2026-12-29 - Consent remediation: safeguards S1 to S5
+
+Closes the consent gaps listed in the 3.4 entry, before any real review
+exists. Branch `feat/consent-remediation`, migration `0010`. No new
+dependency, no new setting, no OpenAI call.
+
+### Built
+
+- **S1, consent texts only move forward.** `consent_text_activations` holds
+  every version that was put into force; the newest one counts. A person
+  activates a text with `uv run poe consent-text-activate vN`, which also
+  ends the consents for older texts. A process configured with any other
+  version finds no consent and can record none.
+- **S2, transfers and events out of order.** Any event that proves a
+  repository was away, or the App suspended, ends the consents from before
+  it, in whatever order events arrive.
+  `repositories.agreements_void_until` keeps that moment.
+- **S3 and the event-time part of S4, a snapshot at receipt.** The `INSERT`
+  that stores a pull request delivery also stores which consent and which
+  switching on of the reviews were in effect.
+- **S5, sandbox approval ends like consent**: removal, transfer, suspension
+  and uninstall, also when the event is late.
+- **Agent strategy** in `CLAUDE.md`: dependency-aware parallel work, one lead
+  and at most three subagents, approved tasks only.
+
+### Files
+
+- Migration: `0010_authorization_at_receipt.py`
+- New: `models/consent_text_activation.py`,
+  `repositories/consent_activations.py`, `services/consent_activation.py`,
+  `cli/activate_consent_text.py`
+- Changed: `repositories/{consents,reviews,installations,webhook_deliveries}.py`,
+  `services/{consents,installations,pull_requests,webhook_deliveries,webhook_processing}.py`,
+  `github/webhook_events.py`, `api/deps.py`, `core/{consent_text,errors}.py`,
+  `models/{repository,webhook_delivery}.py`
+- Tests: `test_consent_activation.py`, `test_authorization_snapshot.py`,
+  `test_authorization_events.py`; existing tests adapted
+- Docs: `README.md`, `PLAN.md`, `CLAUDE.md`, `.env.example`
+
+### How it works
+
+```text
+ pull request event
+   | INSERT delivery + consent id + switch-on number   (one statement)
+   v
+ waiting, retried, delivered again      a trigger keeps the snapshot fixed
+   v
+ worker asks the gate
+   the SAME consent still counts?            no -> skipped_no_consent
+   on, with the SAME switch-on number?       no -> skipped_reviews_off
+   both                                         -> allowed, for this moment
+```
+
+- Withdrawing and consenting again is a new row with a new id. Off and on
+  again is a new number, counted by a trigger. So a gap always shows.
+- An event of another installation that names a repository, however late,
+  proves that the repository was there. It ends what was agreed before the
+  event was received, and moves nothing.
+- `agreements_void_until` also stops a request that is under way: GitHub's
+  answer from before the event cannot become a consent after it.
+
+### Key concepts
+
+- **Snapshot in one statement.** A single SQL statement sees one committed
+  state of the database. The event and its authorization are stored together
+  or not at all.
+- **Identity instead of time.** "The same consent id" needs no clocks.
+  Comparing times of two computers needs a margin, and a margin is a guess.
+- **Continuity.** Valid then and valid now is not enough. It must be the
+  same authorization, without a break.
+- **Monotonic state.** A value that only grows cannot be rolled back by a
+  wrong setting.
+- **Proof of absence.** "Added" for a repository that is here already means
+  that it was gone.
+
+### Decisions
+
+- **Snapshot at receipt.** Rejected: only times with a five-second margin. It
+  refuses good events and still trusts two clocks. The comparison of times
+  stays as a second check.
+- **A person activates a text.** Rejected: whichever process starts first
+  activates its own version. One wrong setting would retire a text for good.
+- **When in doubt, a consent ends.** Rejected: waiting for the event that
+  settles it, because it may never come. The price: sometimes an owner has
+  to consent again.
+- **Triggers repeat the rules** for the snapshot, the counter and the
+  activations. Code of an older release does not know the new rules.
+
+### Test results
+
+| Check | Result |
+|---|---|
+| Tests | 3,963 passed, 2 skipped |
+| Coverage | 98.91% (gate 80%) |
+| Mutation check | 47 of 47 caught |
+| Real API and worker on the test containers | 26 of 26, 0 outgoing requests |
+| Lint, mypy strict, pre-commit, secret scan | clean |
+| Manual verification | done, all checks passed |
+
+The last full run was stopped once for low memory. Only the missing part was
+run again; the numbers are the sum of the parts.
+
+### Independent review
+
+One reviewer read the code without having written it and changed nothing.
+Nothing critical or high; five medium and five low findings.
+
+| Finding | Severity | Result |
+|---|---|---|
+| A consent request under way survived a transfer away and back | medium | fixed: `agreements_void_until` |
+| An older release still counted old consents after an activation | medium | fixed: activation ends them |
+| Migration down and up put `v1` into force again | medium | fixed: the way down is refused after `v1` |
+| Consents the older code had left open | medium | fixed: the migration ends them |
+| "removed" and "deleted" of the other owner were ignored | medium | fixed |
+| An "unsuspend" alone ended nothing | low | fixed |
+| What a snapshot belongs to could be changed with SQL | low | fixed: the trigger covers it |
+| Losing a race at activation looked like an outage | low | fixed: a table lock |
+| README: "text in force" was missing from the conditions | low | fixed |
+| Two installations' events can deadlock | low | open: PostgreSQL stops one, it is retried |
+
+It also named two missing tests; both exist now. The fixes had no second
+review. They were checked with new tests and with mutations.
+
+### Remaining limitations
+
+- GitHub does not document which events a transfer sends to the former
+  owner. If none is processed, the old consent stays. Step 5.1 starts with a
+  real test transfer.
+- A very late event of an earlier owner can end a consent of the present one.
+- "Received" is the moment CodeSage stores the delivery.
+- Deliveries that waited during migration `0010` are skipped.
+- An older worker ignores the snapshot. Stop API and worker before migrating.
+- Asking the gate before every outside call is built in Phases 5 to 7 (S4).
+- Consent given by somebody who later loses `admin` stays until withdrawn.
+- Skipped runs are kept until the 90-day clean-up of 12.3 (S6).
+
+### Commands (PowerShell, in `backend`)
+
+```powershell
+# Stop the API and the worker first (Ctrl+C).
+uv run poe db-upgrade; uv run poe db-current   # 0010 (head)
+uv run poe consent-text-activate               # shows both versions
+uv run poe installation-check                  # API and worker running
+uv run poe test-up; uv run poe test-cov; uv run poe test-down
+```
+
+### Interview Q&A
+
+**1. Why store what was authorized when an event arrives? Why not check when
+it is processed?**
+Between the two, the owner may withdraw and consent again. The later check
+would say yes to an event the owner had not covered. With the snapshot the
+worker asks for the same consent, not for any consent.
+
+**2. How is the snapshot atomic and immutable?**
+Atomic: two subqueries inside the `INSERT` of the delivery, so one statement
+and one committed state. Immutable: a trigger refuses changing it, the arrival
+time, or what the delivery is about. Retries only read it.
+
+**3. How do you handle events that arrive in the wrong order or never?**
+No event undoes a newer one, and every event is also read as evidence. "It
+was with someone else" ends earlier agreements even if it comes last. Tests
+run the four transfer events in every order and with any of them missing.
+
+### Gotchas
+
+- `granted_at < received_at` is not proof: a consent can carry an earlier
+  time and be committed later.
+- A `BEFORE` trigger runs before the check constraints and hides their error
+  message.
+- `GREATEST` in PostgreSQL ignores NULL.
+- Dropping a table in a downgrade can also drop a decision.
+- `pytest --cov-report=` without `--cov` measures nothing.
+- A test that builds its input from today's state cannot test a snapshot.

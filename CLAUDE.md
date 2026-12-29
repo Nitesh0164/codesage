@@ -186,20 +186,44 @@ backup only with my approval.
    technology used, why, how it works, and how it connects to the rest.
 7. Tell me the next step and its estimated time, then STOP.
 
-## Agent strategy (hybrid)
+## Agent strategy (hybrid, dependency-aware parallel)
+Who:
 - Opus 5.6 exclusively, for the lead and every subagent. Set the model
   explicitly on each agent call.
-- Small and medium tasks: a single agent, no subagents.
-- Security-sensitive tasks (consent, auth, tenant isolation, webhooks,
-  secrets, budget, sandbox): one builder plus one independent reviewer. The
-  reviewer did not write the code and changes nothing.
-- Parallel specialists only when justified: the parts are independent,
-  their files do not overlap, and the plan says why it is worth it.
-- Never more than two active subagents.
-- Only one agent at a time runs database, Redis or mutation tests, and no
-  mutation run happens next to any other test run.
-- All testing and security standards in this file apply to every agent
-  unchanged. The lead checks subagents' work itself before reporting it.
+- At most four active agents in total: one lead and three subagents. Four is
+  a limit, not a target: work without independent parts stays with one agent.
+- The lead owns architecture, shared interfaces, integration and the final
+  verification, and checks subagents' work itself before reporting it.
+
+Before building:
+- The plan (workflow step 1) shows the parallel task breakdown: each task,
+  its owner, the files it owns, what it depends on, and what can run at the
+  same time. Wait for my "ok" on it.
+- Define shared interfaces (types, function signatures, tables, settings)
+  before parallel work starts. Tasks that depend on one wait for it.
+- Tasks in parallel are independent and own different files. A shared file
+  (pyproject.toml, lock files, migrations order, README, NOTES, PLAN) is
+  edited by the lead only.
+
+While building:
+- When an agent finishes, give it the next APPROVED independent task. Never
+  start a task or a phase that is not approved, also not to keep an agent
+  busy.
+- No duplicate work: no second scan of the repository, no second
+  implementation. Give each agent the files, interfaces and facts it needs,
+  and nothing else.
+- Security-sensitive changes (consent, auth, tenant isolation, webhooks,
+  secrets, budget, sandbox) get a focused independent review. The reviewer
+  did not write the code and changes nothing.
+
+Limits:
+- Only one agent at a time runs tests that use the shared test database or
+  Redis. A mutation run happens alone, next to no other test run.
+- Watch free memory before starting agents or heavy test runs. When it is
+  short, run fewer at once; never skip a check because of it.
+- No external optimization tools are installed.
+- All testing, coverage, security and quality standards in this file apply
+  to every agent unchanged.
 
 ## NOTES.md templates (append only)
 ## <date> - Phase X.Y: <step>
