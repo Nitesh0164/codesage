@@ -683,14 +683,41 @@ async def test_an_error_is_an_interruption(
     assert MARK not in str(logs) and "RuntimeError" in str(logs)
 
 
-async def test_everything_together_has_a_time_limit(s: Scene) -> None:
-    s.engine.plans = [HANGS]
-    runs = s.runs(timeout=timedelta(seconds=0.5))
-    assert await runs.execute(await s.finished()) == INTERRUPTED
-    assert s.nothing_is_left()
+async def test_everything_together_has_a_time_limit(live: Scene) -> None:
+    """With connections of its own, as in the worker: the limit may also hit a question
+    to the database, and that ends its connection."""
+    live.engine.plans = [HANGS]
+    runs = live.runs(timeout=timedelta(seconds=0.5))
+    assert await runs.execute(await live.finished()) == INTERRUPTED
+    assert live.nothing_is_left()
+    assert await live.ends() == [(1, "interrupted", None)]
     for bad in (timedelta(0), EXECUTION_TIMEOUT + timedelta(seconds=1)):
         with pytest.raises(ValueError, match="taken for stuck"):
-            s.runs(timeout=bad)
+            live.runs(timeout=bad)
+
+
+async def test_the_time_limit_hits_a_question_to_the_database(
+    live: Scene, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    runs = live.runs(timeout=timedelta(seconds=0.5))
+    asked = 0
+
+    async def slow(run: object) -> bool:
+        nonlocal asked
+        asked += 1
+        if asked == 1:
+            # Before the run is taken. The limit begins after that.
+            return True
+        async with live.s.t.world.factory() as session:
+            await session.execute(text("SELECT pg_sleep(20)"))
+        return True
+
+    monkeypatch.setattr(runs, "_still_allowed", slow)
+    assert await runs.execute(await live.finished()) == INTERRUPTED
+    assert asked == 2
+    # What happened is stored all the same, and the next one can work.
+    assert await live.ends() == [(1, "interrupted", None)]
+    assert live.nothing_is_left()
 
 
 async def test_a_crash_is_found_later(live: Scene) -> None:

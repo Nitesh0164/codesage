@@ -7870,3 +7870,18 @@ GitHub shows both without a tool.
 - the way of a pull request through the whole system, and where it can stop
 - what happens to a repository's code, from the consent to the deletion
 - three things that were wrong, how they were found, and what changed
+
+## 2027-01-02 - After Phase 14: a test that failed once
+
+Built: nothing new. CI on `main` failed once after PR 14, which had been green itself.
+
+- **Why:** the test of the time limit shared one database connection for everything. On a slow
+  machine the limit hit in the middle of a query and ended that connection, and the next step
+  of the test needed it.
+- **Is it a mistake of CodeSage?** No, and that is tested now: with a query that hangs, the run
+  is stored as `interrupted`. Each step there has a connection of its own.
+- **Files:** `tests/test_sandbox_runs.py`, `tests/test_run_processing.py` (had the same weakness)
+- **Decision:** the cause was looked for. *Rejected:* pressing "run again". It would have been
+  green, and would have failed again on another day.
+- **Interview:** a test that fails sometimes is either a bad test or a real race. Only the
+  reason tells which.
