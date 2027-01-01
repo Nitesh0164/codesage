@@ -148,7 +148,7 @@ async def test_the_route_does_not_exist_where_nobody_can_sign_in(
     async with _browser(app, sessions.add()) as browser:
         response = await browser.get(CONSENT_TEXT)
 
-    # Local-only until rate limiting exists (Phase 4.5), like /me.
+    # Local-only until the deployment (Phase 13.4), like /me.
     assert response.status_code == 404
     # The session was not even looked up.
     assert sessions.asked == []
@@ -184,6 +184,7 @@ def test_the_route_module_reaches_for_nothing_but_the_text() -> None:
     # No database, no data layer, no GitHub: it passes on to the services.
     assert imported == [
         "app.api.deps",
+        "app.api.rate_limits",
         "app.api.routes.repos",
         "app.services.consents",
         "app.services.sessions",

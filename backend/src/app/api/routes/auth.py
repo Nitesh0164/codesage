@@ -36,6 +36,11 @@ from app.api.deps import (
     get_session_service,
     get_state_cookie,
 )
+from app.api.rate_limits import (
+    limit_sign_in,
+    limit_sign_in_callback,
+    limit_user,
+)
 from app.auth.state_store import STATE_TTL
 from app.core.config import OAUTH_CALLBACK_PATH
 from app.services.login import GitHubLoginService
@@ -56,7 +61,11 @@ def _redirect(url: str) -> RedirectResponse:
     return RedirectResponse(url, status_code=status.HTTP_302_FOUND, headers=_NO_TRACES)
 
 
-@router.get("/auth/github/login", status_code=status.HTTP_302_FOUND)
+@router.get(
+    "/auth/github/login",
+    status_code=status.HTTP_302_FOUND,
+    dependencies=[Depends(limit_sign_in)],
+)
 async def github_login(
     request: Request,
     service: Annotated[GitHubLoginService, Depends(get_login_service)],
@@ -81,7 +90,11 @@ async def github_login(
     return response
 
 
-@router.get(OAUTH_CALLBACK_PATH, status_code=status.HTTP_302_FOUND)
+@router.get(
+    OAUTH_CALLBACK_PATH,
+    status_code=status.HTTP_302_FOUND,
+    dependencies=[Depends(limit_sign_in_callback)],
+)
 async def github_callback(
     request: Request,
     service: Annotated[GitHubLoginService, Depends(get_login_service)],
@@ -119,7 +132,11 @@ async def github_callback(
     return response
 
 
-@router.post("/auth/logout", status_code=status.HTTP_204_NO_CONTENT)
+@router.post(
+    "/auth/logout",
+    status_code=status.HTTP_204_NO_CONTENT,
+    dependencies=[Depends(limit_user)],
+)
 async def logout(
     request: Request,
     service: Annotated[SessionService, Depends(get_session_service)],

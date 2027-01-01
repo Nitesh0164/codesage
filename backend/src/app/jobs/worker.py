@@ -15,6 +15,7 @@ The access sync works the same way: which user is due is written in
 PostgreSQL, and a dispatcher job queues the due users once a minute.
 """
 
+import asyncio
 import contextlib
 from datetime import timedelta
 from typing import Any
@@ -25,11 +26,22 @@ from arq.worker import Worker, func
 from app.core.config import Settings, get_settings
 from app.core.database import create_engine, create_session_factory
 from app.core.logging import configure_logging
+from app.github.app_auth import build_github_app_auth
+from app.github.comments import GitHubComments
 from app.github.token_cache import InstallationTokenCache
 from app.jobs.access import ACCESS_SYNC, dispatch_access_syncs, sync_user_access
+from app.jobs.budget import (
+    BUDGET_SETTLER,
+    UNSAVED_ANSWERS,
+    clean_up_reservations,
+    keep_storing,
+    store_before_the_end,
+)
 from app.jobs.queue import (
     ACCESS_DISPATCH_JOB_NAME,
     ACCESS_SYNC_JOB_NAME,
+    BUDGET_CLEAN_UP_JOB_NAME,
+    QUOTA_NOTICE_JOB_NAME,
     RECOVERY_JOB_NAME,
     SESSION_PURGE_JOB_NAME,
     WEBHOOK_JOB_NAME,
@@ -37,16 +49,23 @@ from app.jobs.queue import (
     redis_settings_from,
     serialize_job,
 )
+from app.jobs.quota_notice import QUOTA_NOTICE, post_quota_notice
 from app.jobs.sessions import SESSIONS, purge_ended_sessions
 from app.jobs.webhooks import (
     PROCESSOR,
+    RUN_FOLLOW_UP,
     process_github_webhook,
     recover_webhook_deliveries,
 )
 from app.services.access_sync import build_access_sync
+from app.services.budget import UnsavedAnswers
+from app.services.budget_settle import BudgetSettler
 from app.services.consents import ConsentService
 from app.services.installations import InstallationSyncService
 from app.services.pull_requests import PullRequestIntake
+from app.services.quota_notice import QuotaNotice
+from app.services.review_quota import QuotaDefaults
+from app.services.run_follow_up import RunFollowUp
 from app.services.sessions import SessionService
 from app.services.webhook_processing import WebhookProcessor, build_handlers
 
@@ -74,7 +93,16 @@ async def startup(ctx: dict[str, Any]) -> None:
     # registered stops the worker here, before it opens or processes
     # anything. The version is all the pull request intake is given.
     consent_service = ConsentService(text_version=settings.consent_text_version)
-    pull_requests = PullRequestIntake(text_version=consent_service.current_version)
+    quota = QuotaDefaults(
+        reviews_per_day=settings.quota_reviews_per_day,
+        reviews_per_month=settings.quota_reviews_per_month,
+    )
+    pull_requests = PullRequestIntake(
+        text_version=consent_service.current_version, quota=quota
+    )
+    # A missing or invalid private key stops the worker here, like the API.
+    # None if the GitHub App is not configured.
+    github_auth = build_github_app_auth(settings, ctx["redis"])
     engine = create_engine(settings)
     ctx["db_engine"] = engine
     session_factory = create_session_factory(engine)
@@ -82,15 +110,41 @@ async def startup(ctx: dict[str, Any]) -> None:
     ctx[PROCESSOR] = WebhookProcessor(
         session_factory, build_handlers(sync, pull_requests)
     )
+    ctx[RUN_FOLLOW_UP] = RunFollowUp(session_factory)
+    ctx[QUOTA_NOTICE] = (
+        None
+        if github_auth is None
+        else QuotaNotice(
+            session_factory,
+            auth=github_auth,
+            comments=GitHubComments(),
+            defaults=quota,
+            text_version=consent_service.current_version,
+        )
+    )
     ctx[SESSIONS] = SessionService(
         session_factory, idle=timedelta(hours=settings.session_idle_hours)
     )
+    # Closing needs no price and no limit: both are in the reservation.
+    # The gate of 4.3 has to get the same ``unsaved``.
+    unsaved = UnsavedAnswers()
+    ctx[UNSAVED_ANSWERS] = unsaved
+    settler = BudgetSettler(session_factory, unsaved=unsaved)
+    ctx[BUDGET_SETTLER] = settler
+    ctx["keep_storing"] = asyncio.create_task(keep_storing(settler))
     # None unless sign-in is configured (client id, client secret and an
     # encryption key). Without it there are no stored tokens to sync with.
     ctx[ACCESS_SYNC] = build_access_sync(settings, session_factory)
 
 
 async def shutdown(ctx: dict[str, Any]) -> None:
+    storing: asyncio.Task[None] | None = ctx.get("keep_storing")
+    if storing is not None:
+        storing.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await storing
+        # arq has cancelled and awaited the running jobs before this.
+        await store_before_the_end(ctx[BUDGET_SETTLER], ctx[UNSAVED_ANSWERS])
     engine = ctx.get("db_engine")
     if engine is not None:
         await engine.dispose()
@@ -116,6 +170,14 @@ def build_worker(settings: Settings, *, burst: bool = False) -> Worker:
                 max_tries=MAX_TRIES,
                 keep_result=0,
             ),
+            func(
+                post_quota_notice,
+                name=QUOTA_NOTICE_JOB_NAME,
+                # Two calls to GitHub of at most 10 seconds each.
+                timeout=JOB_TIMEOUT_SECONDS,
+                max_tries=MAX_TRIES,
+                keep_result=0,
+            ),
         ],
         cron_jobs=[
             cron(
@@ -135,6 +197,17 @@ def build_worker(settings: Settings, *, burst: bool = False) -> Worker:
                 # Every minute at second 30 (half a minute apart from the
                 # delivery sweep), and once when the worker starts.
                 second=30,
+                run_at_startup=True,
+                timeout=JOB_TIMEOUT_SECONDS,
+                max_tries=MAX_TRIES,
+                keep_result=0,
+            ),
+            cron(
+                clean_up_reservations,
+                name=BUDGET_CLEAN_UP_JOB_NAME,
+                # Every minute at second 45, and once when the worker starts:
+                # what a crash left open is found right after the restart.
+                second=45,
                 run_at_startup=True,
                 timeout=JOB_TIMEOUT_SECONDS,
                 max_tries=MAX_TRIES,

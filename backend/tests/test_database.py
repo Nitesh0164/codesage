@@ -268,3 +268,15 @@ async def test_ready_wires_the_real_dependencies_to_the_test_database(
         "status": "ready",
         "checks": {"postgres": "ok", "redis": "ok"},
     }
+
+
+async def test_a_forgotten_transaction_is_ended_by_the_database(
+    db_engine: AsyncEngine,
+) -> None:
+    # A stuck process must not hold a budget row for as long as it lives.
+    async with db_engine.connect() as connection:
+        shown = await connection.execute(
+            text("SHOW idle_in_transaction_session_timeout")
+        )
+
+    assert shown.scalar_one() == "1min"

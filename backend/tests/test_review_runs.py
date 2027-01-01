@@ -52,6 +52,7 @@ from app.services.synthetic import (
 from support.access import MAX_AGE
 from support.accounts import SessionFactory
 from support.authz import NO_SUCH_ID, TwoTenants, two_tenants
+from support.budget import BUDGET_GUARDS, BUDGET_TABLES
 from support.consent import put_text_into_force
 from support.database import (
     APP_TABLES,
@@ -81,6 +82,7 @@ REQUEST = RequestRecord(
 
 SOURCE_DIR = Path(__file__).resolve().parents[1] / "src" / "app"
 RUNS = "repositories/review_runs.py"
+RUN_INTAKE = "repositories/review_intake.py"
 REVIEWS = "repositories/reviews.py"
 
 
@@ -627,11 +629,18 @@ def _insert(**overrides: str) -> str:
     return f"INSERT INTO review_runs ({columns}) VALUES ({written})"  # noqa: S608
 
 
+_AUTHORIZED = {
+    "authorized_consent_id": "1",
+    "authorized_switch_on_number": "1",
+}
+
+
 @pytest.mark.parametrize(
     ("change", "refused_by"),
     [
-        ({"status": "'allowed'"}, "ck_review_runs_status_known"),
-        ({"status": "''"}, "ck_review_runs_status_known"),
+        ({"status": "'allowed'", **_AUTHORIZED}, "ck_review_runs_status_known"),
+        ({"status": "''", **_AUTHORIZED}, "ck_review_runs_status_known"),
+        ({"status": "'queued'"}, "ck_review_runs_a_review_was_authorized"),
         ({"pull_request_number": "0"}, "ck_review_runs_pull_request_number_positive"),
         ({"pull_request_number": "-1"}, "ck_review_runs_pull_request_number_positive"),
         ({"repository_id": "0"}, "fk_review_runs_repository_id_repositories"),
@@ -650,7 +659,7 @@ def _insert(**overrides: str) -> str:
             )
         ],
     ],
-    ids=lambda value: "=".join(*value.items()) if isinstance(value, dict) else "",
+    ids=lambda value: "=".join([*value.items()][0]) if isinstance(value, dict) else "",
 )
 async def test_the_database_refuses_a_run_that_makes_no_sense(
     t: TwoTenants, change: dict[str, str], refused_by: str
@@ -1064,20 +1073,25 @@ def test_a_run_holds_nothing_from_the_repository() -> None:
         "status",
         "event_received_at",
         "created_at",
+        "authorized_consent_id",
+        "authorized_switch_on_number",
+        "notice_claimed_at",
     ]
-    assert not [name for name, column in columns.items() if column.nullable]
-    assert {status.value for status in ReviewRunStatus} == {
-        "skipped_no_consent",
-        "skipped_reviews_off",
-    }
+    assert [name for name, column in columns.items() if column.nullable] == [
+        "authorized_consent_id",
+        "authorized_switch_on_number",
+        "notice_claimed_at",
+    ]
 
 
-def test_runs_are_read_and_written_in_one_module() -> None:
-    # The model, its export and ONE data-access module. Whoever builds a
-    # query of its own could forget whose runs they are.
+def test_runs_are_read_and_written_in_two_modules() -> None:
+    # The model, its export and TWO data-access modules: the runs a user or a
+    # job asks for, and accepting one (the next test). Whoever builds a query
+    # of its own could forget whose runs they are.
     assert _modules_matching(r"\bReviewRun\b") == [
         "models/__init__.py",
         "models/review_run.py",
+        RUN_INTAKE,
         RUNS,
     ]
     # The one read without a grant is the manual check's: it looks at what
@@ -1089,6 +1103,16 @@ def test_runs_are_read_and_written_in_one_module() -> None:
     inside = _function(RUNS, "list_installation_runs")
     assert "ctx: SystemContext" in inside and "_require(ctx)" in inside
     assert "ReviewRun.installation_id == installation.id" in inside
+    # The budget's question. It gets a yes or a no, never a run.
+    assert _modules_matching(r"\bis_run_of\b") == [RUNS, "services/budget_reserve.py"]
+    asked = _function(RUNS, "is_run_of")
+    assert "-> bool" in asked and "_require(ctx)" in asked
+    assert "ReviewRun.installation_id == Repository.installation_id" in asked
+    # The question before every outside call: also a yes or a no.
+    asked = _function(RUNS, "may_process_run")
+    assert "-> bool" in asked and "_require(ctx)" in asked
+    assert "Repository.installation_id == run.installation_id" in asked
+    assert "reviews_allowed(current_version, event=event)" in asked
     # Nor does anybody else name the table, in SQL written by hand or in a
     # lookup. (Importing the module is no string, so it does not count.)
     assert [
@@ -1101,6 +1125,41 @@ def test_runs_are_read_and_written_in_one_module() -> None:
     source = _source(RUNS)
     for word in ("update(", "delete(", "do_update"):
         assert word not in source.replace("on_conflict_do_nothing", ""), word
+
+
+def test_accepting_a_run_is_for_the_system_and_changes_only_the_claim() -> None:
+    tree = ast.parse(_source(RUN_INTAKE))
+
+    assert [
+        (type(node).__name__, getattr(node, "name", None))
+        for node in tree.body
+        if _names_the_runs(node)
+    ] == [
+        ("AsyncFunctionDef", "run_of_delivery"),
+        ("AsyncFunctionDef", "count_reviews"),
+        ("AsyncFunctionDef", "add_run"),
+        ("AsyncFunctionDef", "notice_target"),
+        ("AsyncFunctionDef", "claim_notice"),
+    ]
+    # No grant anywhere: nothing a user asks for goes through here. And only
+    # the three services of the quota know the module.
+    source = _source(RUN_INTAKE)
+    assert "RepoGrant" not in source and "require_grant" not in source
+    assert _modules_matching(r"app\.repositories\.review_intake\b") == [
+        "services/quota_notice.py",
+        "services/review_quota.py",
+        "services/run_follow_up.py",
+    ]
+    # One change, of one column of one run. Nothing is deleted.
+    assert source.count("update(ReviewRun)") == source.count("update(") == 1
+    claim = _function(RUN_INTAKE, "claim_notice")
+    assert ".values(notice_claimed_at=now)" in claim
+    assert "ReviewRun.id == target.run_id" in claim
+    assert "delete(" not in source
+    # After a transfer the comment is not posted in the new owner's name.
+    place = _function(RUN_INTAKE, "notice_target")
+    assert "Repository.installation_id == run.installation_id" in place
+    assert "reviews_allowed(current_version, event=event)" in place
 
 
 def test_no_other_function_of_the_module_touches_the_runs() -> None:
@@ -1116,6 +1175,8 @@ def test_no_other_function_of_the_module_touches_the_runs() -> None:
         ("AsyncFunctionDef", "record_skipped_run"),
         ("AsyncFunctionDef", "list_runs"),
         ("AsyncFunctionDef", "list_installation_runs"),
+        ("AsyncFunctionDef", "is_run_of"),
+        ("AsyncFunctionDef", "may_process_run"),
     ]
     # Under its own name only: no "import ReviewRun as ...", no second way
     # to the model.
@@ -1126,7 +1187,12 @@ def test_no_other_function_of_the_module_touches_the_runs() -> None:
         for alias in node.names
         if "review" in alias.name.lower() or alias.name in {"*", "models", "app"}
     ]
-    assert imported == [("ReviewRun", None), ("ReviewRunStatus", None)]
+    assert imported == [
+        ("ReviewRun", None),
+        ("ReviewRunStatus", None),
+        # The gate, for ``may_process_run``. Not a way to the model.
+        ("reviews_allowed", None),
+    ]
 
 
 @pytest.mark.parametrize(
@@ -1213,7 +1279,11 @@ async def test_ninth_migration_adds_and_removes_only_the_table_of_runs(
     again = await look()
 
     assert after[0] == {"alembic_version", *APP_TABLES}
-    assert before[0] == after[0] - {"review_runs", "consent_text_activations"}
+    assert before[0] == after[0] - {
+        "review_runs",
+        "consent_text_activations",
+        *BUDGET_TABLES,
+    }
     # Nothing else is touched, on the way down or on the way up. (What 0010
     # adds is the subject of test_consent_activation.py.)
     later = (
@@ -1223,6 +1293,14 @@ async def test_ninth_migration_adds_and_removes_only_the_table_of_runs(
         "switch_on",
         "receipt_is_fixed",
         "agreements_void_until",
+        # 0013: test_usage_ledger.py.
+        "notice_claimed_at",
+        "status_known",
+        "a_review_was_authorized",
+        "origin_is_fixed",
+        # 0011 and 0012: test_budget_*.py, test_model_prices.py, test_app_settings.py.
+        *BUDGET_TABLES,
+        *BUDGET_GUARDS,
     )
     assert before[1] == [
         row
@@ -1251,10 +1329,20 @@ async def test_ninth_migration_adds_and_removes_only_the_table_of_runs(
         ("installation_id", "installations"): {"ondelete": "CASCADE"},
     }
     assert [constraint["column_names"] for constraint in unique] == [["delivery_id"]]
-    assert [index["column_names"] for index in indexes if not index["unique"]] == [
-        ["repository_id", "installation_id", "id"]
-    ]
+    # What a user asks for, and (0013) what the quota counts. By name: the order
+    # in which the database lists them means nothing.
+    assert {
+        index["name"]: index["column_names"] for index in indexes if not index["unique"]
+    } == {
+        "ix_review_runs_repository_id_installation_id_id": [
+            "repository_id",
+            "installation_id",
+            "id",
+        ],
+        "ix_review_runs_installation_id_created_at": ["installation_id", "created_at"],
+    }
     assert {check["name"] for check in checks} == {
+        "ck_review_runs_a_review_was_authorized",
         "ck_review_runs_status_known",
         "ck_review_runs_pull_request_number_positive",
     }

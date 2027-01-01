@@ -1,0 +1,125 @@
+"""Queries for ``usage_ledger``, and the tokens a review run has used.
+
+The tokens are not in the ledger. They are in the reservations, which exist
+before a call and not only after it: a call that is under way has to count.
+
+Nothing here commits.
+"""
+
+from dataclasses import dataclass
+
+from sqlalchemy import case, func, literal, select
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from app.core.config import ReasoningEffort
+from app.models import (
+    BudgetReservation,
+    LlmOutcome,
+    LlmTask,
+    ReservationStatus,
+    UsageEntry,
+)
+from app.models.usage_ledger import LlmProvider
+from app.repositories.context import SystemContext
+
+_COST_NOTHING = (ReservationStatus.RELEASED, ReservationStatus.NOT_CHARGED)
+
+
+@dataclass(frozen=True)
+class RunTokens:
+    input_tokens: int
+    output_tokens: int
+
+
+async def lock_run_tokens(
+    session: AsyncSession, ctx: SystemContext, review_run_id: int
+) -> None:
+    """Wait until nobody else is counting the tokens of this run.
+
+    Held until the caller's transaction ends. An advisory lock and not the row
+    of the run: the reservation is made in another transaction, and whoever
+    changes the run must not be able to block that one.
+    """
+    _require(ctx)
+    key = func.hashtextextended(f"codesage:run_tokens:{review_run_id}", 0)
+    await session.execute(select(func.pg_advisory_xact_lock(key)))
+
+
+async def tokens_of_run(
+    session: AsyncSession, ctx: SystemContext, review_run_id: int
+) -> RunTokens:
+    """What the real calls of a run used, or can still have used.
+
+    Known usage counts as it is. A call that is under way, or of which nobody
+    knows what it used, counts with everything that was reserved for it.
+    """
+    _require(ctx)
+    settled = BudgetReservation.status == ReservationStatus.SETTLED
+    found = await session.execute(
+        select(
+            func.coalesce(
+                func.sum(
+                    case(
+                        (settled, BudgetReservation.used_input_tokens),
+                        else_=BudgetReservation.input_tokens,
+                    )
+                ),
+                literal(0),
+            ),
+            func.coalesce(
+                func.sum(
+                    case(
+                        (settled, BudgetReservation.used_output_tokens),
+                        else_=BudgetReservation.max_output_tokens,
+                    )
+                ),
+                literal(0),
+            ),
+        ).where(
+            BudgetReservation.review_run_id == review_run_id,
+            BudgetReservation.status.not_in(_COST_NOTHING),
+        )
+    )
+    used_input, used_output = found.one()
+    return RunTokens(int(used_input), int(used_output))
+
+
+async def add_entry(
+    session: AsyncSession,
+    ctx: SystemContext,
+    *,
+    reservation_id: int | None,
+    repository_id: int,
+    review_run_id: int,
+    provider: LlmProvider,
+    model: str,
+    task: LlmTask,
+    reasoning_effort: ReasoningEffort,
+    outcome: LlmOutcome,
+    http_status: int | None,
+    duration_ms: int,
+) -> None:
+    """One call, after it is over. A second row for the same reservation is
+    refused by the database."""
+    _require(ctx)
+    session.add(
+        UsageEntry(
+            reservation_id=reservation_id,
+            repository_id=repository_id,
+            review_run_id=review_run_id,
+            provider=provider,
+            model=model,
+            task=task,
+            reasoning_effort=reasoning_effort,
+            outcome=outcome,
+            http_status=http_status,
+            duration_ms=duration_ms,
+        )
+    )
+    await session.flush()
+
+
+def _require(ctx: object) -> None:
+    # `type(...) is`: no subclass may pass for the system.
+    if type(ctx) is not SystemContext:
+        raise TypeError("a SystemContext is required")

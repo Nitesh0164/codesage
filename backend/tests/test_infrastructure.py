@@ -203,6 +203,7 @@ def test_entry_point_starts_uvicorn_without_access_log(
     assert (call["host"], call["port"]) == ("127.0.0.1", 8100)
     # The two settings that keep query strings out of the output.
     assert call["access_log"] is False
+    assert call["proxy_headers"] is False
     assert call["log_config"] is None
     # Auto-reload is a local convenience only.
     assert call["reload"] is False

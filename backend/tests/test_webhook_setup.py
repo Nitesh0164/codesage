@@ -23,6 +23,8 @@ from app.jobs import worker as worker_module
 from app.jobs.queue import (
     ACCESS_DISPATCH_JOB_NAME,
     ACCESS_SYNC_JOB_NAME,
+    BUDGET_CLEAN_UP_JOB_NAME,
+    QUOTA_NOTICE_JOB_NAME,
     RECOVERY_JOB_NAME,
     SESSION_PURGE_JOB_NAME,
     WEBHOOK_JOB_NAME,
@@ -33,6 +35,7 @@ from app.jobs.queue import (
 from app.jobs.worker import MAX_PARALLEL_JOBS, build_worker
 from app.services.installations import InstallationSyncService
 from app.services.pull_requests import PullRequestIntake
+from app.services.review_quota import QuotaDefaults
 from app.services.webhook_processing import build_handlers
 from support.webhooks import WEBHOOK_SECRET
 
@@ -94,10 +97,15 @@ async def test_worker_is_built_from_the_settings(
     assert list(worker.functions) == [
         WEBHOOK_JOB_NAME,
         ACCESS_SYNC_JOB_NAME,
+        QUOTA_NOTICE_JOB_NAME,
         RECOVERY_JOB_NAME,
         ACCESS_DISPATCH_JOB_NAME,
+        BUDGET_CLEAN_UP_JOB_NAME,
         SESSION_PURGE_JOB_NAME,
     ]
+    notice = worker.functions[QUOTA_NOTICE_JOB_NAME]
+    # A comment is never tried twice: the first may have been posted.
+    assert (notice.max_tries, notice.timeout_s, notice.keep_result_s) == (1, 60, 0)
     function = worker.functions[WEBHOOK_JOB_NAME]
     # Results are never kept, and a job cannot run forever.
     assert function.keep_result_s == 0
@@ -150,10 +158,17 @@ def test_worker_sweeps_at_startup_and_then_every_minute(
 ) -> None:
     worker = build_worker(make_settings(), burst=True)
 
-    sweep, dispatch, purge = worker.cron_jobs
+    sweep, dispatch, clean_up, purge = worker.cron_jobs
     assert sweep.name == RECOVERY_JOB_NAME
     assert dispatch.name == ACCESS_DISPATCH_JOB_NAME
     assert purge.name == SESSION_PURGE_JOB_NAME
+    # What a crashed worker left open is found right after the restart.
+    assert clean_up.name == BUDGET_CLEAN_UP_JOB_NAME
+    assert clean_up.run_at_startup is True
+    assert clean_up.second == 45
+    assert (clean_up.minute, clean_up.hour, clean_up.day) == (None,) * 3
+    assert clean_up.unique is True
+    assert clean_up.max_tries == 1
     # Without the run at startup, deliveries left behind by a crash would
     # wait up to a minute after every restart.
     assert sweep.run_at_startup is True
@@ -168,7 +183,7 @@ def test_worker_sweeps_at_startup_and_then_every_minute(
 def test_every_event_the_api_records_has_a_handler_and_no_other_does() -> None:
     handlers = build_handlers(
         InstallationSyncService(InstallationTokenCache(None)),  # type: ignore[arg-type]
-        PullRequestIntake(text_version="v1"),
+        PullRequestIntake(text_version="v1", quota=QuotaDefaults(10, 30)),
     )
 
     assert set(handlers) == HANDLED_EVENTS
@@ -503,7 +518,10 @@ def test_webhook_code_never_logs_payload_or_body_values() -> None:
         "services/webhook_deliveries.py",
         "services/webhook_processing.py",
         "repositories/webhook_deliveries.py",
+        "services/pull_requests.py",
+        "services/quota_notice.py",
         "jobs/webhooks.py",
+        "jobs/quota_notice.py",
         "cli/deliveries.py",
         "api/routes/webhooks.py",
         "api/body.py",
@@ -546,6 +564,8 @@ def test_jobs_decide_nothing_and_let_no_exception_out() -> None:
 
     assert {job.name for job in jobs} == {
         "process_github_webhook",
+        # No job: what is queued after the delivery is committed.
+        "_follow_up",
         "recover_webhook_deliveries",
     }
     for job in jobs:
@@ -565,7 +585,10 @@ def test_processing_code_never_logs_an_exception_message() -> None:
     for relative in (
         "services/webhooks.py",
         "services/webhook_processing.py",
+        "services/pull_requests.py",
+        "services/quota_notice.py",
         "jobs/webhooks.py",
+        "jobs/quota_notice.py",
     ):
         source = (SOURCE_DIR / relative).read_text(encoding="utf-8")
         assert "str(exc)" not in source, relative

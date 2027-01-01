@@ -618,7 +618,7 @@ async def test_the_routes_do_not_exist_where_nobody_can_sign_in(
             await browser.delete(url),
         ]
 
-    # Local-only until rate limiting exists (Phase 4.5): each change asks
+    # Local-only until the deployment (Phase 13.4): each change asks
     # GitHub, which nobody should be able to trigger at will from outside.
     assert [r.status_code for r in answers] == [404, 404, 404]
     assert api.sessions.asked == []

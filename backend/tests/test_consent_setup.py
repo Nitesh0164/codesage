@@ -19,6 +19,7 @@ from app.api.routes import consent as consent_routes
 from app.models import Base, RepoConsent, Repository
 from app.models.audit_log import ACTION_PATTERN
 from app.repositories import consents
+from support.budget import BUDGET_TABLES
 from support.database import (
     APP_TABLES,
     downgrade_test_database,
@@ -151,6 +152,7 @@ async def test_sixth_migration_adds_and_removes_only_the_consent_table(
         tables, triggers, functions = await look()
         # Without what this migration and the later ones add.
         later = {"repo_consents", "review_runs", "consent_text_activations"}
+        later |= BUDGET_TABLES
         assert tables == {"alembic_version", *APP_TABLES} - later
         # Nothing is left behind: its trigger and function are gone too.
         assert triggers == ["audit_log_append_only"]
@@ -161,23 +163,40 @@ async def test_sixth_migration_adds_and_removes_only_the_consent_table(
     tables, triggers, functions = await look()
     assert tables == {"alembic_version", *APP_TABLES}
     assert triggers == [
+        "app_settings_guard",
         "audit_log_append_only",
+        "budget_periods_books_balance",
+        "budget_periods_guard",
+        "budget_reservations_books_balance",
+        "budget_reservations_charge",
+        "budget_reservations_guard",
+        "budget_reservations_overrun",
         "consent_text_activations_forward_only",
+        "model_prices_append_only",
         "repo_consents_need_current_text",
         "repo_consents_record_only",
         "repo_consents_revocation_disables_reviews",
         "repositories_count_switch_on",
         "repositories_reviews_need_consent",
+        "review_runs_origin_is_fixed",
         "webhook_deliveries_receipt_is_fixed",
     ]
     assert functions == [
+        "app_settings_guard",
         "audit_log_refuse_change",
+        "budget_books_balance",
+        "budget_periods_guard",
+        "budget_reservations_charge",
+        "budget_reservations_guard",
+        "budget_reservations_overrun",
         "consent_text_activations_forward_only",
+        "model_prices_append_only",
         "repo_consents_keep_record",
         "repo_consents_need_current_text",
         "repo_consents_revocation_disables_reviews",
         "repositories_count_switch_on",
         "repositories_reviews_need_consent",
+        "review_runs_origin_is_fixed",
         "webhook_deliveries_receipt_is_fixed",
     ]
     async with db_engine.connect() as connection:
@@ -272,6 +291,7 @@ async def test_seventh_migration_changes_only_the_list_of_reasons(
         - {
             "review_runs",
             "consent_text_activations",
+            *BUDGET_TABLES,
         }
     )
     assert before[2] == after[2]

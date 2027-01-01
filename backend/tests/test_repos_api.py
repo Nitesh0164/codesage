@@ -299,7 +299,7 @@ async def test_the_routes_do_not_exist_where_nobody_can_sign_in(
     async with api.browser(t.alice) as browser:
         answers = [await browser.get(REPOS), await browser.get(f"{REPOS}/{t.repo_a}")]
 
-    # Local-only until rate limiting exists (Phase 4.5), like /me.
+    # Local-only until the deployment (Phase 13.4), like /me.
     assert [r.status_code for r in answers] == [404, 404]
     # The session was not even looked up.
     assert api.sessions.asked == []

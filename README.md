@@ -100,7 +100,8 @@ different repository or permission scopes never share a cache entry.
    Give it a unique name and any homepage URL, leave the callback URL empty
    for now (sign-in adds one, see below),
    untick **Webhook: Active**, set **Repository permissions: Metadata:
-   Read-only** and nothing else, and choose **Only on this account**.
+   Read-only** and **Pull requests: Read and write** (for the comment when a
+   quota is used up) and nothing else, and choose **Only on this account**.
 2. On the App's page, note the **Client ID**, then **Generate a private
    key**. Move the downloaded `.pem` file to a folder outside this
    repository that only your user can read. CodeSage refuses a key file
@@ -163,8 +164,9 @@ Limits for now:
 - **Local only.** The sign-in routes, `/api/v1/me` and `/auth/logout`
   answer 404 in production and for any `APP_BASE_URL` that is not this
   machine. They are open to anyone who can reach them and each sign-in
-  writes to Redis and PostgreSQL, so rate limiting must exist before they
-  are exposed.
+  writes to Redis and PostgreSQL, so they stay local until
+  the deployment names the proxy whose client addresses can be trusted
+  (see "Rate limits").
 - The stored GitHub tokens are used and renewed by the access sync
   (see "Repository access" below), never by a route.
 - One sign-in at a time per browser: starting a second one replaces the
@@ -374,8 +376,8 @@ sync's request budget gets no access.
 ### Repositories and administrators (development)
 
 Two groups of routes read what the access sync stored. Like `/api/v1/me`
-they exist only where sign-in is allowed (this machine), until rate
-limiting is built.
+they exist only where sign-in is allowed (this machine).
+
 
 | Route | For | Answer |
 |-------|-----|--------|
@@ -457,10 +459,10 @@ Consent alone switches nothing on. The switch alone is worth nothing.
 | The texts | `backend/src/app/core/consent_text.py` | Every version that was ever shown, in code. A test compares each one with a copy in `backend/tests/golden/`: a text that was shown is never edited, a change is a new version. |
 | The setting | `CONSENT_TEXT_VERSION` (default `v1`) | Which text is shown, and the only one whose acceptance counts. CodeSage does not start with a version it has no text for. |
 | The text route | `GET /api/v1/consent-text` | The current text as `{version, title, body}`, for signed-in users (this machine only, like `/api/v1/me`). |
-| The consent routes | `GET`, `POST`, `DELETE /api/v1/repos/{repo_id}/consent` | Read a repository's consent, give it, withdraw it (see below). This machine only, until rate limiting exists. |
+| The consent routes | `GET`, `POST`, `DELETE /api/v1/repos/{repo_id}/consent` | Read a repository's consent, give it, withdraw it (see below). This machine only, like sign-in. |
 | The live check | `backend/src/app/services/admin_check.py` | Asks GitHub, with the user's own token, whether they administer the repository right now. |
 | The request limit | `CONSENT_CHECK_MAX_REQUESTS` (default `10`) | The most requests one such check may send to GitHub. |
-| The reviews route | `PUT /api/v1/repos/{repo_id}/reviews` | Switches a repository's reviews on or off (see "The reviews switch" below). This machine only, until rate limiting exists. |
+| The reviews route | `PUT /api/v1/repos/{repo_id}/reviews` | Switches a repository's reviews on or off (see "The reviews switch" below). This machine only, like sign-in. |
 | The gate | `reviews_allowed` in `backend/src/app/repositories/reviews.py` | The one condition "switch on AND a consent that counts for the current text". Every answer that shows `reviews_enabled`, and later every job, asks it. |
 | The records | table `repo_consents` | One row per consent: repository, installation, who (our user id and GitHub's), text version, when; and when, why and by whom it ended. |
 
@@ -666,8 +668,7 @@ Limits to know:
   sight of the repository until their next sync.
 - "Ended after GitHub was asked" compares times written by the API and by
   the worker: their clocks have to agree to well within a second.
-- The consent routes exist on this machine only until rate limiting is
-  built (Phase 4.5): each change makes CodeSage send requests to GitHub.
+- The consent routes exist on this machine only, like sign-in.
 - After a suspension is lifted, reviews stay off for every repository of
   the installation until an administrator consents again and switches
   them on again, repository by repository.
@@ -689,6 +690,132 @@ Limits to know:
   they have to give it again.
 - `TRUNCATE` and dropping the table are not covered by the trigger; the
   application's database user owns the table.
+
+### Money limits (development)
+
+CodeSage makes no OpenAI call yet. `app/llm/client.py` is the only door to a
+model: it asks for both switches and the consent, measures the input, reserves
+the money, sends once and settles. Today it gives simulated answers only, and
+no job calls it before Phase 6. These are the tables that have to agree first.
+
+| Table | Holds |
+|---|---|
+| `model_prices` | what a model costs per million tokens, from when on; append-only |
+| `budget_periods` | limit, spent and reserved: per UTC day and month for everybody, per UTC month for each GitHub account |
+| `budget_reservations` | the money set aside for one call, with the exact price row it was calculated with |
+| `account_quotas` | reviews per day and month for an account (enforced from Phase 4.5 on) |
+| `app_settings` | one row of switches: AI (off), sandbox (off), sign-ups (on), emergency stop |
+
+**Amounts are exact.** `Decimal` in Python, `NUMERIC` in PostgreSQL, never a
+float. Costs are rounded up and limits down.
+
+**No price, no call.** No code and no migration contains a price. A person
+reads it on OpenAI's page and enters it:
+
+```powershell
+uv run poe model-price                # the price in force, and the most a call can cost
+uv run poe model-price add --help     # enter one; without --yes nothing is written
+```
+
+A price is never changed, only followed by a newer one. The worst case uses
+the most expensive kind of input, because writing to OpenAI's cache can cost
+more than plain input.
+
+**Three limits that are easy to mix up** (GPT-6 Luna, OpenAI's pages on
+2026-12-29):
+
+| Limit | Tokens | Whose |
+|---|---|---|
+| What the model can take | 922,000 in, 128,000 out | OpenAI |
+| Up to where the entered price holds | 272,000 in; above it OpenAI charges more for the whole request | the price row, `--max-input-tokens` |
+| What CodeSage sends at most per call | 12,000 in, 2,000 out | `LLM_MAX_INPUT_TOKENS_PER_CALL`, `LLM_MAX_OUTPUT_TOKENS_PER_CALL` |
+
+"One call costs at most" uses the last line. A review is several calls;
+`LLM_MAX_*_TOKENS_PER_RUN` limits all of them together.
+
+**What happened to a reservation can always be told:**
+
+```text
+reserved ----> released          never sent, costs nothing
+    |
+    v
+dispatched --> settled           sent, cost known
+    |
+    +--------> settled_unknown   sent, cost unknown: charged in full
+    |
+    +--------> not_charged       proof that nothing ever left: costs nothing
+```
+
+`dispatched` is saved before the request leaves, and only one caller ever gets
+the answer "go". After a crash a row that is still `reserved` was never sent,
+and a `dispatched` one may have cost money. It can never be released.
+
+**An error is no proof.** OpenAI does not say that a failed request is free. So
+every HTTP error, timeout and lost connection is charged in full. Only two
+errors prove that nothing left: the server's name could not be resolved, or
+the server refused the connection. The HTTP library has to report them; the
+same error from a database that is down proves nothing.
+
+**A call that used more than was reserved**, in money or in tokens, is recorded
+with its real cost, and the emergency stop goes on in the same transaction: the
+worst case was wrong, so no other call is safe until a person has looked.
+
+**Nothing stays open.** Every minute the worker closes what nobody closed:
+never sent after 10 minutes, released; sent, after 5 more minutes, charged in
+full. An answer that comes later changes no amount. If it did cost more than is
+on record, the emergency stop goes on.
+
+**An answer is not forgotten when the database fails.** It stays in the memory of
+the worker, which sends nothing new until the next clean-up has stored it.
+
+**The books have to balance.** When a transaction commits, PostgreSQL compares
+each budget it touched with the sum of its reservations and rolls back if
+they differ. `reserved` can never grow above the limit. The limit of a running
+period can be lowered by hand, never raised.
+
+**Emergency stop.** `UPDATE app_settings SET ai_emergency_stop = true` is
+enough. From its commit on, PostgreSQL itself refuses every new reservation and
+every dispatch, whatever `ai_enabled` says. A request dispatched before that
+may still be on its way, and can be settled.
+
+### Rate limits (development)
+
+Per minute and caller, counted in Redis in a sliding window
+(`backend/src/app/api/rate_limits.py`):
+
+| Requests | Limit | Counted per | Redis down |
+|---|---|---|---|
+| start of a sign-in / callback | 10 / 20 | address | 503 |
+| reading | 240 | user | goes on |
+| changing something | 30 | user | goes on |
+| administration | 120 | user | goes on |
+| without a session | 120 | address | goes on |
+| webhooks | 3000 | address | goes on |
+| `/health`, `/ready` | none | | |
+
+- Above the limit: 429 with `Retry-After`, and the same body whatever was asked
+  for. Every route needs a limit or a place on the exempt list; a test walks all
+  of them.
+- Withdrawing consent and signing out never depend on Redis.
+- Redis holds no user id and no address, only an HMAC of them.
+- Only the address of the connection counts. `X-Forwarded-For` is ignored
+  everywhere, so nobody can choose their own.
+
+### Review quota (development)
+
+Every GitHub account has a number of reviews per UTC day and month:
+`QUOTA_REVIEWS_PER_DAY` (10) and `QUOTA_REVIEWS_PER_MONTH` (30), unless
+`account_quotas` says something else for it. There is no "unlimited".
+
+- Counting and accepting happen in one transaction, one event of an account
+  after the other. Fifty events at once cannot get more than what is left.
+- What counts is every accepted review, however it ended. Installing the App
+  again starts nothing at zero.
+- A blocked pull request gets one polite comment per UTC day at most. It is
+  claimed in the database before it is posted and never tried again: rather
+  none than two. Before it, consent is asked for once more.
+- The comment needs the App permission "Pull requests: Read and write",
+  accepted by the installation. Without it nothing is posted.
 
 ### GitHub webhooks (development)
 
@@ -733,8 +860,9 @@ uv run poe worker          # terminal 2: runs the queued job; Ctrl+C to stop
 #### Pull request events
 
 No pull request is reviewed yet. The worker only decides whether an event
-MAY be reviewed, and records the ones that may not. It asks nobody: no
-request to GitHub, none to OpenAI, no diff, no comment.
+MAY be reviewed, and records the answer. Deciding asks nobody: no request to
+GitHub, none to OpenAI, no diff. Afterwards at most one comment is posted, if
+the account has no reviews left (see "Review quota").
 
 | Event | Result of the delivery | Row in `review_runs` |
 |---|---|---|
@@ -743,7 +871,8 @@ request to GitHub, none to OpenAI, no diff, no comment.
 | the repository is unknown, or no longer in the event's installation | `skipped_no_consent` | none |
 | no consent that counts for this event | `skipped_no_consent` | `skipped_no_consent` |
 | consent, but the reviews switch does not count for this event | `skipped_reviews_off` | `skipped_reviews_off` |
-| both count for this event | `not_implemented` | none |
+| both count, and the account has reviews left | `queued` | `queued` |
+| both count, and it has none | `quota_blocked` | `quota_blocked` |
 
 **Which consent and which switch count for an event.** The ones that were
 in effect when the event was received, if they still are when it is
@@ -876,6 +1005,7 @@ uv run poe db-current   # show which migration the database is at
 | `0008` | `repositories.reviews_disabled_at`; two triggers: reviews need an open consent, and an ended consent switches them off |
 | `0009` | `review_runs`: pull request events that were not reviewed, and why |
 | `0010` | `consent_text_activations`; `repositories.reviews_switch_on_number` and `agreements_void_until`; the snapshot on `webhook_deliveries`; four triggers that keep all of it honest |
+| `0011` | `model_prices`, `budget_periods`, `budget_reservations`, `account_quotas`, `app_settings`; triggers that guard money and switches |
 
 Run `db-upgrade` once after cloning and again whenever a new migration
 arrives. The tests migrate the throwaway test database themselves. There is

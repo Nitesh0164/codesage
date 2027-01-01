@@ -7,8 +7,18 @@ consent, secret redaction and data minimisation, enforced egress restrictions
 for dependency installs, a pastel-peach light theme, and isolation from
 DocuMind and other local services. Everything else in v2.0 is unchanged.
 
-Each phase = one branch + one PR. Every step ends with a stop for my manual
-verification. Claude never commits, pushes or merges.
+Each phase = one branch + one PR.
+
+Autonomous mode since 2027-01-01 (decided by the repository owner): Claude
+goes on from step to step without waiting, verifies each one itself, and
+commits, pushes, opens the PR and squash-merges a phase once all CI checks are
+green. Never: force-push, bypassing CI, deleting branches, paid API calls, live
+AI, real secrets, DocuMind, public deployment, destructive database changes.
+Those still need the owner.
+
+Checkpoint: Phase 4 is done except 4.6, which is the owner's (billing, price,
+both switches). Next: Phase 5. Its pure parts (diff, filters, redaction, context,
+GitHub fetching) are written and wait for the branch.
 
 ## Phase 0 — Scaffold (feat/scaffold)
 0.1 Pre-flight + monorepo skeleton
@@ -98,20 +108,55 @@ races with real commits, retries and redeliveries, and a deliberate
 breakage of the safeguard that a test must catch.
 
 ## Phase 4 — Budget guards and quotas, before any real AI call (feat/budget)
-4.1 Tables: model_prices, budget_periods (scope global|account, period
-    day|month, limit_usd, spent_usd, reserved_usd), budget_reservations
-    (run, amount, status reserved|settled|released|expired, expires_at),
-    quotas (reviews per day/month per account), app_settings (ai_enabled,
-    sandbox_enabled, signups_enabled).
+4.1 Tables: model_prices (append-only, entered by a person), budget_periods
+    (scope global day/month, account month; UTC; limit_usd, spent_usd,
+    reserved_usd), budget_reservations (exact price row, amount, status
+    reserved | dispatched | released | settled | settled_unknown,
+    expires_at), account_quotas (reviews per day/month per GitHub account),
+    app_settings (ai_enabled, sandbox_enabled, signups_enabled,
+    ai_emergency_stop). Done and verified 2026-12-29 (migration 0011).
 4.2 Reservation service: worst-case estimate; one transaction with ordered
     conditional UPDATEs on global-month, global-day and account rows;
     settle from actual usage; unknown outcome settles at full reservation;
-    reaper for expired reservations.
+    reaper for expired reservations. From the 4.1 review: relative UPDATEs in
+    SQL; the day, and the time for the price, come from the database clock;
+    the account comes from the repository, never from a caller; the settings
+    row is locked last; a dispatch is its own short transaction without
+    network I/O, with an idle-in-transaction timeout, and a failed commit of
+    it means "not sent"; the reaper waits for the call timeout, closes one
+    row per transaction and goes on past one it cannot close. Decided 2026-12-29: unused
+    reservations and definitely uncharged requests are released; an HTTP
+    failure is never proof of "no charge" (OpenAI documents none for 4xx,
+    5xx, timeouts or lost connections); uncertain charges and crashes count
+    in full; successful calls are settled from actual usage. More used than
+    reserved, in tokens or money: real cost recorded, emergency stop on.
+    Done and verified 2027-01-01 (migration 0012).
 4.3 LLM client skeleton with FakeProvider; OPENAI_LIVE=false default;
-    kill switch and consent checks; token measurement and caps.
+    kill switch, emergency stop and consent checks; token measurement and
+    caps; usage_ledger. The stop is read again right before sending; the
+    SDK makes no retries of its own (one reservation per attempt). What the
+    price row assumes has to be fixed in the request: standard service tier,
+    no 12-hour cache writes (they cost twice the default ones), no regional
+    processing surcharge, input below the long-context threshold. No
+    redirects either: the proof "never connected" holds for the first attempt
+    only. The limit for one call is shorter than DISPATCHED_GRACE. A repeated
+    call (6.1, "retries") always needs a reservation of its own. Only the HTTP
+    call stands in the `try` whose error may become that proof. Input is
+    measured with a margin: more tokens than reserved switch AI off.
+    The client's gate gets the UnsavedAnswers of the worker's settler
+    (ctx[UNSAVED_ANSWERS]), never one of its own. The proof is tested with
+    the real SDK client.
+    Lifting a stop (admin page, 11) lifts the one that was shown, not a
+    newer one.
+    Done and verified 2027-01-01 (simulated answers only; migration 0013).
 4.4 Concurrency test: 50 parallel reservations against a budget that fits
     10 -> exactly 10 succeed, spent + reserved never exceeds the limit.
-4.5 quota_blocked runs with a polite PR comment; slowapi rate limits.
+    Done and verified 2027-01-01 (day, month and account; five workers).
+4.5 quota_blocked runs with a polite PR comment; rate limits with `limits.aio`
+    (slowapi, planned first, counts with blocking calls to Redis). The input of
+    a call is measured as one token per UTF-8 byte: an upper bound for every
+    vocabulary, needs no download.
+    Done and verified 2027-01-01.
 4.6 Gate: only after 4.4 passes do I set up OpenAI billing (auto-recharge
     OFF, $5 minimum top-up, project budget alert) and flip OPENAI_LIVE.
 
@@ -123,6 +168,7 @@ Gate: S1, S2, S3 and the event-time part of S4 are done and verified.
     review_runs(queued). The run keeps the event's arrival time and its
     authorization snapshot; the gate is asked again, with both, before
     every outside call (S4).
+    Queued runs older than an hour are not started (they wait since 4.5).
 5.2 Fetch files + diff, parse with unidiff, valid comment lines.
 5.3 Filters: Python only; skip vendor/migrations/generated; never read
     .env*, *.pem, *.key, secrets.*; PR size limits.
@@ -130,7 +176,10 @@ Gate: S1, S2, S3 and the event-time part of S4 are done and verified.
     lines context). Tests with planted fake keys.
 
 ## Phase 6 — Review agent (feat/review-agent)
-6.1 OpenAIProvider on the Responses API: gpt-6-luna, reasoning.effort from
+6.1 Tool definitions and the output schema count as input tokens: they have to
+    be part of LlmRequest and of the measured bound. The proof "never connected"
+    is tested with the real SDK client.
+    OpenAIProvider on the Responses API: gpt-6-luna, reasoning.effort from
     settings (none|low|medium|high), max_output_tokens always set, function
     tools, structured output schema, retries for idempotent failures.
 6.2 Tools: get_diff, read_file (bounded range), search_repo, run_linter
@@ -184,8 +233,11 @@ Gate: S5 is done and verified before 9.1.
      audit log.
 
 ## Phase 12 — Hardening (feat/hardening)
-12.1 Job retries, timeouts, stuck-run reaper, re-run button.
-12.2 GitHub 403/429 backoff; secondary rate limits.
+12.1 Job retries, timeouts, stuck-run reaper, re-run button. How to repair
+     budget books that are out of balance (only possible by hand, with the
+     triggers off; the clean-up reports such rows as failed every minute).
+12.2 GitHub 403/429 backoff; secondary rate limits. A size limit for JSON
+    request bodies: FastAPI reads them before the rate limit is asked.
 12.3 30-day purge of code-bearing fields; skipped review_runs
      (skipped_no_consent, skipped_reviews_off) deleted 90 days after they
      were created (S6); security review; coverage >= 80%.
@@ -195,8 +247,11 @@ Gate: S5 is done and verified before 9.1.
 13.2 GitHub Actions: backend, frontend, arm64 buildx check.
 13.3 Oracle A1 VM (never the DocuMind host): Docker, gVisor, OS firewall
      + VCN rules, DOCKER-USER egress rule for the sandbox subnet,
-     DuckDNS, Caddy, nightly backups.
-13.4 Production GitHub App public; webhooks + callback on the domain.
+     DuckDNS, Caddy, nightly backups. PostgreSQL keeps synchronous_commit
+     on: "dispatched is on record before the request leaves" depends on it.
+13.4 Before sign-in is allowed in public: Caddy named as the only trusted proxy
+    (uvicorn proxy_headers, `client_address`), otherwise everybody is counted
+    as one caller. Production GitHub App public; webhooks + callback on the domain.
 13.5 Verification gate: escape + egress suite under runsc on the VM, then
      enable the sandbox for approved demo repos only.
 

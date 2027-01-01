@@ -13,6 +13,10 @@ read the former owner's history (see ``app.models.review_run``).
 The manual check (``app.services.synthetic``) looks at what it caused itself,
 as the system: ``list_installation_runs``.
 
+The budget asks whether a run may be charged to a repository, and gets a yes
+or a no: ``is_run_of``. Whoever is about to call GitHub or OpenAI for a run asks
+``may_process_run``, every time.
+
 Nothing here changes or deletes a run, and nothing commits.
 """
 
@@ -31,6 +35,7 @@ from app.models import (
 )
 from app.repositories.context import RepoGrant, SystemContext, require_grant
 from app.repositories.repo_access import effective_rows
+from app.repositories.reviews import ReceivedEvent, reviews_allowed
 
 MAX_PAGE_SIZE = 100
 # One more than a page: the extra row answers "is there a next page?".
@@ -128,3 +133,70 @@ async def list_installation_runs(
         .order_by(ReviewRun.id)
     )
     return list(result.scalars())
+
+
+async def is_run_of(
+    session: AsyncSession, ctx: SystemContext, run_id: int, repository_id: int
+) -> bool:
+    """Whether this is a run of the repository under its PRESENT installation.
+
+    After a transfer the runs of the former owner do not count: the new one
+    does not pay for them. An unknown run is a run of nobody.
+    """
+    _require(ctx)
+    found = await session.execute(
+        select(ReviewRun.id)
+        .join(Repository, Repository.id == ReviewRun.repository_id)
+        .where(
+            ReviewRun.id == run_id,
+            ReviewRun.repository_id == repository_id,
+            ReviewRun.installation_id == Repository.installation_id,
+        )
+    )
+    return found.scalar_one_or_none() is not None
+
+
+async def may_process_run(
+    session: AsyncSession,
+    ctx: SystemContext,
+    *,
+    run_id: int,
+    repository_id: int,
+    current_version: str,
+) -> bool:
+    """THE question before every call to GitHub or OpenAI for a run.
+
+    Yes only if the run is still wanted (queued or running) and the gate allows
+    its event, with the snapshot the run was created with: the same consent and
+    the same switching on, without a gap, under the same installation. See
+    ``review_gate_for_event``; as there, the answer is for this moment only.
+    """
+    _require(ctx)
+    run = (
+        await session.execute(
+            select(
+                ReviewRun.installation_id,
+                ReviewRun.event_received_at,
+                ReviewRun.authorized_consent_id,
+                ReviewRun.authorized_switch_on_number,
+            ).where(
+                ReviewRun.id == run_id,
+                ReviewRun.repository_id == repository_id,
+                ReviewRun.status.in_([ReviewRunStatus.QUEUED, ReviewRunStatus.RUNNING]),
+            )
+        )
+    ).one_or_none()
+    if run is None:
+        return False
+    event = ReceivedEvent(
+        received_at=run.event_received_at,
+        authorized_consent_id=run.authorized_consent_id,
+        authorized_switch_on_number=run.authorized_switch_on_number,
+    )
+    found = await session.execute(
+        select(reviews_allowed(current_version, event=event)).where(
+            Repository.id == repository_id,
+            Repository.installation_id == run.installation_id,
+        )
+    )
+    return found.scalar_one_or_none() is True

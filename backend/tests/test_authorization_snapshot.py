@@ -20,6 +20,7 @@ from app.models import ReviewRun
 from app.services.consents import RequestRecord
 from app.services.installations import InstallationSyncService
 from app.services.pull_requests import PullRequestIntake
+from app.services.review_quota import QuotaDefaults
 from app.services.webhook_deliveries import DeliveryIntake, IntakeOutcome
 from app.services.webhook_processing import WebhookProcessor, build_handlers
 from support.accounts import SessionFactory
@@ -38,7 +39,7 @@ REQUEST = RequestRecord(
     method="DELETE", route="/api/v1/repos/{repo_id}/consent", request_id="request-0001"
 )
 ALLOWED, NO_CONSENT, OFF = (
-    "not_implemented",
+    "queued",
     "skipped_no_consent",
     "skipped_reviews_off",
 )
@@ -111,7 +112,7 @@ async def process(t: TwoTenants, delivery_id: str = ID) -> str:
         t.world.factory,
         build_handlers(
             InstallationSyncService(RecordingTokenCache(), clock=t.world.clock),
-            PullRequestIntake(text_version="v1"),
+            PullRequestIntake(text_version="v1", quota=QuotaDefaults(10, 30)),
         ),
         clock=t.world.clock,
     ).process(delivery_id)
@@ -166,6 +167,19 @@ async def test_an_event_is_covered_only_by_what_was_there_without_a_gap(
         await _STEPS[step](t)
 
     assert await process(t) == result
+
+    # An accepted run carries the snapshot along, a skipped one has none.
+    async with t.world.factory() as session:
+        runs = await session.execute(
+            text(
+                "SELECT status, authorized_consent_id, authorized_switch_on_number "
+                "FROM review_runs"
+            )
+        )
+        (run,) = [tuple(row) for row in runs]
+    arrived_with = await snapshot(t)
+    assert run == (result, *(arrived_with if result == ALLOWED else (None, None)))
+    assert result != ALLOWED or None not in arrived_with
 
 
 async def test_the_clocks_of_two_computers_do_not_matter(t: TwoTenants) -> None:

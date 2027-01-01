@@ -23,6 +23,7 @@ from app.models import Installation
 from app.services import webhook_processing
 from app.services.installations import InstallationSyncService
 from app.services.pull_requests import PullRequestIntake
+from app.services.review_quota import QuotaDefaults
 from app.services.webhook_deliveries import (
     FINAL_ATTEMPT_GRACE,
     MAX_ATTEMPTS,
@@ -716,7 +717,9 @@ def _sync_processor(
     sessions: SessionFactory, clock: MovableClock, tokens: RecordingTokenCache
 ) -> WebhookProcessor:
     sync = InstallationSyncService(tokens, clock=clock)
-    handlers = build_handlers(sync, PullRequestIntake(text_version="v1"))
+    handlers = build_handlers(
+        sync, PullRequestIntake(text_version="v1", quota=QuotaDefaults(10, 30))
+    )
     return WebhookProcessor(sessions, handlers, clock=clock)
 
 
@@ -905,7 +908,7 @@ async def test_error_message_of_a_handler_is_stored_and_logged_nowhere(
 
 
 def test_handlers_exist_for_the_installation_and_pull_request_events_only() -> None:
-    intake = PullRequestIntake(text_version="v1")
+    intake = PullRequestIntake(text_version="v1", quota=QuotaDefaults(10, 30))
     handlers = build_handlers(InstallationSyncService(RecordingTokenCache()), intake)
 
     assert set(handlers) == {

@@ -715,7 +715,7 @@ async def test_check_reports_a_pull_request_that_ended_with_another_result(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     async def lets_everything_through(*args: Any) -> str:
-        return "not_implemented"
+        return "queued"
 
     monkeypatch.setattr(PullRequestIntake, "on_pull_request", lets_everything_through)
     run = _Check(api, settings, redis_client, committing_sessions)
@@ -723,7 +723,7 @@ async def test_check_reports_a_pull_request_that_ended_with_another_result(
     assert await run.check.run() == 4
     failed = [line for line in run.lines if "FAIL" in line]
     assert [line[:3] for line in failed] == [" 5.", " 6."]
-    assert all("(result not_implemented)" in line for line in failed)
+    assert all("(result queued)" in line for line in failed)
 
 
 def test_check_events_are_synthetic_and_carry_no_real_names() -> None:

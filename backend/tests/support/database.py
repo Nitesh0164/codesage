@@ -160,6 +160,12 @@ async def rollback_session_factory(
 
 # The tables the migrations create, children first (the order for TRUNCATE).
 APP_TABLES = (
+    "usage_ledger",
+    "budget_reservations",
+    "budget_periods",
+    "model_prices",
+    "account_quotas",
+    "app_settings",
     "audit_log",
     "consent_text_activations",
     "review_runs",
@@ -237,3 +243,5 @@ async def truncate_app_tables(engine: AsyncEngine) -> None:
         await connection.execute(
             text("INSERT INTO consent_text_activations (version_number) VALUES (1)")
         )
+        # The row of switches: AI and sandbox off, no emergency stop.
+        await connection.execute(text("INSERT INTO app_settings (id) VALUES (1)"))

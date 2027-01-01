@@ -9,6 +9,7 @@ import pytest
 from pydantic import ValidationError
 
 from app.core.config import Environment, Settings, get_settings
+from app.services.review_quota import QuotaDefaults
 from support.database import TEST_DB_SETTINGS
 from support.keys import DUMMY_KEY
 from support.redis import TEST_REDIS_SETTINGS
@@ -178,6 +179,51 @@ def test_a_smaller_scope_may_not_exceed_the_larger_one(
 ) -> None:
     with pytest.raises(ValidationError):
         make_settings(**overrides)
+
+
+def test_the_review_quota_is_ten_a_day_and_thirty_a_month(
+    make_settings: SettingsFactory,
+) -> None:
+    settings = make_settings()
+
+    assert (settings.quota_reviews_per_day, settings.quota_reviews_per_month) == (
+        10,
+        30,
+    )
+
+
+@pytest.mark.parametrize(
+    ("day", "month"),
+    [
+        (11, 10),
+        (1, 0),
+        (-1, 30),
+        (0, -1),
+        (10, 10_001),
+        (10_001, 10_001),
+        ("many", 30),
+        (1.5, 30),
+        (None, 30),
+    ],
+)
+def test_a_review_quota_that_cannot_be_meant_is_rejected(
+    make_settings: SettingsFactory, day: object, month: object
+) -> None:
+    with pytest.raises(ValidationError):
+        make_settings(quota_reviews_per_day=day, quota_reviews_per_month=month)
+
+
+@pytest.mark.parametrize(
+    ("day", "month"), [(0, 0), (0, 30), (30, 30), (10_000, 10_000)]
+)
+def test_the_limits_of_the_review_quota_are_accepted(
+    make_settings: SettingsFactory, day: int, month: int
+) -> None:
+    settings = make_settings(quota_reviews_per_day=day, quota_reviews_per_month=month)
+
+    assert settings.quota_reviews_per_day == day
+    # The service takes whatever the settings let through.
+    assert QuotaDefaults(day, month).reviews_per_month == month
 
 
 def test_settings_are_immutable(make_settings: SettingsFactory) -> None:

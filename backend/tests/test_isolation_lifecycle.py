@@ -10,15 +10,20 @@ The last test does the same with random sequences of events. The sequences
 come from fixed seeds: the same events in the same order on every run.
 """
 
+from dataclasses import replace
+
 import pytest
+from limits import RateLimitItemPerMinute
 from sqlalchemy import text
 
+from app.api import rate_limits
 from app.services.access_sync import AccessSyncOutcome
 from support.access import MAX_AGE
 from support.isolation import (
     PEOPLE,
     REPOS,
     REPOS_PATH,
+    REVIEWS_PER_ACCOUNT,
     TENANTS,
     WALK_SEEDS,
     WALK_STEPS,
@@ -29,6 +34,18 @@ from support.isolation import (
     planned_walk,
     walk_generator,
 )
+
+
+@pytest.fixture(autouse=True)
+def _no_rate_limit_in_the_way(monkeypatch: pytest.MonkeyPatch) -> None:
+    """These tests ask for everything as everybody, again after each event. Too
+    many requests (429) is no answer to the question they ask. The limits have
+    their own tests (test_rate_limits.py)."""
+    for name in ("READ", "WRITE", "ANONYMOUS"):
+        limit = getattr(rate_limits, name)
+        monkeypatch.setattr(
+            rate_limits, name, replace(limit, rate=RateLimitItemPerMinute(1_000_000))
+        )
 
 
 async def _roles(world: World, actor: str) -> dict[str, str]:
@@ -784,7 +801,7 @@ async def test_each_result_of_an_event_follows_the_consent_and_the_switch(
     assert await world.give("alice", "A1") == 200
     assert await world.pull_request("A1", "acme") == "skipped_reviews_off"
     assert await world.enable("alice", "A1") == 200
-    assert await world.pull_request("A1", "acme") == "not_implemented"
+    assert await world.pull_request("A1", "acme") == "queued"
     # One repository's consent is no other's.
     assert await world.pull_request("S", "acme") == "skipped_no_consent"
     assert await world.withdraw("alice", "A1") == 200
@@ -793,6 +810,7 @@ async def test_each_result_of_an_event_follows_the_consent_and_the_switch(
     assert [(run.repo, run.status) for run in world.model.runs] == [
         ("A1", "skipped_no_consent"),
         ("A1", "skipped_reviews_off"),
+        ("A1", "queued"),
         ("S", "skipped_no_consent"),
         ("A1", "skipped_no_consent"),
     ]
@@ -860,6 +878,39 @@ async def test_the_runs_are_out_of_sight_as_long_as_the_repository_is(
     assert len(world.model.runs) == len(REPOS)
 
 
+async def test_a_review_is_shown_like_any_other_run_and_stays_with_its_account(
+    world: World,
+) -> None:
+    await _reviewed(world)
+    await world.pull_requests_everywhere()
+    accepted = [(r.repo, r.tenant) for r in world.model.runs if r.status == "queued"]
+    assert accepted == [("A1", "acme"), ("S", "acme"), ("B1", "globex")]
+    assert len(await world.shown_runs("alice", "A1") or []) == 1
+    await _all_is_as_the_model_says(world)
+
+    await world.move("A1", "globex")
+    world.say("bob", "globex", "A1", "admin")
+    await world.sync("bob")
+
+    # Alice's review is not shown to bob, and bob does not pay for it.
+    assert await world.shown_runs("bob", "A1") == []
+    assert (world.model.reviews_used("acme"), world.model.reviews_used("globex")) == (
+        2,
+        1,
+    )
+    assert await world.give("bob", "A1") == 200
+    assert await world.enable("bob", "A1") == 200
+    for _ in range(REVIEWS_PER_ACCOUNT - 1):
+        assert await world.pull_request("A1", "globex") == "queued"
+    assert await world.pull_request("A1", "globex") == "quota_blocked"
+    await _all_is_as_the_model_says(world)
+
+    # Only the account of globex has used up its reviews.
+    assert await world.pull_request("B1", "globex") == "quota_blocked"
+    assert await world.pull_request("S", "acme") == "queued"
+    await _all_is_as_the_model_says(world)
+
+
 # --- Many things, one after the other -------------------------------------------------
 
 
@@ -887,8 +938,10 @@ async def test_a_walk_of_random_events_never_shows_anybody_too_much(
         # And the table itself: no row written that should not be there,
         # none left that should be gone.
         problems += await world.stored_problems()
-        # Pull requests are opened everywhere, all the time. Whoever sees
-        # a repository now sees the runs of its present owner's time.
+        # Pull requests are opened everywhere, all the time, and wherever
+        # somebody can agree to a review, they do. Whoever sees a repository
+        # now sees the runs of its present owner's time.
+        await world.agree_everywhere()
         await world.pull_requests_everywhere()
         problems += await world.run_problems()
 

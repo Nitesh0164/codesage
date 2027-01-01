@@ -22,6 +22,7 @@ from app.repositories.context import (
 from app.services.sessions import SignedInUser
 from support.accounts import SessionFactory
 from support.authz import ALICE_GITHUB_ID, BOB_GITHUB_ID, TwoTenants, two_tenants
+from support.budget import BUDGET_TABLES
 from support.database import (
     APP_TABLES,
     downgrade_test_database,
@@ -336,7 +337,7 @@ async def test_fifth_migration_adds_and_removes_only_the_audit_log(
         tables, triggers, functions = await look()
         # Without what this migration and the later ones add.
         later = {"audit_log", "repo_consents", "review_runs"}
-        later |= {"consent_text_activations"}
+        later |= {"consent_text_activations", *BUDGET_TABLES}
         assert tables == {"alembic_version", *APP_TABLES} - later
         # Nothing is left behind: no trigger and no function either.
         assert triggers == []
@@ -349,23 +350,40 @@ async def test_fifth_migration_adds_and_removes_only_the_audit_log(
     # Its own, the one of the consent table (migration 0006), and the two
     # that tie the reviews switch to the consent (migration 0008).
     assert triggers == [
+        "app_settings_guard",
         "audit_log_append_only",
+        "budget_periods_books_balance",
+        "budget_periods_guard",
+        "budget_reservations_books_balance",
+        "budget_reservations_charge",
+        "budget_reservations_guard",
+        "budget_reservations_overrun",
         "consent_text_activations_forward_only",
+        "model_prices_append_only",
         "repo_consents_need_current_text",
         "repo_consents_record_only",
         "repo_consents_revocation_disables_reviews",
         "repositories_count_switch_on",
         "repositories_reviews_need_consent",
+        "review_runs_origin_is_fixed",
         "webhook_deliveries_receipt_is_fixed",
     ]
     assert functions == [
+        "app_settings_guard",
         "audit_log_refuse_change",
+        "budget_books_balance",
+        "budget_periods_guard",
+        "budget_reservations_charge",
+        "budget_reservations_guard",
+        "budget_reservations_overrun",
         "consent_text_activations_forward_only",
+        "model_prices_append_only",
         "repo_consents_keep_record",
         "repo_consents_need_current_text",
         "repo_consents_revocation_disables_reviews",
         "repositories_count_switch_on",
         "repositories_reviews_need_consent",
+        "review_runs_origin_is_fixed",
         "webhook_deliveries_receipt_is_fixed",
     ]
     async with db_engine.connect() as connection:

@@ -18,6 +18,7 @@ import pytest
 from fastapi import FastAPI
 from redis.asyncio import Redis
 
+from app.api.rate_limits import KEY_PREFIX
 from app.core.config import Settings
 from app.core.logging import configure_logging
 from app.jobs.queue import create_job_queue, deserialize_job
@@ -95,6 +96,17 @@ async def _post(api: httpx.AsyncClient, body: bytes, **kwargs: Any) -> httpx.Res
 async def _queued_job_ids(redis_client: Redis) -> list[str]:
     ids: list[str] = await redis_client.zrange(ARQ_QUEUE, 0, -1)
     return [job_id for job_id in ids if job_id.startswith("github-delivery:")]
+
+
+async def _kept_in_redis(redis_client: Redis) -> list[str]:
+    """All keys but the count of the rate limit, which is a number."""
+    kept = []
+    for key in await redis_client.keys("*"):
+        if key.startswith(f"{KEY_PREFIX}:"):
+            assert (await redis_client.get(key)).isdecimal()
+        else:
+            kept.append(key)
+    return kept
 
 
 async def _everything_in_redis(redis_client: Redis) -> str:
@@ -202,7 +214,7 @@ async def test_ping_and_ignored_events_are_stored_nowhere(
     ignored = await _post(api, body, event="star")
 
     assert (ping.json()["status"], ignored.json()["status"]) == ("pong", "ignored")
-    assert await redis_client.dbsize() == 0
+    assert await _kept_in_redis(redis_client) == []
     assert await all_deliveries(committing_sessions) == []
 
 
@@ -220,7 +232,7 @@ async def test_refused_requests_are_stored_nowhere(
         401,
         400,
     ]
-    assert await redis_client.dbsize() == 0
+    assert await _kept_in_redis(redis_client) == []
     assert await all_deliveries(committing_sessions) == []
 
 
@@ -266,7 +278,7 @@ async def test_database_outage_answers_503_and_queues_nothing(
     }
     assert response.status_code == 503
     assert "Redeliver it later" in response.json()["error"]["message"]
-    assert await redis_client.dbsize() == 0
+    assert await _kept_in_redis(redis_client) == []
 
 
 async def test_redis_outage_still_accepts_and_the_worker_finds_the_delivery(
@@ -293,7 +305,7 @@ async def test_redis_outage_still_accepts_and_the_worker_finds_the_delivery(
     assert response.json() == {"status": "accepted", "delivery_id": DELIVERY_ID}
     assert "webhook_enqueue_deferred" in buffer.getvalue()
     assert (await delivery(committing_sessions, DELIVERY_ID)).status == "queued"
-    assert await redis_client.dbsize() == 0
+    assert await _kept_in_redis(redis_client) == []
 
     # A worker with a working Redis: its sweep queues and processes it.
     await run_worker(settings)
@@ -564,7 +576,11 @@ async def test_worker_without_a_database_fails_quietly_and_keeps_running(
     lines = [json.loads(line) for line in logged.splitlines() if line.startswith("{")]
     errors = {line["event"]: line for line in lines if line.get("level") == "error"}
     # One line per job, with the class of the error and nothing else.
-    assert set(errors) == {"webhook_job_error", "webhook_recovery_error"}
+    assert set(errors) == {
+        "webhook_job_error",
+        "webhook_recovery_error",
+        "budget_clean_up_error",
+    }
     assert set(errors["webhook_job_error"]) >= {"delivery_id", "error_type"}
     assert "Traceback" not in logged
     assert TEST_DB_SETTINGS["postgres_password"] not in logged

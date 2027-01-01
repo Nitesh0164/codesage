@@ -26,6 +26,7 @@ from fastapi import APIRouter, Depends, HTTPException, Query, Response
 from pydantic import BaseModel
 
 from app.api.deps import get_admin, get_admin_service
+from app.api.rate_limits import limit_admin
 from app.services.admin import (
     DEFAULT_PAGE_SIZE,
     AdminContext,
@@ -35,7 +36,12 @@ from app.services.admin import (
 )
 from app.services.paging import MAX_PAGE_SIZE
 
-router = APIRouter(prefix="/admin", tags=["admin"], dependencies=[Depends(get_admin)])
+router = APIRouter(
+    prefix="/admin",
+    tags=["admin"],
+    # In this order: what is over the limit is not written to the audit log.
+    dependencies=[Depends(limit_admin), Depends(get_admin)],
+)
 
 MAX_ID = 2**63 - 1
 

@@ -30,10 +30,11 @@ from fastapi import APIRouter, Depends, Response
 from pydantic import BaseModel
 
 from app.api.deps import get_admin_service, get_current_user
+from app.api.rate_limits import limit_user
 from app.services.admin import AdminService
 from app.services.sessions import SignedInUser
 
-router = APIRouter(tags=["auth"])
+router = APIRouter(tags=["auth"], dependencies=[Depends(limit_user)])
 
 
 class MeUser(BaseModel):

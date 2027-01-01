@@ -21,6 +21,7 @@ from fastapi import APIRouter, Depends, Path, Query, Response
 from pydantic import BaseModel
 
 from app.api.deps import get_current_user, get_repository_service
+from app.api.rate_limits import limit_user
 from app.services.repositories import (
     DEFAULT_PAGE_SIZE,
     MAX_PAGE_SIZE,
@@ -29,7 +30,9 @@ from app.services.repositories import (
 )
 from app.services.sessions import SignedInUser
 
-router = APIRouter(prefix="/repos", tags=["repositories"])
+router = APIRouter(
+    prefix="/repos", tags=["repositories"], dependencies=[Depends(limit_user)]
+)
 
 # The largest id the database can hold. Anything above is not an id.
 MAX_ID = 2**63 - 1

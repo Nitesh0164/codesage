@@ -27,6 +27,9 @@ from app.core.consent_text import LATEST_VERSION, is_known_version
 # Same minimum the containers enforce in docker-compose.yml.
 MIN_PASSWORD_LENGTH = 32
 
+# A demo. A larger number is a typing mistake.
+MAX_REVIEW_QUOTA = 10_000
+
 # CLAUDE.md: the agent may take at most 8 tool steps.
 MAX_AGENT_STEPS = 8
 
@@ -195,6 +198,12 @@ class Settings(BaseSettings):
     # not be verified", never a guess.
     consent_check_max_requests: Annotated[int, Field(ge=1, le=50)] = 10
 
+    # --- Review quota ----------------------------------------------------------
+    # Accepted reviews per GitHub account and UTC day / month, unless
+    # ``account_quotas`` says something else for it. Zero: no reviews.
+    quota_reviews_per_day: Annotated[int, Field(ge=0, le=MAX_REVIEW_QUOTA)] = 10
+    quota_reviews_per_month: Annotated[int, Field(ge=0, le=MAX_REVIEW_QUOTA)] = 30
+
     # --- GitHub webhooks -------------------------------------------------------
     # The shared secret GitHub signs every delivery with. Empty = the webhook
     # endpoint answers 503 and accepts nothing.
@@ -359,6 +368,12 @@ class Settings(BaseSettings):
         return model
 
     @model_validator(mode="after")
+    def _a_day_has_no_more_reviews_than_its_month(self) -> Self:
+        if self.quota_reviews_per_day > self.quota_reviews_per_month:
+            raise ValueError("quota_reviews_per_day is more than a month has")
+        return self
+
+    @model_validator(mode="after")
     def _limits_are_consistent(self) -> Self:
         """Rules that compare two settings with each other."""
         if self.llm_max_input_tokens_per_call > self.llm_max_input_tokens_per_run:
@@ -453,12 +468,13 @@ class Settings(BaseSettings):
 
     @property
     def sign_in_allowed_here(self) -> bool:
-        """Sign-in is local-only until rate limiting exists (Phase 4.5).
+        """Sign-in is local-only until the deployment (Phase 13.4).
 
-        The sign-in routes are open to anyone who can reach them and every
-        call writes to Redis. Until requests are rate limited they exist
-        only where "anyone" means the developer: not in production, and
-        only when the browser address is this machine.
+        The sign-in routes are open to anyone who can reach them. They are
+        rate limited by address, and behind a proxy every address is the
+        proxy's until it is named as trusted. Until then they exist only
+        where "anyone" means the developer: not in production, and only
+        when the browser address is this machine.
         """
         return self.app_env is not Environment.PRODUCTION and self.base_url_is_loopback
 
