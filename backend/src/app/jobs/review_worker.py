@@ -44,11 +44,17 @@ from app.jobs.reviews import (
     recover_reviews,
 )
 from app.jobs.worker import JOB_TIMEOUT_SECONDS, MAX_TRIES
+from app.llm.client import LlmClient
+from app.llm.openai_provider import build_live_provider
+from app.llm.tracing import build_tracer
+from app.repositories.budgets import BudgetLimits
 from app.review.filters import PrLimits
 from app.services.budget import UnsavedAnswers
+from app.services.budget_reserve import BudgetGate
 from app.services.budget_settle import BudgetSettler
 from app.services.consents import ConsentService
 from app.services.pull_reader import PullReader
+from app.services.reviewer import AiReviewer
 from app.services.run_processing import (
     MAX_AT_ONCE,
     RUN_TIMEOUT,
@@ -56,7 +62,10 @@ from app.services.run_processing import (
     RunSweep,
 )
 
+LIVE_PROVIDER = "live_provider"
+
 # A review limits itself (``RUN_TIMEOUT``) and then writes down how it ended.
+TRACER = "tracer"
 REVIEW_TIMEOUT_SECONDS = int(RUN_TIMEOUT.total_seconds()) + 60
 # The reviews, and always room for the two sweeps.
 MAX_PARALLEL_JOBS = MAX_AT_ONCE + 2
@@ -70,6 +79,37 @@ async def startup(ctx: dict[str, Any]) -> None:
     engine = create_engine(settings)
     ctx["db_engine"] = engine
     session_factory = create_session_factory(engine)
+    # Closing needs no price and no limit: both are in the reservation.
+    # Gate and settler share ``unsaved``.
+    unsaved = UnsavedAnswers()
+    ctx[UNSAVED_ANSWERS] = unsaved
+    settler = BudgetSettler(session_factory, unsaved=unsaved)
+    ctx[BUDGET_SETTLER] = settler
+    # None as long as real calls are off. Nothing connects before the first call.
+    live_provider = build_live_provider(settings)
+    ctx[LIVE_PROVIDER] = live_provider
+    # None as long as Langfuse is not set up.
+    tracer = build_tracer(settings)
+    ctx[TRACER] = tracer
+    if tracer is not None:
+        tracer.start()
+    client = LlmClient(
+        session_factory,
+        settings,
+        gate=BudgetGate(
+            session_factory,
+            limits=BudgetLimits(
+                global_day=settings.budget_global_daily_usd,
+                global_month=settings.budget_global_monthly_usd,
+                account_month=settings.budget_account_monthly_usd,
+            ),
+            unsaved=unsaved,
+        ),
+        settler=settler,
+        text_version=consent_service.current_version,
+        live_provider=live_provider,
+        tracer=tracer,
+    )
     ctx[RUN_SWEEP] = RunSweep(session_factory)
     ctx[RUN_PROCESSOR] = (
         None
@@ -85,17 +125,10 @@ async def startup(ctx: dict[str, Any]) -> None:
                     max_bytes=settings.review_max_diff_bytes,
                 ),
             ),
-            # Comes with Phase 6. Until then no code is fetched.
-            reviewer=None,
+            reviewer=AiReviewer(session_factory, client, settings),
             text_version=consent_service.current_version,
         )
     )
-    # Closing needs no price and no limit: both are in the reservation.
-    # The gate of 4.3 has to get the same ``unsaved``.
-    unsaved = UnsavedAnswers()
-    ctx[UNSAVED_ANSWERS] = unsaved
-    settler = BudgetSettler(session_factory, unsaved=unsaved)
-    ctx[BUDGET_SETTLER] = settler
     ctx["keep_storing"] = asyncio.create_task(keep_storing(settler))
 
 
@@ -107,6 +140,13 @@ async def shutdown(ctx: dict[str, Any]) -> None:
             await storing
         # arq has cancelled and awaited the running jobs before this.
         await store_before_the_end(ctx[BUDGET_SETTLER], ctx[UNSAVED_ANSWERS])
+    # The money first.
+    tracer = ctx.get(TRACER)
+    if tracer is not None:
+        await tracer.aclose()
+    provider = ctx.get(LIVE_PROVIDER)
+    if provider is not None:
+        await provider.aclose()
     engine = ctx.get("db_engine")
     if engine is not None:
         await engine.dispose()

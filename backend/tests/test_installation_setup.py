@@ -108,6 +108,8 @@ def _data_access_modules() -> list[Path]:
 # For a signed-in user: the user, or the proof of a check made for them.
 # For an administrator: the proof of the admin check. Never a SystemContext.
 _FIRST_STATEMENT = {
+    # Written by the system, read with any grant.
+    "findings.py": {"_require(ctx)", "grant = require_grant(session, ctx)"},
     "tenant.py": {"require_user(ctx)", "require_grant(session, ctx)"},
     # The audit log: an administrator of CodeSage, or (for the one entry
     # about a repository's own administrator) the grant of that request.
@@ -167,6 +169,7 @@ def test_every_data_access_function_takes_a_context() -> None:
         "budgets.py",
         "consent_activations.py",
         "consents.py",
+        "findings.py",
         "tenant.py",
         "installations.py",
         "model_prices.py",
@@ -204,11 +207,15 @@ def test_every_data_access_function_takes_a_context() -> None:
     # The account and its turn, the known run, the count, the new run; the
     # place of a comment, its turn, its claim; ending what is replaced.
     assert counted["review_intake.py"] == 9
-    # Start, commits, known commits, end; what waits and what is overdue.
-    assert counted["run_processing.py"] == 6
-    # Exactly three: the turn of a run, its tokens, and a new entry. None
-    # changes or deletes one.
-    assert counted["usage_ledger.py"] == 3
+    # Start, commits, how many files, known commits, end; what waits and what is
+    # overdue.
+    assert counted["run_processing.py"] == 7
+    # Findings, a tool call, the purge, what was said before; two to read for a
+    # user.
+    assert counted["findings.py"] == 6
+    # Exactly four: the turn of a run, its tokens, a new entry, and what a call was
+    # charged. None changes or deletes one.
+    assert counted["usage_ledger.py"] == 4
     # Opens budget periods and reads.
     assert counted["budgets.py"] == 3
     # The clock, the account, the money, the reservation, the dispatch.
@@ -349,6 +356,7 @@ def test_tables_and_their_keys() -> None:
         "budget_periods",
         "budget_reservations",
         "consent_text_activations",
+        "findings",
         "installations",
         "model_prices",
         "pull_requests",
@@ -357,6 +365,7 @@ def test_tables_and_their_keys() -> None:
         "repositories",
         "review_runs",
         "sessions",
+        "tool_calls",
         "usage_ledger",
         "user_credentials",
         "users",

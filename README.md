@@ -445,8 +445,8 @@ So far this exists: the text, the table, the rules, the routes to give
 and withdraw consent, and the reviews switch with the one gate that every
 later review has to pass. Pull request events are put to that gate, and the
 ones that may not be reviewed are recorded (see "Pull request events" below).
-Nothing is reviewed yet and nothing calls OpenAI (the SDK is not even
-installed).
+The code for reviews is there, but nothing calls OpenAI: real calls are off,
+and no price is in force.
 
 **Two things, both needed.** Reviews may run for a repository only if
 
@@ -694,10 +694,10 @@ Limits to know:
 
 ### Money limits (development)
 
-CodeSage makes no OpenAI call yet. `app/llm/client.py` is the only door to a
+CodeSage has never called OpenAI. `app/llm/client.py` is the only door to a
 model: it asks for both switches and the consent, measures the input, reserves
-the money, sends once and settles. Today it gives simulated answers only, and
-no job calls it before Phase 6. These are the tables that have to agree first.
+the money, sends once and settles. With `OPENAI_LIVE=false` it gives simulated
+answers only. These are the tables that have to agree first.
 
 | Table | Holds |
 |---|---|
@@ -932,8 +932,8 @@ queue of its own, two runs at once at most), and ends in one of these states. A 
 | State | Meaning | `end_reason` |
 |---|---|---|
 | `completed` | reviewed | none |
-| `not_reviewed` | nobody did anything wrong | `not_authorized`, `too_old`, `pull_request_closed`, `already_reviewed`, `too_large`, `nothing_to_review` |
-| `failed` | something went wrong | `github_unavailable`, `github_refused`, `kept_changing`, `timed_out`, `internal_error`, `interrupted`, `no_reviewer` |
+| `not_reviewed` | nobody did anything wrong | `not_authorized`, `too_old`, `pull_request_closed`, `already_reviewed`, `too_large`, `nothing_to_review`, `ai_off` |
+| `failed` | something went wrong | `github_unavailable`, `github_refused`, `kept_changing`, `timed_out`, `internal_error`, `interrupted`, `no_reviewer`, `ai_unavailable`, `ai_failed` |
 | `superseded` | a newer push took over | none |
 
 Permission (consent, switch, still wanted) is asked again before every request to
@@ -941,8 +941,37 @@ GitHub. Reviewed are Python files only: no vendored, generated or migration file
 nothing whose name looks like a secret. Above `REVIEW_MAX_FILES`,
 `REVIEW_MAX_CHANGED_LINES` or `REVIEW_MAX_DIFF_BYTES` nothing is reviewed.
 
-There is no reviewer yet (Phase 6). Until then every run ends as `no_reviewer`, and no
-code is fetched.
+With the AI switched off, a run ends as `ai_off` and nothing is stored: a simulated
+answer is no review.
+
+#### What a review does (development)
+
+Tested with simulated answers only. No real model has reviewed anything yet.
+
+1. ruff and bandit read the changed files, with fixed rules of CodeSage. The
+   configuration of the repository is not used.
+2. The model gets the changed parts in groups that fit into one call, without secrets,
+   and may use five tools that only read: `get_diff`, `read_file`, `search_repo`,
+   `run_linter`, `run_security_scan`. There is no tool to write, approve or merge.
+3. Each finding has to name a file and lines of this change. Others are dropped.
+4. Findings of all three are merged, and the 15 most important are stored.
+
+A file the model has not seen completely counts as left out (`files_left_out`): no
+budget for it, changes without room, or a line above 4,000 characters. The same commits
+can then be reviewed again.
+
+| Stored | Without |
+|---|---|
+| `findings`: place, severity, text, at most 5 lines of code | the rest of the file |
+| `tool_calls`: tool, path, lines, hash of the result | what was read |
+
+Texts and code of findings are deleted after 30 days. Place, severity and a fingerprint
+stay.
+
+**Traces (optional).** With `LANGFUSE_HOST`, `LANGFUSE_PUBLIC_KEY` and
+`LANGFUSE_SECRET_KEY` set, each model call is reported to Langfuse: run id, task, model,
+effort, outcome, tokens, cost and duration. Never code, prompts, answers, paths or names.
+This was tested against a stand-in, not against Langfuse itself.
 
 #### How a delivery is processed
 

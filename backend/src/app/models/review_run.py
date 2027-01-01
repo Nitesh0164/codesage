@@ -95,6 +95,8 @@ class RunEnd(StrEnum):
     TOO_LARGE = "too_large"
     # No Python file was changed that may be looked at.
     NOTHING_TO_REVIEW = "nothing_to_review"
+    # The AI is switched off. A simulated answer is not shown to anybody.
+    AI_OFF = "ai_off"
     # --- failed
     GITHUB_UNAVAILABLE = "github_unavailable"
     GITHUB_REFUSED = "github_refused"
@@ -104,8 +106,12 @@ class RunEnd(StrEnum):
     INTERNAL_ERROR = "internal_error"
     # The worker was stopped while it was under way.
     INTERRUPTED = "interrupted"
-    # There is nobody who reviews (Phase 6).
+    # There is nobody who reviews. (Only in tests and in rows from before Phase 6.)
     NO_REVIEWER = "no_reviewer"
+    # No budget, no price, no key, or the emergency stop. Nothing was sent.
+    AI_UNAVAILABLE = "ai_unavailable"
+    # It was asked, and there is not one usable answer.
+    AI_FAILED = "ai_failed"
 
     @property
     def status(self) -> ReviewRunStatus:
@@ -122,6 +128,7 @@ _NOBODYS_FAULT = frozenset(
         RunEnd.ALREADY_REVIEWED,
         RunEnd.TOO_LARGE,
         RunEnd.NOTHING_TO_REVIEW,
+        RunEnd.AI_OFF,
     }
 )
 
@@ -155,6 +162,12 @@ class ReviewRun(Base):
         CheckConstraint(
             "(end_reason IS NOT NULL) = (status IN ('failed', 'not_reviewed'))",
             name="no_review_has_a_reason",
+        ),
+        CheckConstraint(
+            "(files_reviewed IS NULL AND files_left_out IS NULL)"
+            " OR (files_reviewed IS NOT NULL AND files_left_out IS NOT NULL"
+            " AND files_reviewed >= 0 AND files_left_out >= 0)",
+            name="files_counted_together",
         ),
         CheckConstraint("pull_request_number > 0", name="pull_request_number_positive"),
         # No review, and no comment about one, without the consent and the
@@ -223,3 +236,7 @@ class ReviewRun(Base):
     finished_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     # A ``RunEnd``, for failed and not_reviewed.
     end_reason: Mapped[str | None] = mapped_column(String(32))
+    # How many of the changed files were looked at, and how many were not. Both or
+    # none: older runs do not have them.
+    files_reviewed: Mapped[int | None] = mapped_column(Integer)
+    files_left_out: Mapped[int | None] = mapped_column(Integer)

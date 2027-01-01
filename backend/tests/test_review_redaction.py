@@ -712,6 +712,46 @@ HOSTILE: dict[str, Callable[[int], str]] = {
 }
 
 
+@pytest.mark.parametrize(
+    "line",
+    [
+        "password: {}",
+        "  - db_password: {}",
+        "spring.datasource.password={}",
+        "password = '{}'",
+        'password: "{}"',
+        "ENV DB_PASSWORD {}".replace(" {}", "={}"),
+        "export db_password={}\r",
+        "<password>{}</password>",
+        '<password kind="a">{}</password>',
+        '{{"password": "{}"}}',
+        "- name: DB_PASSWORD\n  value: {}",
+    ],
+)
+@pytest.mark.parametrize("value", ["sesame", SHORT])
+def test_a_password_in_a_file_that_is_no_python(line: str, value: str) -> None:
+    result = redact(f"a: 1\n{line.format(value)}\nb: 2", is_python=False)
+    assert result.text == f"a: 1\n{line.format('[REDACTED:assignment]')}\nb: 2"
+
+
+@pytest.mark.parametrize(
+    "line", ["password: open sesame now", "password: open sesame now\r"]
+)
+def test_there_it_may_have_several_words(line: str) -> None:
+    hidden = line.replace("open sesame now", "[REDACTED:assignment]")
+    assert redact(line, is_python=False).text == hidden
+    # In Python this is an annotation, or not even that.
+    assert redact(line).text == line
+
+
+@pytest.mark.parametrize(
+    "line",
+    ["name: sesame", "password: ${DB_PASSWORD}", "password:", "<name>sesame</name>"],
+)
+def test_ordinary_settings_stay(line: str) -> None:
+    assert redact(line, is_python=False).text == line
+
+
 @pytest.mark.parametrize("shape", HOSTILE)
 @pytest.mark.parametrize("split", [True, False], ids=["lines", "one line"])
 def test_no_text_takes_long(shape: str, split: bool) -> None:
@@ -721,6 +761,7 @@ def test_no_text_takes_long(shape: str, split: bool) -> None:
     if split:
         width = MAX_LINE_CHARS
         text = "\n".join(text[at : at + width] for at in range(0, len(text), width))
-    started = time.perf_counter()
-    redact(text)
-    assert time.perf_counter() - started < 10
+    for is_python in (True, False):
+        started = time.perf_counter()
+        redact(text, is_python=is_python)
+        assert time.perf_counter() - started < 10

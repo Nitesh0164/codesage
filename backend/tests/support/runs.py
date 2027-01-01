@@ -144,7 +144,7 @@ class StubReviewer:
         self.answer: Any = None
         self.during: Hook | None = None
 
-    async def review(self, prepared: PreparedReview) -> Any:
+    async def review(self, prepared: PreparedReview, _read_file: Any) -> Any:
         self.seen.append(prepared)
         if self.during is not None:
             await self.during()

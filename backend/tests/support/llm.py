@@ -15,7 +15,14 @@ from sqlalchemy import text
 from app.core.config import Settings
 from app.llm.client import LlmClient
 from app.llm.providers import Provider
-from app.llm.types import LlmRequest, ProviderAnswer, ProviderRequest, ReportedUsage
+from app.llm.types import (
+    LlmRequest,
+    ProviderAnswer,
+    ProviderRequest,
+    ReportedUsage,
+    ToolCall,
+    ToolSpec,
+)
 from app.models import LlmTask, Repository, ReviewRun, ReviewRunStatus
 from app.repositories.budgets import BudgetLimits
 from app.services.budget import UnsavedAnswers
@@ -35,7 +42,20 @@ INSTRUCTIONS = "INSTRUCTIONS-MARKER-4f1a"
 CONTENT = "CONTENT-MARKER-77be"
 ANSWER = "ANSWER-MARKER-c03d"
 ERROR = "ERROR-MARKER-e9a2"
-MARKERS = (INSTRUCTIONS, CONTENT, ANSWER, ERROR)
+# A dummy. No provider of the tests has anybody to show it to.
+# DUMMY, TEST-ONLY VALUE - not a secret.
+# pragma: allowlist nextline secret
+API_KEY = "KEY-MARKER-5d12"
+MARKERS = (INSTRUCTIONS, CONTENT, ANSWER, ERROR, API_KEY)
+
+SCHEMA: dict[str, object] = {
+    "type": "object",
+    "properties": {"path": {"type": "string"}},
+    "required": ["path"],
+    "additionalProperties": False,
+}
+TOOL = ToolSpec("read_file", "Reads a part of a file.", SCHEMA)
+CALL = ToolCall("call_1", "read_file", f'{{"path": "{ANSWER}"}}')
 
 # 100 in and 100 out cost this at the price of the tests.
 USAGE = ReportedUsage(100, 0, 0, 100)
@@ -105,7 +125,12 @@ class LlmWorld:
         return self.t.repo_a
 
     def settings(self, **changes: Any) -> Settings:
-        values = {"openai_live": True, "llm_model": TEST_MODEL, **changes}
+        values = {
+            "openai_live": True,
+            "openai_api_key": API_KEY,
+            "llm_model": TEST_MODEL,
+            **changes,
+        }
         return self.make_settings(**values)
 
     def settler(self) -> BudgetSettler:

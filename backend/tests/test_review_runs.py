@@ -82,6 +82,7 @@ REQUEST = RequestRecord(
 
 SOURCE_DIR = Path(__file__).resolve().parents[1] / "src" / "app"
 RUNS = "repositories/review_runs.py"
+FINDINGS = "repositories/findings.py"
 RUN_INTAKE = "repositories/review_intake.py"
 RUN_WORK = "repositories/run_processing.py"
 REVIEWS = "repositories/reviews.py"
@@ -1019,7 +1020,10 @@ def _source(relative: str) -> str:
 def _function(relative: str, name: str) -> str:
     """The source of one function, without comments."""
     for node in ast.walk(ast.parse(_source(relative))):
-        if isinstance(node, ast.AsyncFunctionDef) and node.name == name:
+        if (
+            isinstance(node, ast.AsyncFunctionDef | ast.FunctionDef)
+            and node.name == name
+        ):
             return ast.unparse(node)
     raise AssertionError(f"{relative}: no function {name}")
 
@@ -1082,6 +1086,8 @@ def test_a_run_holds_nothing_from_the_repository() -> None:
         "started_at",
         "finished_at",
         "end_reason",
+        "files_reviewed",
+        "files_left_out",
     ]
     assert [name for name, column in columns.items() if column.nullable] == [
         "authorized_consent_id",
@@ -1092,20 +1098,31 @@ def test_a_run_holds_nothing_from_the_repository() -> None:
         "started_at",
         "finished_at",
         "end_reason",
+        "files_reviewed",
+        "files_left_out",
     ]
 
 
-def test_runs_are_read_and_written_in_three_modules() -> None:
-    # The model, its export and THREE data-access modules: the runs a user or a
-    # job asks for, accepting one, and working through one (the next tests).
+def test_runs_are_read_and_written_in_four_modules() -> None:
+    # The model, its export and FOUR data-access modules: the runs a user or a
+    # job asks for, accepting one, working through one (the next tests), and
+    # what was found in one.
     # Whoever builds a query of its own could forget whose runs they are.
     assert _modules_matching(r"\bReviewRun\b") == [
         "models/__init__.py",
         "models/review_run.py",
+        FINDINGS,
         RUN_INTAKE,
         RUNS,
         RUN_WORK,
     ]
+    # A user gets to findings and tool calls through the one filter only.
+    own = "runs_of_grant(grant).where(ReviewRun.id == run_id)"
+    assert own in _function(FINDINGS, "_run")
+    for name in ("list_findings", "list_tool_calls"):
+        assert "_run(grant, run_id)" in _function(FINDINGS, name)
+    # A run is asked about there, never changed.
+    assert "update(ReviewRun)" not in _source(FINDINGS)
     # The one read without a grant is the manual check's: it looks at what
     # it caused itself. For the system only, and used by nobody else.
     assert _modules_matching(r"\blist_installation_runs\b") == [
@@ -1132,7 +1149,12 @@ def test_runs_are_read_and_written_in_three_modules() -> None:
         for module in _modules_matching(r"(?i)review_runs")
         if not module.startswith("migrations/")
         and _texts_naming_the_table(ast.parse(_source(module)))
-    ] == ["models/review_run.py"]
+    ] == [
+        # The foreign keys of what belongs to a run.
+        "models/finding.py",
+        "models/review_run.py",
+        "models/tool_call.py",
+    ]
     # Whoever asks for a run does not change it.
     source = _source(RUNS)
     for word in ("update(", "delete(", "do_update"):
@@ -1147,13 +1169,14 @@ def test_working_through_a_run_is_for_one_service_and_deletes_nothing() -> None:
     changes = source.split("update(ReviewRun)")[1:]
     # The other two: a lock, and the row of the pull request.
     others = source.count(".with_for_update(") + source.count(".on_conflict_do_update(")
-    assert len(changes) == source.count("update(") - others == 4
+    assert len(changes) == source.count("update(") - others == 5
     states = ("ReviewRunStatus.QUEUED", "ReviewRunStatus.RUNNING", ".in_(found)")
     for change in changes:
         where = change[: change.index(".values(")]
         assert any(state in where for state in states)
     assert _modules_matching(r"app\.repositories\.run_processing\b") == [
         "services/pull_reader.py",
+        "services/reviewer.py",
         "services/run_processing.py",
     ]
 
@@ -1209,6 +1232,7 @@ def test_no_other_function_of_the_module_touches_the_runs() -> None:
         (type(node).__name__, getattr(node, "name", None)) for node in touching
     ] == [
         ("AsyncFunctionDef", "record_skipped_run"),
+        ("FunctionDef", "runs_of_grant"),
         ("AsyncFunctionDef", "list_runs"),
         ("AsyncFunctionDef", "list_installation_runs"),
         ("AsyncFunctionDef", "is_run_of"),
@@ -1270,12 +1294,16 @@ def test_the_search_for_the_model_finds_every_kind_of_query(code: str) -> None:
 
 
 def test_the_runs_a_user_sees_are_those_of_the_present_installation() -> None:
-    read = _function(RUNS, "list_runs")
+    read = _function(RUNS, "runs_of_grant")
 
     assert "ReviewRun.installation_id == Repository.installation_id" in read
     assert "RepoAccess.repository_id == grant.repository_id" in read
     assert "effective_rows(grant.user_id, grant.fresh_after)" in read
-    assert read.count("session.execute(") == 1
+    # It begins with that, and asks nothing else.
+    shown = _function(RUNS, "list_runs")
+    assert "require_grant(session, ctx)" in shown
+    assert shown.count("runs_of_grant(grant)") == 1
+    assert shown.count("session.execute(") == 1
 
 
 # --- The migration --------------------------------------------------------------------
@@ -1316,6 +1344,8 @@ async def test_ninth_migration_adds_and_removes_only_the_table_of_runs(
 
     assert after[0] == {"alembic_version", *APP_TABLES}
     assert before[0] == after[0] - {
+        "findings",
+        "tool_calls",
         "pull_requests",
         "review_runs",
         "consent_text_activations",
@@ -1338,6 +1368,9 @@ async def test_ninth_migration_adds_and_removes_only_the_table_of_runs(
         # 0014: test_run_processing.py.
         "pull_requests",
         "only_go_forward",
+        # 0015: test_findings_store.py.
+        "findings",
+        "tool_calls",
         # 0011 and 0012: test_budget_*.py, test_model_prices.py, test_app_settings.py.
         *BUDGET_TABLES,
         *BUDGET_GUARDS,
@@ -1388,6 +1421,7 @@ async def test_ninth_migration_adds_and_removes_only_the_table_of_runs(
     }
     assert {check["name"] for check in checks} == {
         "ck_review_runs_a_review_was_authorized",
+        "ck_review_runs_files_counted_together",
         "ck_review_runs_no_review_has_a_reason",
         "ck_review_runs_status_known",
         "ck_review_runs_pull_request_number_positive",

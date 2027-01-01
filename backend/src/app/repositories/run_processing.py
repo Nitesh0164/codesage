@@ -12,7 +12,7 @@ Whether a run MAY go on is not answered here but by
 from dataclasses import dataclass
 from datetime import datetime
 
-from sqlalchemy import ColumnElement, exists, select, update
+from sqlalchemy import ColumnElement, exists, func, select, update
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -128,6 +128,28 @@ async def note_commits(
     return True
 
 
+async def note_coverage(
+    session: AsyncSession,
+    ctx: SystemContext,
+    run_id: int,
+    *,
+    reviewed: int,
+    left_out: int,
+) -> bool:
+    """``reviewed``: how many of the changed files the model has looked at.
+    ``left_out``: how many it has not seen, or not all of. A file can be in both.
+    False: the run is not under way."""
+    _require(ctx)
+    noted = await session.execute(
+        update(ReviewRun)
+        .where(ReviewRun.id == run_id, ReviewRun.status == ReviewRunStatus.RUNNING)
+        .values(files_reviewed=reviewed, files_left_out=left_out)
+        .returning(ReviewRun.id)
+        .execution_options(synchronize_session=False)
+    )
+    return noted.scalar_one_or_none() is not None
+
+
 async def was_reviewed(
     session: AsyncSession,
     ctx: SystemContext,
@@ -136,7 +158,8 @@ async def was_reviewed(
     head_sha: str,
     base_sha: str,
 ) -> bool:
-    """Whether a review of exactly these commits was completed."""
+    """Whether a review of exactly these commits was completed, without a file left
+    out. Otherwise the next event may complete it."""
     _require(ctx)
     found = await session.execute(
         select(
@@ -147,6 +170,8 @@ async def was_reviewed(
                 ReviewRun.head_sha == head_sha,
                 ReviewRun.base_sha == base_sha,
                 ReviewRun.status == ReviewRunStatus.COMPLETED,
+                # NULL is a run from before the reviews.
+                func.coalesce(ReviewRun.files_left_out, 0) == 0,
             )
         )
     )

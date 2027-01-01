@@ -1527,6 +1527,8 @@ TENANT_TABLES = (
     "repo_access",
     "repo_consents",
     "review_runs",
+    "findings",
+    "tool_calls",
     "users",
     "user_credentials",
     "sessions",

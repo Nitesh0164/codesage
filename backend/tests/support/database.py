@@ -168,6 +168,8 @@ APP_TABLES = (
     "app_settings",
     "audit_log",
     "consent_text_activations",
+    "findings",
+    "tool_calls",
     "pull_requests",
     "review_runs",
     "repo_consents",

@@ -125,6 +125,8 @@ class Settings(BaseSettings):
     # --- LLM -----------------------------------------------------------------
     # False = no request can reach OpenAI. Only the project owner changes it.
     openai_live: bool = False
+    # Only the owner puts one in. Alone it does nothing: see openai_live.
+    openai_api_key: SecretStr | None = None
     llm_model: str = "gpt-6-luna"
     llm_reasoning_effort_review: ReasoningEffort = "low"
     llm_reasoning_effort_tests: ReasoningEffort = "low"
@@ -133,6 +135,13 @@ class Settings(BaseSettings):
     llm_max_input_tokens_per_run: TokenLimit = 60_000
     llm_max_output_tokens_per_run: TokenLimit = 12_000
     llm_agent_max_steps: Annotated[int, Field(ge=1, le=MAX_AGENT_STEPS)] = 8
+
+    # --- Traces (Langfuse) -----------------------------------------------------
+    # All three or none. None = nothing is sent. What is sent per model call are
+    # numbers and fixed words, never code (see app.llm.tracing).
+    langfuse_host: str | None = None
+    langfuse_public_key: str | None = None
+    langfuse_secret_key: SecretStr | None = None
 
     # --- Budgets (US dollars) --------------------------------------------------
     # Decimal, not float: 0.1 + 0.2 is not 0.3 in floating point, and money
@@ -221,6 +230,10 @@ class Settings(BaseSettings):
     ] = 1024 * 1024
 
     @field_validator(
+        "openai_api_key",
+        "langfuse_host",
+        "langfuse_public_key",
+        "langfuse_secret_key",
         "github_app_client_id",
         "github_app_private_key_path",
         "github_app_client_secret",
@@ -318,10 +331,12 @@ class Settings(BaseSettings):
             raise ValueError("names no registered consent text (see consent_text.py)")
         return version
 
-    @field_validator("app_base_url")
+    @field_validator("app_base_url", "langfuse_host")
     @classmethod
-    def _base_url_is_an_origin(cls, value: str) -> str:
+    def _is_an_origin(cls, value: str | None) -> str | None:
         """Scheme, host and port only, and https unless it is this machine."""
+        if value is None:
+            return None
         text = value.strip()
         if not text.isascii() or any(c.isspace() or not c.isprintable() for c in text):
             raise ValueError("must not contain spaces or control characters")
@@ -378,6 +393,22 @@ class Settings(BaseSettings):
     def _a_day_has_no_more_reviews_than_its_month(self) -> Self:
         if self.quota_reviews_per_day > self.quota_reviews_per_month:
             raise ValueError("quota_reviews_per_day is more than a month has")
+        return self
+
+    @model_validator(mode="after")
+    def _live_calls_need_a_key(self) -> Self:
+        if self.openai_live and self.openai_api_key is None:
+            raise ValueError("OPENAI_LIVE=true needs OPENAI_API_KEY, which is not set")
+        return self
+
+    @model_validator(mode="after")
+    def _langfuse_is_complete(self) -> Self:
+        parts = (self.langfuse_host, self.langfuse_public_key, self.langfuse_secret_key)
+        if None in parts and any(part is not None for part in parts):
+            raise ValueError(
+                "LANGFUSE_HOST, LANGFUSE_PUBLIC_KEY and LANGFUSE_SECRET_KEY must be "
+                "set together"
+            )
         return self
 
     @model_validator(mode="after")

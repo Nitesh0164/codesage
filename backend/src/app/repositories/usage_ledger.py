@@ -7,6 +7,7 @@ Nothing here commits.
 """
 
 from dataclasses import dataclass
+from decimal import Decimal
 
 from sqlalchemy import case, func, literal, select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -123,3 +124,16 @@ def _require(ctx: object) -> None:
     # `type(...) is`: no subclass may pass for the system.
     if type(ctx) is not SystemContext:
         raise TypeError("a SystemContext is required")
+
+
+async def charged_usd(
+    session: AsyncSession, ctx: SystemContext, reservation_id: int
+) -> Decimal | None:
+    """What a call was charged. None: not closed yet."""
+    _require(ctx)
+    found: Decimal | None = await session.scalar(
+        select(BudgetReservation.charged_usd).where(
+            BudgetReservation.id == reservation_id
+        )
+    )
+    return found

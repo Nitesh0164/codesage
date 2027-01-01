@@ -35,6 +35,7 @@ from app.jobs.access import ACCESS_SYNC, dispatch_access_syncs, sync_user_access
 from app.jobs.queue import (
     ACCESS_DISPATCH_JOB_NAME,
     ACCESS_SYNC_JOB_NAME,
+    CODE_PURGE_JOB_NAME,
     QUOTA_NOTICE_JOB_NAME,
     RECOVERY_JOB_NAME,
     SESSION_PURGE_JOB_NAME,
@@ -44,6 +45,7 @@ from app.jobs.queue import (
     serialize_job,
 )
 from app.jobs.quota_notice import QUOTA_NOTICE, post_quota_notice
+from app.jobs.retention import RETENTION_SERVICE, purge_stored_code
 from app.jobs.sessions import SESSIONS, purge_ended_sessions
 from app.jobs.webhooks import (
     PROCESSOR,
@@ -56,6 +58,7 @@ from app.services.consents import ConsentService
 from app.services.installations import InstallationSyncService
 from app.services.pull_requests import PullRequestIntake
 from app.services.quota_notice import QuotaNotice
+from app.services.retention import RetentionService
 from app.services.review_quota import QuotaDefaults
 from app.services.run_follow_up import RunFollowUp
 from app.services.sessions import SessionService
@@ -114,6 +117,7 @@ async def startup(ctx: dict[str, Any]) -> None:
             text_version=consent_service.current_version,
         )
     )
+    ctx[RETENTION_SERVICE] = RetentionService(session_factory)
     ctx[SESSIONS] = SessionService(
         session_factory, idle=timedelta(hours=settings.session_idle_hours)
     )
@@ -186,6 +190,17 @@ def build_worker(settings: Settings, *, burst: bool = False) -> Worker:
                 # Once an hour, at minute 7. Not at start: nothing depends
                 # on it, and a restarted worker has more urgent work.
                 minute=7,
+                second=0,
+                timeout=JOB_TIMEOUT_SECONDS,
+                max_tries=MAX_TRIES,
+                keep_result=0,
+            ),
+            cron(
+                purge_stored_code,
+                name=CODE_PURGE_JOB_NAME,
+                # Once an hour. Not at start: nothing depends on it, and a
+                # restarted worker has more urgent work.
+                minute=47,
                 second=0,
                 timeout=JOB_TIMEOUT_SECONDS,
                 max_tries=MAX_TRIES,

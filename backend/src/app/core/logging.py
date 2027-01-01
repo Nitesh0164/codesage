@@ -15,6 +15,7 @@ Rule from CLAUDE.md: log ids, paths, line numbers, token counts, durations.
 Never code, diffs, prompts or model output.
 """
 
+import io
 import logging
 import sys
 from collections.abc import Mapping
@@ -65,7 +66,7 @@ _CONTENT_KEYS = frozenset(
 )
 
 # Libraries whose INFO lines contain full URLs.
-_QUIET_LOGGERS = ("httpx", "httpcore")
+_QUIET_LOGGERS = ("httpx", "httpcore", "httpx2", "httpcore2", "openai")
 
 _MAX_FRAMES = 12
 _MAX_CAUSES = 5
@@ -193,7 +194,15 @@ def configure_logging(
             renderer,
         ],
     )
-    handler = logging.StreamHandler(stream or sys.stdout)
+    output = stream or sys.stdout
+    if isinstance(output, io.TextIOWrapper):
+        # Written to a file on Windows, the output cannot hold every character. arq
+        # writes arrows, and each such line was lost.
+        output.reconfigure(errors="backslashreplace")
+    # For a line that fails all the same, Python would print its arguments to stderr,
+    # past everything that removes secrets here.
+    logging.raiseExceptions = False
+    handler = logging.StreamHandler(output)
     handler.setFormatter(formatter)
 
     root = logging.getLogger()

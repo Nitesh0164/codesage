@@ -299,3 +299,48 @@ def test_get_settings_reads_the_environment_once(
 
     assert get_settings() is first
     assert first.llm_model == "gpt-6-luna"
+
+
+# --- The OpenAI key -----------------------------------------------------------------
+
+
+@pytest.mark.parametrize("value", ["", "  "])
+def test_an_empty_openai_key_means_none(
+    make_settings: SettingsFactory, monkeypatch: pytest.MonkeyPatch, value: str
+) -> None:
+    monkeypatch.setenv("OPENAI_API_KEY", value)
+
+    assert make_settings().openai_api_key is None
+
+
+@pytest.mark.parametrize("value", [None, "", "  "])
+def test_live_calls_without_a_key_stop_the_start(
+    make_settings: SettingsFactory, value: str | None
+) -> None:
+    with pytest.raises(ValidationError, match="OPENAI_LIVE=true needs OPENAI_API_KEY"):
+        make_settings(openai_live=True, openai_api_key=value)
+
+
+def test_the_openai_key_is_never_shown(make_settings: SettingsFactory) -> None:
+    key = "KEY-MARKER-5d12"
+    settings = make_settings(openai_live=True, openai_api_key=key)
+
+    assert settings.openai_api_key is not None
+    assert settings.openai_api_key.get_secret_value() == key
+    assert key not in repr(settings)
+    with pytest.raises(ValidationError) as caught:
+        make_settings(openai_live=True, openai_api_key=key, llm_model="")
+    assert key not in str(caught.value)
+
+
+def test_a_key_alone_does_not_switch_real_calls_on(
+    make_settings: SettingsFactory,
+) -> None:
+    # DUMMY, TEST-ONLY VALUE - not a secret.
+    # pragma: allowlist nextline secret
+    assert make_settings(openai_api_key="KEY-MARKER-5d12").openai_live is False
+
+
+def test_env_example_has_the_openai_key_and_no_value() -> None:
+    lines = ENV_EXAMPLE.read_text(encoding="utf-8").splitlines()
+    assert "OPENAI_API_KEY=" in lines

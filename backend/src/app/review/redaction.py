@@ -101,7 +101,9 @@ class _Span:
     type: str
 
 
-def redact(text: str) -> Redacted:
+def redact(text: str, *, is_python: bool = True) -> Redacted:
+    """``is_python=False`` for every other kind of file. In YAML or a ``.ini`` file
+    ``password: sesame`` is no annotation but a password."""
     text, long_lines = _without_long_lines(text)
     seen, offsets = _as_it_looks(text)
     tokens = read_tokens(seen)
@@ -112,7 +114,8 @@ def redact(text: str) -> Redacted:
         *_known_shapes(seen),
         *_passwords_in_urls(seen),
         *_assignments(seen),
-        *_in_prose(seen, tokens),
+        *_in_prose(seen, tokens if is_python else [Token(Kind.STRING, 0, len(seen))]),
+        *(() if is_python else _in_settings(seen)),
         *(_Span(*place, ASSIGNMENT) for place in given_strings(seen, tokens)),
         *_random_strings(seen),
     ]
@@ -587,6 +590,29 @@ def _in_prose(text: str, tokens: Sequence[Token]) -> Iterator[_Span]:
                 or (_PLAIN_WORD.fullmatch(value) is not None and "." in value)
             )
             if not is_reference and is_secret(name, value):
+                yield _Span(*found.span("value"), ASSIGNMENT)
+
+
+# --- In files that are no Python ------------------------------------------------------
+
+# password: value, db.password = value, export PASSWORD=value: one on each line, so
+# the value is the rest of the line, whatever it looks like.
+_SETTING = re.compile(
+    r"""^[ \t]*+(?:[\-*#;][ \t]*+)?(?:(?:export|ENV|ARG|set)[ \t]++)?["']?"""
+    r"""(?P<name>[A-Za-z_][\w.\-]*+)["']?[ \t]*+[:=][ \t]*+["']?+"""
+    r"""(?P<value>[^\s"'{\[][^"'\r\n]*+)""",
+    re.MULTILINE,
+)
+# <password>value</password>
+_ELEMENT = re.compile(
+    r"<(?P<name>[A-Za-z_][\w.\-]*+)(?:[ \t][^<>\n]{0,200})?>(?P<value>[^<>\n]++)</"
+)
+
+
+def _in_settings(text: str) -> Iterator[_Span]:
+    for pattern in (_SETTING, _ELEMENT):
+        for found in pattern.finditer(text):
+            if is_secret(found.group("name"), found.group("value")):
                 yield _Span(*found.span("value"), ASSIGNMENT)
 
 
