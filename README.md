@@ -998,6 +998,18 @@ Text of the model is shown as plain characters: no links, images or @names. Perm
 asked between the steps. If a step fails, the run ends as `not_published`, and the
 findings stay stored. A simulated result is never published.
 
+#### Tests written by the model (development)
+
+Off by default. With `REVIEW_GENERATE_TESTS=true` the model writes, after a finished
+review, one pytest file for each changed public function, at most five. That is up to five
+more paid calls, within the limits of the run. Tested with simulated answers only.
+
+- Each answer is checked as text: only imports and names from a list, no files, no network,
+  no endless loops (`app/testgen/validator.py`).
+- What passes is stored, otherwise the reason. **Nothing is run, published or committed.**
+  The code is deleted after 30 days.
+- Whatever goes wrong here, the review stays finished.
+
 #### How a delivery is processed
 
 A delivery is `queued`, then `processed` or `dead`. One attempt is two

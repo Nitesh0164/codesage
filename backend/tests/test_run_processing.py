@@ -17,6 +17,7 @@ from app.github.errors import (
     GitHubUnavailableError,
     InstallationAccessDeniedError,
     InstallationNotFoundError,
+    PermissionEndedError,
 )
 from app.github.pulls import Missing, NotText, PullChanged, TooLarge, TooManyFiles
 from app.models import ReviewRunStatus, RunEnd
@@ -29,12 +30,15 @@ from app.repositories.run_processing import (
     was_reviewed,
 )
 from app.review.diff import FileStatus
+from app.services import run_processing
 from app.services.review_quota import QuotaDefaults
 from app.services.run_processing import (
     BUSY,
     COMPLETED,
     MAX_AT_ONCE,
     NOT_QUEUED,
+    RUN_TIMEOUT,
+    STORING_TIME,
     STUCK_AFTER,
     TAKEN_OVER,
     RunSweep,
@@ -416,6 +420,141 @@ async def test_stopped_while_the_end_is_written(live: RunScene) -> None:
     with pytest.raises(asyncio.CancelledError):
         await job
     assert await live.ended(run_id) == ("completed", None)
+
+
+@pytest.mark.parametrize(
+    ("error", "end", "forgotten"),
+    [
+        (PermissionEndedError(), ("not_reviewed", "not_authorized"), []),
+        (
+            GitHubAppAuthenticationError("x"),
+            ("failed", "not_published"),
+            [INSTALLATION_ID],
+        ),
+    ],
+)
+async def test_what_stops_the_publishing(
+    s: RunScene, error: Exception, end: tuple[str, str], forgotten: list[int]
+) -> None:
+    s.publisher.error = error
+    run_id = await s.run()
+    await s.processor().process(run_id)
+    assert await s.ended(run_id) == end
+    assert s.auth.invalidated == forgotten
+
+
+# --- Tests, after the review ----------------------------------------------------------
+
+
+class Writer:
+    """Stands in for ``AiTestWriter``."""
+
+    def __init__(self, during: Callable[[], Awaitable[Any]] | None = None) -> None:
+        self.during = during
+        self.seconds: list[float] = []
+        self.allowed: list[bool] = []
+
+    async def write(self, _prepared: Any, *, still_allowed: Any, seconds: float) -> int:
+        self.seconds.append(seconds)
+        if self.during is not None:
+            await self.during()
+        self.allowed.append(await still_allowed())
+        return 1
+
+
+async def test_tests_come_after_a_published_review_and_before_its_end(
+    s: RunScene,
+) -> None:
+    seen: list[Any] = []
+
+    async def look() -> None:
+        seen.append((len(s.publisher.published), await s.ended(run_id)))
+
+    writer = Writer(look)
+    run_id = await s.run()
+    assert await s.processor(tests=writer).process(run_id) == COMPLETED
+    assert seen == [(1, ("running", None))]
+    assert writer.allowed == [True]
+    assert await s.ended(run_id) == ("completed", None)
+    # Shorter than what the run has: what was written is still stored.
+    (seconds,) = writer.seconds
+    limit = RUN_TIMEOUT.total_seconds() - STORING_TIME.total_seconds()
+    assert limit - 30 < seconds < limit
+
+
+@pytest.mark.parametrize("how", ["not_read", "no_review", "not_shown"])
+async def test_without_a_finished_review_there_are_no_tests(
+    s: RunScene, how: str
+) -> None:
+    if how == "not_read":
+        s.github.pulls = [pull(state="closed")]
+    elif how == "no_review":
+        s.reviewer.answer = RunEnd.AI_UNAVAILABLE
+    else:
+        s.publisher.error = GitHubUnavailableError("x")
+    writer = Writer()
+    await s.processor(tests=writer).process(await s.run())
+    assert writer.seconds == []
+
+
+@pytest.mark.parametrize("how", ["too slow", "error", "its own timeout"])
+async def test_a_finished_review_stays_one_whatever_happens_to_the_tests(
+    s: RunScene, monkeypatch: pytest.MonkeyPatch, how: str
+) -> None:
+    async def fail() -> None:
+        if how == "too slow":
+            await asyncio.sleep(60)
+        raise TimeoutError if how == "its own timeout" else ValueError(LEAK)
+
+    monkeypatch.setattr(run_processing, "STORING_TIME", timedelta(0))
+    run_id = await s.run()
+    processor = s.processor(tests=Writer(fail), timeout=timedelta(seconds=3))
+    with capture_logs() as logs:
+        assert await processor.process(run_id) == COMPLETED
+    assert await s.ended(run_id) == ("completed", None)
+    assert "tests_failed" in [line["event"] for line in logs]
+    assert LEAK not in str(logs)
+
+
+async def test_without_enough_time_no_test_is_begun(s: RunScene) -> None:
+    writer = Writer()
+    run_id = await s.run()
+    processor = s.processor(tests=writer, timeout=2 * STORING_TIME)
+    assert await processor.process(run_id) == COMPLETED
+    assert writer.seconds == []
+
+
+async def test_a_worker_stopped_during_the_tests_leaves_a_finished_review(
+    live: RunScene,
+) -> None:
+    reached = asyncio.Event()
+
+    async def hang() -> None:
+        reached.set()
+        await asyncio.sleep(60)
+
+    run_id = await live.run()
+    job = asyncio.create_task(live.processor(tests=Writer(hang)).process(run_id))
+    await reached.wait()
+    job.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await job
+    assert await live.ended(run_id) == ("completed", None)
+
+
+async def test_a_push_during_the_tests_stops_them(s: RunScene) -> None:
+    writer = Writer(s.run)
+    run_id = await s.run()
+    assert await s.processor(tests=writer).process(run_id) == TAKEN_OVER
+    assert writer.allowed == [False]
+    assert (await s.ended(run_id))[0] == "superseded"
+
+
+async def test_a_withdrawal_during_the_tests_stops_them(s: RunScene) -> None:
+    writer = Writer(s.withdraw)
+    run_id = await s.run()
+    assert await s.processor(tests=writer).process(run_id) == COMPLETED
+    assert writer.allowed == [False]
 
 
 async def test_without_a_reviewer_nothing_is_fetched(s: RunScene) -> None:

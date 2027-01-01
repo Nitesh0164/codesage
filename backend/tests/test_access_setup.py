@@ -839,7 +839,7 @@ async def test_fourth_migration_adds_and_removes_only_the_access_table_and_colum
         # Without what this migration and the later ones add.
         later = {"repo_access", "audit_log", "repo_consents", "review_runs"}
         later |= {"consent_text_activations", "pull_requests", *BUDGET_TABLES}
-        later |= {"findings", "tool_calls"}
+        later |= {"findings", "tool_calls", "generated_tests"}
         assert tables == {"alembic_version", *APP_TABLES} - later
         assert not columns & new_columns
     finally:

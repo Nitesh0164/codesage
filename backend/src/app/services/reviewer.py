@@ -66,6 +66,17 @@ _NOTHING_TO_SEE = frozenset(
 _RAN = {ToolEnd.OK: StoredOutcome.OK, ToolEnd.CUT: StoredOutcome.OK}
 
 
+def run_limits(settings: Settings) -> Limits:
+    """Of one run, everything in it together."""
+    return Limits(
+        max_steps=settings.llm_agent_max_steps,
+        input_per_call=settings.llm_max_input_tokens_per_call,
+        input_per_run=settings.llm_max_input_tokens_per_run,
+        output_per_call=settings.llm_max_output_tokens_per_call,
+        output_per_run=settings.llm_max_output_tokens_per_run,
+    )
+
+
 class AiReviewer:
     def __init__(
         self,
@@ -78,13 +89,7 @@ class AiReviewer:
         self._sessions = session_factory
         self._client = client
         self._analysis_seconds = analysis_seconds
-        self._limits = Limits(
-            max_steps=settings.llm_agent_max_steps,
-            input_per_call=settings.llm_max_input_tokens_per_call,
-            input_per_run=settings.llm_max_input_tokens_per_run,
-            output_per_call=settings.llm_max_output_tokens_per_call,
-            output_per_run=settings.llm_max_output_tokens_per_run,
-        )
+        self._limits = run_limits(settings)
 
     async def review(
         self, prepared: PreparedReview, read_file: ReadFile

@@ -23,6 +23,7 @@ from app.github.reviews import GitHubReviews
 from app.github.user_api import GitHubUserClient, RequestBudget
 from app.jobs import review_worker, worker
 from app.main import create_app
+from app.services.test_writing import AiTestWriter
 from support.github import API, CLIENT_ID, DUMMY_TOKEN
 from support.keys import DUMMY_KEY
 from support.oauth import DUMMY_CLIENT_SECRET
@@ -123,6 +124,20 @@ async def test_all_clients_of_a_process_share_one_memory(
         (shared,) = {id(one._limits): one._limits for one in clients}.values()
         redis = made["redis"]
         assert shared._redis is redis
+
+
+@pytest.mark.parametrize("switched_on", [None, False, True])
+async def test_tests_are_written_only_if_switched_on(
+    settings: Settings, switched_on: bool | None
+) -> None:
+    """It costs money, so it is off unless somebody says otherwise."""
+    if switched_on is not None:
+        settings = settings.model_copy(update={"review_generate_tests": switched_on})
+    async with _worker(review_worker, settings) as made:
+        writers = [
+            one for one in _everything_in(made, set()) if isinstance(one, AiTestWriter)
+        ]
+        assert len(writers) == (1 if switched_on else 0)
 
 
 def _clients() -> set[str]:
