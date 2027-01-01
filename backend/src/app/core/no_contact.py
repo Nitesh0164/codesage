@@ -12,9 +12,10 @@ Everything else, also a connection that timed out while it was being opened,
 is treated as ambiguous and gets no proof.
 
 The same two errors come from a database that is down. So they count only as
-the reason of an ``httpcore.ConnectError``: the HTTP library itself has to say
-that it was opening a connection. Around it there may be the errors of the
-libraries above (httpx, the OpenAI SDK).
+the reason of a ``ConnectError`` of httpcore, or of httpcore2, which the OpenAI
+SDK uses: the HTTP library itself has to say that it was opening a connection.
+Around it there may be the errors of the libraries above (httpx, httpx2, the
+SDK).
 
 The proof is worth something only if the error belongs to the FIRST attempt
 of the call it is used for. So the client that makes the call must not retry
@@ -26,9 +27,11 @@ import socket
 from dataclasses import InitVar, dataclass
 
 import httpcore
+import httpcore2
 
 NEVER_CONNECTED = "never_connected"
 
+_CONNECTING = (httpcore.ConnectError, httpcore2.ConnectError)
 _BEFORE_THE_FIRST_BYTE = (socket.gaierror, ConnectionRefusedError)
 _SEAL = object()
 
@@ -53,7 +56,7 @@ def prove_no_contact(
     connecting = _connect_error(error)
     if connecting is None:
         return None
-    # The connection pool of httpcore raises the error again `from None`. That
+    # The connection pool of both raises the error again `from None`. That
     # hides the reason, but does not remove it: it is still the context.
     reason = connecting.__cause__ or connecting.__context__
     if reason is None or not _is_certain(reason, set()):
@@ -61,13 +64,13 @@ def prove_no_contact(
     return NoContactProof(reservation_id, NEVER_CONNECTED, _SEAL)
 
 
-def _connect_error(error: BaseException) -> httpcore.ConnectError | None:
+def _connect_error(error: BaseException) -> BaseException | None:
     """Follows `raise ... from` only. A context alone is what happened before,
     not the reason."""
     seen: set[int] = set()
     current: BaseException | None = error
     while current is not None and id(current) not in seen:
-        if type(current) is httpcore.ConnectError:
+        if type(current) in _CONNECTING:
             return current
         seen.add(id(current))
         current = current.__cause__

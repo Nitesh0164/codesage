@@ -16,6 +16,7 @@ from app.core.config import Settings
 WEBHOOK_JOB_NAME = "process_github_webhook"
 RECOVERY_JOB_NAME = "recover_webhook_deliveries"
 SESSION_PURGE_JOB_NAME = "purge_ended_sessions"
+CODE_PURGE_JOB_NAME = "purge_stored_code"
 ACCESS_SYNC_JOB_NAME = "sync_user_access"
 ACCESS_DISPATCH_JOB_NAME = "dispatch_access_syncs"
 QUOTA_NOTICE_JOB_NAME = "post_quota_notice"

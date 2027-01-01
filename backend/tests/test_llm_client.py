@@ -16,9 +16,12 @@ from decimal import Decimal
 from typing import Any
 
 import httpcore
+import httpcore2
 import httpx
+import httpx2
 import pytest
 import respx
+from pydantic import SecretStr
 from sqlalchemy import text
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -26,16 +29,21 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.core.logging import configure_logging
 from app.llm import client as client_module
 from app.llm.client import CALL_TIMEOUT, LlmClient
+from app.llm.openai_provider import OpenAIProvider
 from app.llm.providers import FakeProvider, Provider, ProviderHttpError
 from app.llm.tokens import max_input_tokens
 from app.llm.types import (
+    EarlierAnswer,
     LlmAnswer,
     LlmFailure,
     LlmRefusal,
     LlmResult,
+    OutputSchema,
     ProviderAnswer,
     ProviderRequest,
     ReportedUsage,
+    ToolResult,
+    Turn,
 )
 from app.models import LlmOutcome, LlmTask
 from app.models.usage_ledger import LlmProvider
@@ -50,12 +58,16 @@ from support.budget import TEST_MODEL
 from support.database import APP_TABLES
 from support.llm import (
     ANSWER,
+    API_KEY,
+    CALL,
     CONTENT,
     ERROR,
     INSTRUCTIONS,
     MARKERS,
     NOTHING,
     PLENTY,
+    SCHEMA,
+    TOOL,
     USAGE,
     USAGE_COST,
     HangingProvider,
@@ -1138,3 +1150,207 @@ def test_the_usual_answer_of_the_tests_fits_into_what_is_reserved() -> None:
     """Otherwise every test here would end with the emergency stop."""
     assert isinstance(USAGE.input_tokens, int)
     assert USAGE.input_tokens < MEASURED
+
+
+# --- Tools and turns ----------------------------------------------------------------
+
+ITEMS = f'["{ANSWER}"]'
+EARLIER = EarlierAnswer(ITEMS, (CALL.call_id,), 100)
+ASKS = LlmAnswer(
+    "", truncated=False, simulated=False, tool_calls=(CALL,), earlier=EARLIER
+)
+PARTS: dict[str, Any] = {
+    "tools": (TOOL,),
+    "output": OutputSchema("findings", SCHEMA),
+    "turns": (Turn(EARLIER, (ToolResult(CALL.call_id, CONTENT),)),),
+}
+ALL_MEASURED = max_input_tokens(INSTRUCTIONS, CONTENT, **PARTS)
+
+
+def _asking(**changes: Any) -> ScriptedProvider:
+    return answering(**{"text": "", "tool_calls": (CALL,), "items": ITEMS, **changes})
+
+
+async def test_an_answer_that_only_asks_for_tools_is_an_answer(world: LlmWorld) -> None:
+    assert await world.client(_asking()).ask(world.request()) == ASKS
+
+    assert await world.statuses() == ["settled"]
+    assert await world.money() == (NOTHING, USAGE_COST)
+    (entry,) = await world.ledger()
+    assert entry.outcome == LlmOutcome.ANSWERED
+
+
+async def test_without_usage_the_limit_stands_for_what_was_written(
+    world: LlmWorld,
+) -> None:
+    result = await world.client(_asking(usage=None)).ask(world.request())
+
+    assert isinstance(result, LlmAnswer)
+    assert result.earlier is not None
+    assert result.earlier.output_tokens == MAX_OUTPUT
+    assert await world.money() == (NOTHING, IN_FULL)
+
+
+async def test_a_cut_answer_never_has_tool_calls(world: LlmWorld) -> None:
+    provider = _asking(text=ANSWER, truncated=True)
+    result = await world.client(provider).ask(world.request())
+    assert result == LlmAnswer(ANSWER, truncated=True, simulated=False)
+
+
+async def test_tool_calls_that_cannot_be_continued_are_unusable(
+    world: LlmWorld,
+) -> None:
+    result = await world.client(_asking(items=None)).ask(world.request())
+
+    assert result == LlmFailure(LlmOutcome.UNUSABLE)
+    assert await world.money() == (NOTHING, USAGE_COST)
+
+
+async def test_tools_schema_and_turns_are_sent_and_reserved_for(
+    world: LlmWorld,
+) -> None:
+    provider = answering(usage=None)
+
+    assert await world.client(provider).ask(world.request(**PARTS)) == REAL
+
+    (sent,) = provider.requests
+    assert {name: getattr(sent, name) for name in PARTS} == PARTS
+    in_full = Decimal(ALL_MEASURED * 3 + MAX_OUTPUT * 8) / 1_000_000
+    assert await world.money() == (NOTHING, in_full)
+
+
+@pytest.mark.parametrize("live", [True, False])
+@pytest.mark.parametrize("part", list(PARTS))
+async def test_every_part_counts_for_the_limit_of_a_call(
+    world: LlmWorld, part: str, live: bool
+) -> None:
+    provider = ScriptedProvider()
+    one = {part: PARTS[part]}
+    exact = max_input_tokens(INSTRUCTIONS, CONTENT, **one)
+
+    async def ask(limit: int) -> LlmResult:
+        settings = {"openai_live": live, "llm_max_input_tokens_per_call": limit}
+        client = world.client(provider, settings=settings)
+        return await client.ask(world.request(**one))
+
+    assert await ask(exact - 1) is LlmRefusal.INPUT_TOO_LARGE
+    await _nothing_happened(world)
+    assert await ask(exact) == (REAL if live else FAKE)
+
+
+async def test_half_a_character_in_a_result_is_refused_before_it_costs(
+    world: LlmWorld,
+) -> None:
+    provider = ScriptedProvider()
+    turn = Turn(EARLIER, (ToolResult(CALL.call_id, "\ud800"),))
+
+    result = await world.client(provider).ask(world.request(turns=(turn,)))
+
+    assert result is LlmRefusal.INPUT_NOT_TEXT
+    assert provider.requests == []
+    await _nothing_happened(world)
+
+
+async def test_a_scripted_simulation_is_still_a_simulation(world: LlmWorld) -> None:
+    fake = FakeProvider([(CALL,), ANSWER])
+    client = world.client(None, settings={"openai_live": False}, fake_provider=fake)
+
+    first = await client.ask(world.request(tools=(TOOL,)))
+    assert isinstance(first, LlmAnswer)
+    assert (first.simulated, first.text, first.tool_calls) == (True, "", (CALL,))
+    assert first.earlier is not None
+    turn = Turn(first.earlier, (ToolResult(CALL.call_id, CONTENT),))
+
+    second = await client.ask(world.request(tools=(TOOL,), turns=(turn,)))
+    assert second == LlmAnswer(ANSWER, truncated=False, simulated=True)
+    # The script is over.
+    assert await client.ask(world.request()) == FAKE
+    assert await world.reservations() == []
+
+
+async def test_nothing_of_a_turn_is_logged_or_stored(
+    world: LlmWorld, logs: io.StringIO
+) -> None:
+    result = await world.client(_asking()).ask(world.request(**PARTS))
+
+    assert result == ASKS
+    for place in (logs.getvalue(), repr(result), await _tables(world)):
+        for marker in MARKERS:
+            assert marker not in place
+
+
+# --- The real SDK below the client --------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("error", "outcome"),
+    [
+        (httpx2.ReadTimeout("x"), LlmOutcome.TIMEOUT),
+        (httpcore2.ConnectTimeout("x"), LlmOutcome.TIMEOUT),
+        (httpx2.RemoteProtocolError("x"), LlmOutcome.CONNECTION_LOST),
+        (httpcore2.ReadError("x"), LlmOutcome.CONNECTION_LOST),
+        # Without its reason a connect error proves nothing.
+        (httpx2.ConnectError("x"), LlmOutcome.CONNECTION_LOST),
+    ],
+    ids=repr,
+)
+async def test_an_error_of_the_sdk_is_recognised_and_charged_in_full(
+    world: LlmWorld, error: Exception, outcome: LlmOutcome
+) -> None:
+    def fail(_: httpx2.Request) -> httpx2.Response:
+        raise error
+
+    provider = OpenAIProvider(SecretStr(API_KEY), transport=httpx2.MockTransport(fail))
+
+    result = await world.client(provider).ask(world.request())
+
+    assert result == LlmFailure(outcome)
+    assert await world.money() == (NOTHING, IN_FULL)
+
+
+async def test_a_refused_connection_below_the_sdk_costs_nothing(
+    world: LlmWorld,
+) -> None:
+    with socket.socket() as taken:
+        # Taken, so nobody else gets it, but nobody listens.
+        taken.bind(("127.0.0.1", 0))
+        address = f"http://127.0.0.1:{taken.getsockname()[1]}/v1"
+        provider = OpenAIProvider(SecretStr(API_KEY), base_url=address)
+        result = await world.client(provider).ask(world.request())
+
+    assert result == LlmFailure(LlmOutcome.NEVER_CONNECTED)
+    assert await world.money() == (NOTHING, NOTHING)
+    assert await world.statuses() == ["not_charged"]
+
+
+@pytest.mark.parametrize("tier", ["priority", "default"])
+async def test_an_answer_of_another_tier_stops_everything(
+    world: LlmWorld, tier: str
+) -> None:
+    """Its price is not in the table, so nobody knows what it did cost."""
+    details = {"cached_tokens": 0, "cache_write_tokens": 0}
+    answered = {
+        "status": "completed",
+        "service_tier": tier,
+        "output": [
+            {"type": "message", "content": [{"type": "output_text", "text": ANSWER}]}
+        ],
+        "usage": {
+            "input_tokens": 100,
+            "input_tokens_details": details,
+            "output_tokens": 100,
+        },
+    }
+    transport = httpx2.MockTransport(lambda _: httpx2.Response(200, json=answered))
+    provider = OpenAIProvider(SecretStr(API_KEY), transport=transport)
+    client = world.client(provider)
+
+    result = await client.ask(world.request())
+
+    if tier == "default":
+        assert result == REAL
+        assert await world.money() == (NOTHING, USAGE_COST)
+    else:
+        assert result == LlmFailure(LlmOutcome.UNUSABLE)
+        assert await world.money() == (NOTHING, IN_FULL)
+        assert await client.ask(world.request()) is LlmRefusal.BUDGET

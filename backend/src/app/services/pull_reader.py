@@ -40,13 +40,14 @@ from app.github.tokens import InstallationToken
 from app.models import RunEnd
 from app.repositories.run_processing import RunTarget
 from app.review.context import FileContext, build_context
-from app.review.diff import ChangedFile, FileStatus, Rejected, parse_file
+from app.review.diff import ChangedFile, FileStatus, Rejected, is_safe_path, parse_file
 from app.review.filters import (
     PrLimits,
     PullFile,
     Selection,
     Skip,
     TooLarge,
+    is_secret_file,
     looks_generated,
     select_files,
 )
@@ -123,6 +124,28 @@ class PullReader:
                 return newer
             pull = newer
         return RunEnd.KEPT_CHANGING
+
+    async def read_other(
+        self,
+        token: InstallationToken,
+        target: RunTarget,
+        pull: PullState,
+        path: str,
+        still_allowed: StillAllowed,
+    ) -> str | None:
+        """A file the change does not touch, at the same commit. NOT redacted. None:
+        there is none, or it is no text or too large. ``path`` may be anything."""
+        if not is_safe_path(path) or is_secret_file(path):
+            return None
+        text = await self._pulls.get_file(
+            token,
+            github_repository_id=target.github_repository_id,
+            path=path,
+            ref=pull.head_sha,
+            max_bytes=MAX_FILE_BYTES,
+            still_allowed=still_allowed,
+        )
+        return text if isinstance(text, str) else None
 
     async def prepare(
         self,

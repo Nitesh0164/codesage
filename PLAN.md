@@ -16,10 +16,10 @@ green. Never: force-push, bypassing CI, deleting branches, paid API calls, live
 AI, real secrets, DocuMind, public deployment, destructive database changes.
 Those still need the owner.
 
-Checkpoint: Phase 5 is built, tested with simulated answers only. Open and the
+Checkpoint: Phases 5 and 6 are built, tested with simulated answers only. Open and the
 owner's: 4.6 (billing, price, both switches) and the real test transfer of 5.1
 (webhook delivery, App permissions "Contents: Read-only" and "Pull requests: Read
-and write"). Next: Phase 6.
+and write"). Next: Phase 7.
 
 ## Phase 0 — Scaffold (feat/scaffold)
 0.1 Pre-flight + monorepo skeleton
@@ -189,13 +189,19 @@ Gate: S1, S2, S3 and the event-time part of S4 are done and verified.
     OpenAIProvider on the Responses API: gpt-6-luna, reasoning.effort from
     settings (none|low|medium|high), max_output_tokens always set, function
     tools, structured output schema, retries for idempotent failures.
+    Built 2027-01-01, never called. No retries: a failed call may have cost money.
 6.2 Tools: get_diff, read_file (bounded range), search_repo, run_linter
     (ruff JSON), run_security_scan (bandit JSON).
+    Done 2027-01-01.
 6.3 Agent loop (max 8 steps) -> validated findings; merge with ruff and
     bandit, dedupe, confidence >= 0.6, max 15 comments.
+    Done 2027-01-01 (migration 0015, simulated answers only). With it the 30-day
+    deletion of 12.3, which has to exist before a real call.
 6.4 Redacted traces: Langfuse metadata only by default; tool_calls store
     path + range + hash. Log audit test: no code in logs.
+    Done 2027-01-01. Langfuse itself was not tried (needs the owner's keys).
 6.5 Prompt-injection suite (10 cases).
+    Done 2027-01-01.
 
 ## Phase 7 — Publishing (feat/inline-comments)
 7.1 One review with inline comments + suggestion blocks.

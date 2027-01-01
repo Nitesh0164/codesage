@@ -8,6 +8,7 @@ does not start with a version it has no text for.
 import ast
 import dataclasses
 import re
+from datetime import timedelta
 from pathlib import Path
 
 import pytest
@@ -26,6 +27,7 @@ from app.core.consent_text import (
 )
 from app.models import REVOKE_REASONS, Base
 from app.services.consents import ConsentService
+from app.services.retention import KEEP_CODE
 from conftest import SettingsFactory
 
 BACKEND_DIR = Path(__file__).resolve().parents[1]
@@ -358,28 +360,31 @@ def test_database_rules_and_code_agree_on_versions_and_reasons() -> None:
 # --- Consent enables nothing by itself ------------------------------------------------
 
 
-def test_no_code_talks_to_openai_yet() -> None:
-    """Consent is one of four safeguards. Until redaction, retention and
-    the budget guards exist as well, there is no code that could send
-    anything: the OpenAI SDK is not installed, nothing imports it, and the
-    one module that ever may (``app/llm/``) does not exist yet."""
-    offenders = []
-    for path in SOURCE_DIR.rglob("*.py"):
-        relative = path.relative_to(SOURCE_DIR).as_posix()
-        tree = ast.parse(path.read_text(encoding="utf-8"))
-        for node in ast.walk(tree):
-            names: list[str] = []
-            if isinstance(node, ast.Import):
-                names = [alias.name for alias in node.names]
-            elif isinstance(node, ast.ImportFrom) and node.module:
-                names = [node.module]
-            if any(n == "openai" or n.startswith("openai.") for n in names):
-                offenders.append(relative)
+def test_one_module_talks_to_openai_and_only_the_client_uses_it() -> None:
+    """Consent is one of four safeguards, with the budget guards, redaction and the
+    deletion after 30 days. All four exist. So the SDK may be there, but in one file,
+    and every call goes through the client that asks the first three."""
 
-    assert [o for o in offenders if not o.startswith("llm/")] == []
-    assert offenders == []
-    pyproject = (BACKEND_DIR / "pyproject.toml").read_text(encoding="utf-8")
-    assert not re.search(r'^\s*"openai\b', pyproject, flags=re.MULTILINE)
+    def users(module: str) -> list[str]:
+        found = []
+        for path in SOURCE_DIR.rglob("*.py"):
+            names: list[str] = []
+            for node in ast.walk(ast.parse(path.read_text(encoding="utf-8"))):
+                if isinstance(node, ast.Import):
+                    names += [alias.name for alias in node.names]
+                elif isinstance(node, ast.ImportFrom) and node.module:
+                    names.append(node.module)
+            if any(n == module or n.startswith(f"{module}.") for n in names):
+                found.append(path.relative_to(SOURCE_DIR).as_posix())
+        return sorted(found)
+
+    assert users("openai") == ["llm/openai_provider.py"]
+    # It is built in one place, and there it is handed to the client.
+    assert users("app.llm.openai_provider") == ["jobs/review_worker.py"]
+
+
+def test_what_quotes_code_is_deleted_after_30_days() -> None:
+    assert timedelta(days=30) == KEEP_CODE
 
 
 def test_real_openai_calls_stay_switched_off_by_default(

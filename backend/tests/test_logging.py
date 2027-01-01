@@ -215,7 +215,22 @@ def test_uvicorn_error_lines_use_our_pipeline(buffer: io.StringIO) -> None:
     assert line["logger"] == "uvicorn.error"
 
 
-@pytest.mark.parametrize("library", ["httpx", "httpcore"])
+def test_the_libraries_of_the_openai_sdk_stay_quiet_at_debug() -> None:
+    stream = io.StringIO()
+    configure_logging("DEBUG", "json", stream=stream)
+
+    for name in ("openai._base_client", "httpx2", "httpcore2.http11"):
+        logging.getLogger(name).debug("sent %s", SECRET)
+        logging.getLogger(name).info("sent %s", SECRET)
+        logging.getLogger(name).warning("a warning of %s", name)
+
+    assert SECRET not in stream.getvalue()
+    assert len(_lines(stream)) == 3
+
+
+@pytest.mark.parametrize(
+    "library", ["httpx", "httpcore", "httpx2", "httpcore2", "openai"]
+)
 def test_http_client_request_lines_are_dropped(
     buffer: io.StringIO, library: str
 ) -> None:
@@ -236,3 +251,29 @@ def test_console_format_renders_a_readable_line() -> None:
 
     assert "hello" in stream.getvalue()
     assert SECRET not in stream.getvalue()
+
+
+def test_a_character_the_output_cannot_hold_loses_no_line() -> None:
+    """A worker on Windows with its output in a file."""
+    raw = io.BytesIO()
+    output = io.TextIOWrapper(raw, encoding="cp1252")
+    configure_logging("INFO", "console", output)
+
+    logging.getLogger("arq.worker").info("%s \u2190 job", "1.0s")
+
+    output.flush()
+    assert b"1.0s \\u2190 job" in raw.getvalue()
+
+
+class _Broken(io.StringIO):
+    def write(self, text: str) -> int:
+        raise OSError("disk full")
+
+
+def test_a_line_that_fails_is_not_printed_somewhere_else(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    configure_logging("INFO", "console", _Broken())
+    logging.getLogger("arq.worker").info("%s", "secret-argument-marker")
+    captured = capsys.readouterr()
+    assert captured.out + captured.err == ""

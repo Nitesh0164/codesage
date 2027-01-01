@@ -9,7 +9,9 @@ from collections.abc import Iterator
 from typing import Any
 
 import httpcore
+import httpcore2
 import httpx
+import httpx2
 import pytest
 import respx
 
@@ -34,6 +36,10 @@ class InventedConnectError(httpcore.ConnectError):
     pass
 
 
+class InventedConnectError2(httpcore2.ConnectError):
+    pass
+
+
 def _caused_by(error: BaseException, cause: BaseException) -> BaseException:
     error.__cause__ = cause
     return error
@@ -41,6 +47,10 @@ def _caused_by(error: BaseException, cause: BaseException) -> BaseException:
 
 def _connecting(reason: BaseException) -> BaseException:
     return _caused_by(httpcore.ConnectError("failed"), reason)
+
+
+def _connecting2(reason: BaseException) -> BaseException:
+    return _caused_by(httpcore2.ConnectError("failed"), reason)
 
 
 def _refused() -> ConnectionRefusedError:
@@ -81,6 +91,18 @@ async def test_a_refused_connection_of_httpx_is_a_proof(
     assert prove_no_contact(above, RESERVATION) == proof
 
 
+@pytest.mark.parametrize("host", ["127.0.0.1", "localhost"])
+async def test_a_refused_connection_of_httpx2_is_a_proof(
+    closed_port: int, host: str
+) -> None:
+    """The library below the OpenAI SDK, with a ConnectError of its own."""
+    async with httpx2.AsyncClient(trust_env=False, timeout=20) as client:
+        with pytest.raises(httpx2.ConnectError) as caught:
+            await client.post(f"http://{host}:{closed_port}/", content=b"x")
+
+    assert prove_no_contact(caught.value, RESERVATION) is not None
+
+
 async def test_a_connection_that_was_opened_and_timed_out_is_no_proof(
     http_mock: respx.MockRouter,
 ) -> None:
@@ -105,6 +127,8 @@ async def test_a_connection_that_was_opened_and_timed_out_is_no_proof(
     [
         _connecting(_refused()),
         _connecting(_unknown_name()),
+        _connecting2(_refused()),
+        _connecting2(_unknown_name()),
         # How anyio reports it: a plain OSError around the reasons.
         _connecting(_caused_by(OSError("all attempts failed"), _refused())),
         _connecting(
@@ -124,8 +148,11 @@ def test_a_connection_that_was_never_opened_is_a_proof(error: BaseException) -> 
     assert (proof.reservation_id, proof.reason) == (RESERVATION, NEVER_CONNECTED)
 
 
-def test_a_connect_error_raised_again_from_none_keeps_its_reason() -> None:
-    error = httpcore.ConnectError("failed")
+@pytest.mark.parametrize("kind", [httpcore.ConnectError, httpcore2.ConnectError])
+def test_a_connect_error_raised_again_from_none_keeps_its_reason(
+    kind: type[Exception],
+) -> None:
+    error = kind("failed")
     error.__context__ = _refused()
     error.__suppress_context__ = True
 
@@ -171,6 +198,7 @@ def test_without_the_http_library_it_is_no_proof(error: BaseException) -> None:
 )
 def test_an_ambiguous_reason_is_no_proof(reason: BaseException) -> None:
     assert prove_no_contact(_connecting(reason), RESERVATION) is None
+    assert prove_no_contact(_connecting2(reason), RESERVATION) is None
 
 
 @pytest.mark.parametrize(
@@ -181,6 +209,13 @@ def test_an_ambiguous_reason_is_no_proof(reason: BaseException) -> None:
         httpcore.ConnectTimeout(),
         httpcore.RemoteProtocolError(),
         InventedConnectError(),
+        httpcore2.ReadError(),
+        httpcore2.WriteError(),
+        httpcore2.NetworkError(),
+        httpcore2.ConnectTimeout(),
+        httpcore2.RemoteProtocolError(),
+        InventedConnectError2(),
+        httpx2.ConnectError("not the one that opens connections"),
     ],
     ids=repr,
 )

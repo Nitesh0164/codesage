@@ -65,13 +65,13 @@ class FileContext:
 
 
 @dataclass(frozen=True)
-class _Row:
+class CleanRow:
     kind: LineKind
     number: int | None
     text: str
 
     def __repr__(self) -> str:
-        return f"_Row(number={self.number})"
+        return f"CleanRow(number={self.number})"
 
 
 def build_context(
@@ -94,10 +94,10 @@ def build_context(
     skip = why_skipped(file.path, previous_path=file.previous_path)
     if skip in _MAY_NOT_BE_SHOWN:
         return Rejected(None, _MAY_NOT_BE_SHOWN[skip])
-    new_lines = _lines(new_text)
+    new_lines = lines_of(new_text)
     if not _fits(file, new_lines):
         return Rejected(file.path, RejectReason.OTHER_VERSION)
-    rows, places = _rows(file, new_lines)
+    rows, places = clean_rows(file, new_lines)
     sizes = [0]
     for row in rows:
         sizes.append(sizes[-1] + len(_shown(row).encode("utf-8")))
@@ -147,7 +147,7 @@ def build_context(
     )
 
 
-def _lines(text: str) -> list[str]:
+def lines_of(text: str) -> list[str]:
     lines = text.split("\n")
     # The last line ends with \n as well. After it there is no other one.
     if lines[-1] == "":
@@ -171,9 +171,9 @@ def _fits(file: ChangedFile, new_lines: list[str]) -> bool:
     return True
 
 
-def _rows(
+def clean_rows(
     file: ChangedFile, new_lines: list[str]
-) -> tuple[list[_Row], list[tuple[int, int]]]:
+) -> tuple[list[CleanRow], list[tuple[int, int]]]:
     """Every line of both versions in the order of a diff, without secrets, and
     where in it each hunk is."""
     # (kind, number in the old version, number in the new version)
@@ -210,7 +210,7 @@ def _rows(
         else:
             assert old is not None and new is not None  # noqa: S101
             text = _cleanest(new_lines[new - 1], clean_new[new - 1], clean_old[old - 1])
-        rows.append(_Row(kind, new, text))
+        rows.append(CleanRow(kind, new, text))
     return rows, places
 
 
@@ -224,13 +224,13 @@ def _cleanest(original: str, new: str, old: str) -> str:
     return _MIXED
 
 
-def _shown(row: _Row) -> str:
+def _shown(row: CleanRow) -> str:
     number = "" if row.number is None else str(row.number)
     text = row.text.rstrip("\r")
     return f"{number:>6} {row.kind.value} {text}\n"
 
 
-def _header(rows: list[_Row]) -> str:
+def _header(rows: list[CleanRow]) -> str:
     numbers = [row.number for row in rows if row.number is not None]
     if not numbers:
         return "@@ removed lines @@\n"

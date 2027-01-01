@@ -24,6 +24,7 @@ from app.jobs.queue import (
     ACCESS_DISPATCH_JOB_NAME,
     ACCESS_SYNC_JOB_NAME,
     BUDGET_CLEAN_UP_JOB_NAME,
+    CODE_PURGE_JOB_NAME,
     QUOTA_NOTICE_JOB_NAME,
     RECOVERY_JOB_NAME,
     REVIEW_JOB_NAME,
@@ -106,6 +107,7 @@ async def test_worker_is_built_from_the_settings(
         RECOVERY_JOB_NAME,
         ACCESS_DISPATCH_JOB_NAME,
         SESSION_PURGE_JOB_NAME,
+        CODE_PURGE_JOB_NAME,
     ]
     notice = worker.functions[QUOTA_NOTICE_JOB_NAME]
     # A comment is never tried twice: the first may have been posted.
@@ -193,10 +195,12 @@ def test_worker_sweeps_at_startup_and_then_every_minute(
 ) -> None:
     worker = build_worker(make_settings(), burst=True)
 
-    sweep, dispatch, purge = worker.cron_jobs
+    sweep, dispatch, purge, code = worker.cron_jobs
     assert sweep.name == RECOVERY_JOB_NAME
     assert dispatch.name == ACCESS_DISPATCH_JOB_NAME
     assert purge.name == SESSION_PURGE_JOB_NAME
+    # Once an hour what quotes code is deleted, if it is older than 30 days.
+    assert (code.name, code.minute) == (CODE_PURGE_JOB_NAME, 47)
     # Without the run at startup, deliveries left behind by a crash would
     # wait up to a minute after every restart.
     assert sweep.run_at_startup is True

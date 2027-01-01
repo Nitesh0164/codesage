@@ -8,7 +8,9 @@ Reading: a user, through the ``RepoGrant`` of the repository. The grant says
 which repository; the statement adds which of its runs: only those recorded
 under the installation the repository belongs to NOW. A repository that was
 transferred keeps its row, so without that condition its new owner would
-read the former owner's history (see ``app.models.review_run``).
+read the former owner's history (see ``app.models.review_run``). That is
+``runs_of_grant``, and what belongs to a run (findings, tool calls) is read
+through the same statement.
 
 The manual check (``app.services.synthetic``) looks at what it caused itself,
 as the system: ``list_installation_runs``.
@@ -22,7 +24,7 @@ Nothing here changes or deletes a run, and nothing commits.
 
 from datetime import datetime
 
-from sqlalchemy import select
+from sqlalchemy import Select, select
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -89,6 +91,24 @@ async def record_skipped_run(
     return inserted.scalar_one_or_none() is not None
 
 
+def runs_of_grant(grant: RepoGrant) -> Select[tuple[int]]:
+    """THE tenant filter for everything a user is shown of a run.
+
+    Only the statement. Whoever runs it has checked the grant with
+    ``require_grant``, chooses the columns and may join what belongs to a run.
+    """
+    return (
+        effective_rows(grant.user_id, grant.fresh_after)
+        .join(ReviewRun, ReviewRun.repository_id == RepoAccess.repository_id)
+        .where(
+            RepoAccess.repository_id == grant.repository_id,
+            # Recorded under the installation that has the repository today.
+            # Never a former owner's runs.
+            ReviewRun.installation_id == Repository.installation_id,
+        )
+    )
+
+
 async def list_runs(
     session: AsyncSession, ctx: RepoGrant, *, limit: int
 ) -> list[ReviewRun]:
@@ -103,14 +123,7 @@ async def list_runs(
     if type(limit) is not int or not 1 <= limit <= MAX_ROWS:
         raise ValueError("limit is out of range")
     found = await session.execute(
-        effective_rows(grant.user_id, grant.fresh_after)
-        .join(ReviewRun, ReviewRun.repository_id == RepoAccess.repository_id)
-        .where(
-            RepoAccess.repository_id == grant.repository_id,
-            # THE tenant filter: recorded under the installation that has
-            # the repository today. Never a former owner's runs.
-            ReviewRun.installation_id == Repository.installation_id,
-        )
+        runs_of_grant(grant)
         .with_only_columns(ReviewRun)
         .order_by(ReviewRun.id.desc())
         .limit(limit)

@@ -22,6 +22,7 @@ worker. What even that does not reach (the process is killed) the sweep ends.
 
 import asyncio
 import time
+from collections.abc import Awaitable, Callable
 from datetime import timedelta
 from typing import Protocol
 
@@ -74,8 +75,15 @@ NOT_QUEUED = "not_queued"
 TAKEN_OVER = "taken_over"
 
 
+# A file the change does not touch, at the reviewed commit. NOT redacted. Permission is
+# asked in there.
+ReadFile = Callable[[str], Awaitable[str | None]]
+
+
 class Reviewer(Protocol):
-    async def review(self, prepared: PreparedReview) -> RunEnd | None:
+    async def review(
+        self, prepared: PreparedReview, read_file: ReadFile
+    ) -> RunEnd | None:
         """``None``: it was reviewed. Has to ask for permission itself before
         every call it makes."""
         ...
@@ -237,7 +245,13 @@ class RunProcessor:
         # Reading the last file took its time as well.
         if not await still_allowed():
             return RunEnd.NOT_AUTHORIZED
-        return await self._reviewer.review(prepared)
+
+        async def read_file(path: str) -> str | None:
+            return await self._reader.read_other(
+                token, target, pull, path, still_allowed
+            )
+
+        return await self._reviewer.review(prepared, read_file)
 
     async def _may_go_on(self, target: RunTarget) -> bool:
         async with self._sessions() as session:

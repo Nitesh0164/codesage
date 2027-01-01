@@ -13,6 +13,7 @@ from app.models.base import Base
 from app.models.budget_period import BudgetPeriod, BudgetPeriodKind, BudgetScope
 from app.models.budget_reservation import BudgetReservation, ReservationStatus
 from app.models.consent_text_activation import ConsentTextActivation
+from app.models.finding import StoredFinding
 from app.models.installation import Installation
 from app.models.model_price import ModelPrice
 from app.models.pull_request import PullRequest
@@ -20,6 +21,7 @@ from app.models.repo_access import PERMISSION_LEVELS, RepoAccess
 from app.models.repo_consent import REVOKE_REASONS, RepoConsent
 from app.models.repository import Repository
 from app.models.review_run import ReviewRun, ReviewRunStatus, RunEnd
+from app.models.tool_call import ToolCallRecord, ToolName, ToolOutcome
 from app.models.usage_ledger import LlmOutcome, LlmProvider, LlmTask, UsageEntry
 from app.models.user import User
 from app.models.user_credential import UserCredential
@@ -52,6 +54,10 @@ __all__ = [
     "ReviewRun",
     "ReviewRunStatus",
     "RunEnd",
+    "StoredFinding",
+    "ToolCallRecord",
+    "ToolName",
+    "ToolOutcome",
     "UsageEntry",
     "User",
     "UserCredential",

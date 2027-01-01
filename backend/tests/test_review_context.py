@@ -10,9 +10,9 @@ import pytest
 
 from app.review.context import (
     MAX_WINDOW,
+    CleanRow,
     FileContext,
     LineRange,
-    _Row,
     build_context,
 )
 from app.review.diff import ChangedFile, LineKind, Rejected, RejectReason, parse_file
@@ -317,7 +317,7 @@ def test_a_line_that_is_secret_for_two_reasons_is_hidden_completely() -> None:
 
 
 def test_the_objects_show_no_text() -> None:
-    assert repr(_Row(LineKind.ADDED, 7, "x = 1")) == "_Row(number=7)"
+    assert repr(CleanRow(LineKind.ADDED, 7, "x = 1")) == "CleanRow(number=7)"
     marker = "CONTENT" + "".join(string.ascii_uppercase[:5])
     old, new = [marker], [marker + "x"]
     assert marker not in repr(_context(old, new))

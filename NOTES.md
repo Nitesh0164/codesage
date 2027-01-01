@@ -6853,3 +6853,162 @@ call, nothing of the code stored or logged.
 - how line numbers stay right through redaction
 - why the size of a pull request is limited, and by what
 - what a state machine in the database protects against
+
+## 2027-01-01 - Phase 6 (6.1 to 6.5): the review agent
+
+### Built
+
+- A review: ruff and bandit read the changed files, the model reviews them with five
+  tools, one list comes out of both and is stored.
+- The provider for OpenAI's Responses API, behind the budget guards of Phase 4. It has
+  **never been called**: `OPENAI_LIVE=false`, no price, no key.
+- Ten prompt-injection cases, the trace of every tool call, and the deletion of stored
+  code after 30 days (from 12.3: it had to exist before a real call is possible).
+
+### Files
+
+- `app/llm/openai_provider.py`, `wire.py`: the one place that knows the SDK
+- `app/review/agent.py`: the loop; `tools.py`, `static_analysis.py`, `merge.py`,
+  `findings.py`
+- `app/services/reviewer.py`: puts them together and stores
+- `app/models/finding.py`, `tool_call.py`, migration `0015`
+- `app/services/retention.py`, `app/jobs/retention.py`
+- `app/llm/tracing.py`: numbers of each call to Langfuse, if it is set up
+
+### How it works
+
+```text
+changed files -> groups that fit into one call
+   each group:  question + tools -> answer?  -> findings
+                     ^              tool call -> run it, ask again
+   findings of the model + ruff + bandit -> merge -> at most 15 -> stored
+```
+
+**The room is shared out first.** A run has 60,000 input and 12,000 output tokens, and
+every call carries its whole conversation again. A tool may only be used while an answer
+about this group and all later groups still fit. What gets no room is counted
+(`files_left_out`), never passed over in silence.
+
+**An answer is not trusted.** It has to be JSON of our schema. Each finding has to name
+a file and lines that are in the change; otherwise that one is dropped.
+
+**A simulated answer is no review.** With the AI switched off, a stand-in answers. The run
+then ends as `ai_off` and stores nothing.
+
+### Key concepts
+
+- **Agent loop:** the model does not run anything. It asks for a tool by name, our code
+  decides, runs it, and asks again with the result.
+- **Structured output:** the schema goes into the request; the answer is validated again.
+- **Prompt injection:** text in the code that gives orders. The tests let the model OBEY
+  such orders, and check that nothing comes of it.
+- **Worst case as the measure:** one token per byte. Too much is refused, never too little
+  reserved.
+
+### Decisions
+
+- **No tool can write, approve, merge or open a connection.** *Rejected:* telling the
+  model not to. Instructions are a request, missing tools are a fact.
+- **Every file is worth more than a tool.** *Rejected:* letting the model read as it
+  likes; the first file would use up the budget.
+- **ruff and bandit with their own fixed rules,** not with the configuration of the
+  repository: that is a stranger's file.
+- **Without one reviewed file there is no review,** whatever ruff has found. *Rejected:*
+  storing that alone; it would look like a review.
+- **Langfuse gets numbers only**, never text or names, and **through one small request of
+  our own.** *Rejected:* its SDK. It starts threads, reads many environment variables
+  and registers itself for the whole process, so other libraries could report there too.
+
+### Commands (PowerShell)
+
+```powershell
+cd backend
+uv run poe db-upgrade
+uv run pytest tests/test_review_agent.py tests/test_prompt_injection.py --no-cov
+uv run poe test-up
+uv run pytest tests/test_reviewer.py --no-cov
+uv run poe test-down
+```
+
+### Interview Q&A
+
+**1. How do you protect an agent against prompt injection?**
+Assume that it works. The code is marked as data, but what counts is what the agent can
+do: read a few files of this repository, without secrets, and return a list that is
+checked. The worst result is a wrong comment.
+
+**2. How do you keep the cost of an agent under control?**
+Each call is measured and reserved before it is sent. The number of calls and tokens of a
+run is fixed, and the loop plans so that every file gets its share.
+
+**3. Why ruff and bandit next to a model?**
+They are free, fast and the same every time. The model sees what they found and adds what
+needs understanding. If both say the same, it is shown once.
+
+### Gotchas
+
+- OpenAI sends the reasoning of earlier steps encrypted. Its length says nothing about
+  its tokens, so it is counted twice. Long conversations reach 12,000 quickly: in
+  practice one or two tool calls per group.
+- A strict schema needs `extra="forbid"` and no default values. Otherwise OpenAI refuses
+  the request, and our guard charges the worst case for it.
+- **Hidden code could have looked reviewed.** A change with no room in the question, or a
+  line above 4,000 characters, was not shown to the model, but its file counted as
+  covered. An independent review found the first, a test that "failed for no reason" the
+  second. Such a file now counts as left out, and the model is told about it.
+- PostgreSQL quotes the whole row in the error of a broken CHECK. Only the kind of an
+  error may be logged.
+
+### Not verified
+
+- Langfuse: tested against a stand-in only.
+- **No real model has reviewed anything.** Whether the findings are good is a question
+  for the evals (Phase 10), and needs the owner: key, price, both switches.
+
+### Test results
+
+| Check | Result |
+|---|---|
+| Tests | 6,939 passed, 2 skipped |
+| Coverage | 99.20% (gate 80%) |
+| Mutation check | 22 mutations, 21 caught; the last one changes nothing today: a simulated answer never asks for a tool |
+| Migration `0015` on the development database | `0015 (head)`, no difference to the models |
+| API and both workers | healthy, ready, 12 of 12 installation checks, no lost log lines |
+| Real calls to OpenAI | none; no price in force |
+
+**Independent review** of the ways to spend money and to leak text, by an agent that wrote
+none of it: nothing found there. It did find the hidden-code problem above (high), fixed.
+A second review, of the traces: a paid answer could have waited long for the cost to show
+in the trace. Now it waits two seconds at most.
+
+## 2027-01-01 - Phase 6 recap
+
+**Technologies and why**
+
+| Technology | Why | How it works here |
+|---|---|---|
+| OpenAI Responses API | tools and JSON output in one interface | `store=False`: OpenAI keeps no conversation |
+| Pydantic | one model makes the schema and checks the answer | for the output and the input of each tool |
+| ruff, bandit | known problems, without cost | run as processes, on copies, with fixed rules |
+| Langfuse | what did which call cost, how long | numbers only, off by default |
+
+**Architecture after this phase**
+
+```text
+RunProcessor -> AiReviewer -> ReviewAgent -> LlmClient -> budget -> provider
+                    |             +-> Toolbox (read only)
+                    +-> ruff, bandit -> merge -> findings, tool_calls
+```
+
+**Security notes:** the SDK is imported in one file, the provider is built in one place, and
+tests fail if that changes. Logs and traces hold ids, numbers and fixed words.
+
+**Cost notes:** nothing was spent. A run can cost at most what 60,000 input and 12,000
+output tokens cost at the price the owner enters.
+
+**What I should be able to explain in an interview**
+
+- the loop of an agent, step by step, and who decides what
+- why a tool that does not exist is safer than one that is forbidden
+- how the worst case of a call is known before it is sent
+- what "simulated" means, and how it is kept apart from a real review
