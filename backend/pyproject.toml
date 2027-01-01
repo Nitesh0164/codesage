@@ -117,6 +117,8 @@ help = "Lint, check formatting and type-check. Changes no files."
 sequence = [
     { cmd = "ruff check ." },
     { cmd = "ruff format --check ." },
+    { cmd = "ruff check ../evals" },
+    { cmd = "ruff format --check ../evals" },
     { cmd = "mypy" },
 ]
 

@@ -7265,3 +7265,97 @@ three budgets.
 - why a list of allowed names is better than a list of forbidden ones
 - what the validator cannot see, with an example
 - why the tests come after the review and not before
+
+## 2027-01-01 - Phase 10 (10.1 to 10.3): how good is a review?
+
+### Built
+
+- 22 small changes with known mistakes, a program that runs the review on them, and the
+  arithmetic.
+- Measured: ruff and bandit alone. **The model is not measured**, because that costs money.
+
+### Files
+
+- `evals/cases.json`, `evals/cases/`: the changes and what a good review finds
+- `evals/metrics.py`: only arithmetic. `evals/run_evals.py`: runs and stores
+- `evals/live.py`: the same with the real model, through the normal budget guards
+- `evals/results/`: one file for each run. `backend/tests/test_evals.py`
+
+### How it works
+
+```text
+case (before, after) -> the real review code -> findings -> compared with what is known
+                     -> results file with the commit -> table for the README
+```
+
+A finding counts if the file and the kind fit and it begins at most 3 lines away.
+
+### Key concepts
+
+- **Recall:** of all mistakes, how many were found. **Precision:** of all findings, how many
+  were right. One is easy to raise at the cost of the other, so both are always shown.
+- **Confidence interval:** what the true value may be. 6 of 7 is 86%, but with so few cases
+  anything from 49% to 97% would fit.
+
+### Decisions
+
+- **Five clean changes and two with orders to the model are part of it.** Without clean
+  ones a reviewer that always complains would look good.
+- **Simulated results can never get into the README.** `table` refuses them.
+- **The Wilson interval.** *Rejected:* value plus or minus an error. For 3 of 3 that says
+  "100%, for sure".
+- **Cases in the repository.** *Rejected for now:* real pull requests on GitHub. They would
+  measure the same code and need keys.
+
+### Commands (PowerShell)
+
+```powershell
+cd backend
+uv run python ../evals/run_evals.py static
+uv run pytest tests/test_evals.py --no-cov
+```
+
+### Interview Q&A
+
+**1. How do you know that your AI reviewer is any good?**
+I do not yet, and I can say what is missing. The cases and the program are there, and the
+line to beat is measured: 35% of the mistakes without any AI.
+
+**2. Why is 86% precision not impressive here?**
+It is 6 of 7. The interval starts at 49%. And linters only report what they are sure about:
+they missed 11 of 17.
+
+**3. What does your metric not see?**
+Whether the sentence is right. Place and kind are checked. A person has to read the rest.
+
+### Gotchas
+
+- The result has to name the code that was measured. So the program was committed first
+  and the measurement second. The commit is one of the branch `feat/evals`.
+
+### Test results
+
+| Check | Result |
+|---|---|
+| Tests of the evaluation | 48 passed |
+| Mutation check | 9 of 9 caught |
+| Real calls to OpenAI | none |
+
+The full suite runs in CI for this phase: no code of the application was changed.
+
+## 2027-01-01 - Phase 10 recap
+
+**Technologies and why:** only Python. The evaluation uses the same code as a real review, so
+it measures what users would get.
+
+**Architecture after this phase:** `evals/` stands beside the application and imports it. The
+application does not know it.
+
+**Security notes:** the cases hold no real secret. What looks like one is put together when
+they are read. **Cost notes:** none. The real runs go through the same three budgets.
+
+**What I should be able to explain in an interview**
+
+- precision, recall, and why both are needed
+- why a small sample needs an interval
+- why invented numbers cannot get into the README

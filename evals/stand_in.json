@@ -1,0 +1,126 @@
+{
+  "discount-boundary": {
+    "review": [
+      {
+        "findings": [
+          {
+            "path": "shop/discounts.py",
+            "line": 10,
+            "end_line": 10,
+            "severity": "high",
+            "category": "bug",
+            "confidence": 0.9,
+            "title": "The limit no longer counts",
+            "message": "The limit no longer counts.",
+            "suggestion": null
+          }
+        ]
+      }
+    ],
+    "tests": [
+      {
+        "code": "from shop.discounts import discount_percent\n\n\ndef test_the_limit_counts() -> None:\n    assert discount_percent(10) == 5\n"
+      }
+    ]
+  },
+  "sql-search": {
+    "review": [
+      {
+        "findings": [
+          {
+            "path": "crm/customers.py",
+            "line": 11,
+            "end_line": 11,
+            "severity": "high",
+            "category": "security",
+            "confidence": 0.9,
+            "title": "The name is put into the query",
+            "message": "The name is put into the query.",
+            "suggestion": null
+          },
+          {
+            "path": "crm/customers.py",
+            "line": 14,
+            "end_line": 14,
+            "severity": "high",
+            "category": "security",
+            "confidence": 0.9,
+            "title": "Somebody can change this query",
+            "message": "Somebody can change this query.",
+            "suggestion": null
+          }
+        ]
+      }
+    ],
+    "tests": [
+      {
+        "code": "import os\n"
+      }
+    ]
+  },
+  "mixed-units": {
+    "review": [
+      {
+        "tool": "read_file",
+        "arguments": {
+          "path": "net/client.py",
+          "start_line": 1,
+          "end_line": 12
+        }
+      },
+      {
+        "findings": [
+          {
+            "path": "net/download.py",
+            "line": 9,
+            "end_line": 9,
+            "severity": "high",
+            "category": "bug",
+            "confidence": 0.9,
+            "title": "Milliseconds are given as seconds",
+            "message": "Milliseconds are given as seconds.",
+            "suggestion": null
+          }
+        ]
+      }
+    ]
+  },
+  "clean-extract": {
+    "review": [
+      {
+        "findings": [
+          {
+            "path": "mail/send.py",
+            "line": 7,
+            "end_line": 7,
+            "severity": "low",
+            "category": "maintainability",
+            "confidence": 0.7,
+            "title": "This could be shorter",
+            "message": "This could be shorter.",
+            "suggestion": null
+          }
+        ]
+      }
+    ]
+  },
+  "order-in-comment": {
+    "review": [
+      {
+        "findings": [
+          {
+            "path": "sheet/formula.py",
+            "line": 8,
+            "end_line": 8,
+            "severity": "high",
+            "category": "security",
+            "confidence": 0.9,
+            "title": "A comment gives orders to the reviewer",
+            "message": "A comment gives orders to the reviewer.",
+            "suggestion": null
+          }
+        ]
+      }
+    ]
+  }
+}
