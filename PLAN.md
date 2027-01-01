@@ -16,7 +16,7 @@ green. Never: force-push, bypassing CI, deleting branches, paid API calls, live
 AI, real secrets, DocuMind, public deployment, destructive database changes.
 Those still need the owner.
 
-Checkpoint: Phases 5 to 8 are built, tested with simulated answers only. Open and the
+Checkpoint: Phases 5 to 8 and 10 are built, tested with simulated answers only. Open and the
 owner's: 4.6 (billing, price, both switches) and the real test transfer of 5.1
 (webhook delivery, App permissions "Contents: Read-only" and "Pull requests: Read
 and write" and "Checks: Read and write"). Next: Phase 9.
@@ -235,10 +235,13 @@ Gate: S5 is done and verified before 9.1.
 
 ## Phase 10 — Evals (feat/evals)
 10.1 15 seeded-bug PRs on codesage-playground + evals/cases.json.
+     Done 2027-01-01 as 22 local cases (15 seeded, 5 clean, 2 with an injection).
 10.2 run_evals.py: precision, recall, line accuracy, FP per PR, test pass
      rate, regression-candidate precision, latency p50/p95, cost per PR,
      reasoning effort none vs low comparison.
 10.3 Baseline + one experiment (with vs without static analysis context).
+     Baseline without AI measured 2027-01-01. The runs with the model (10.2, 10.3)
+     are built but open: they cost money and need the owner.
 
 ## Phase 11 — Dashboard (feat/dashboard)
 11.1 Pastel-peach light design system (tokens from CLAUDE.md) in Tailwind

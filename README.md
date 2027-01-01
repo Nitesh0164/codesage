@@ -4,8 +4,8 @@ AI code review for GitHub pull requests: static analysis plus an LLM agent,
 with inline comments, generated pytest tests and a check run. A multi-user
 GitHub App built as a portfolio demo, not a commercial SaaS.
 
-> Status: under construction. Phase 0 (scaffold) is in progress. Nothing is
-> deployed yet. See [PLAN.md](PLAN.md) for the roadmap and
+> Status: under construction. Nothing is deployed yet, and no real model has
+> reviewed anything: everything so far was tested with simulated answers. See [PLAN.md](PLAN.md) for the roadmap and
 > [NOTES.md](NOTES.md) for the build log.
 
 ## Principles
@@ -18,6 +18,18 @@ GitHub App built as a portfolio demo, not a commercial SaaS.
   context window leave the server.
 - **Sandboxed execution.** Generated tests run only for admin-approved demo
   repositories, in a network-isolated container.
+
+## Measured quality
+
+22 small cases in `evals/`, 17 known mistakes. Measured are ruff and bandit **without** the
+AI: the line that a review by the model has to beat.
+
+| Run | Model (effort) | Static context | Precision | Recall | Right line | False positives per PR (clean PRs) | Seconds p50 / p95 | Cost per PR | Measured |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| static-analysis-only | none | - | 86% (6/7, 95% CI 49% to 97%) | 35% (6/17, 95% CI 17% to 59%) | 100% (6/6, 95% CI 61% to 100%) | 0.05 (0.20) | 0.7 / 0.8 | $0 (no model) | 2027-01-01, 3e6c44a |
+
+**The model itself is not measured yet.** That costs money and needs the owner. Few cases
+mean wide intervals: see [evals/README.md](evals/README.md) for what the numbers do not say.
 
 ## Repository layout
 
