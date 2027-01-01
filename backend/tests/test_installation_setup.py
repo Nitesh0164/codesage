@@ -245,9 +245,9 @@ def test_every_data_access_function_takes_a_context() -> None:
     assert counted["budget_reserve.py"] == 5
     # Two ways to lock, the price, the money, the end.
     assert counted["budget_settle.py"] == 5
-    # Exactly two: read the switches, and pull the emergency stop. Code never
-    # lifts a stop and never turns AI on.
-    assert counted["app_settings.py"] == 2
+    # Exactly three: read the switches, hold the one for new users, and pull the
+    # emergency stop. Code never lifts a stop and never turns AI on.
+    assert counted["app_settings.py"] == 3
     assert counted["model_prices.py"] == 3
     assert counted["account_quotas.py"] == 2
 

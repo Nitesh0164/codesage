@@ -596,6 +596,7 @@ ROUTES: tuple[Rule, ...] = (
     Rule("GET", "/api/v1/admin/users", Kind.ADMIN),
     Rule("PUT", "/api/v1/admin/switches/ai", Kind.ADMIN),
     Rule("PUT", "/api/v1/admin/switches/sandbox", Kind.ADMIN),
+    Rule("PUT", "/api/v1/admin/switches/signups", Kind.ADMIN),
     Rule("PUT", "/api/v1/admin/budget/day", Kind.ADMIN),
     Rule("PUT", "/api/v1/admin/budget/month", Kind.ADMIN),
     Rule("PUT", "/api/v1/admin/accounts/{account_id}/budget", Kind.ADMIN),

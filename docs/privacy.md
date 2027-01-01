@@ -103,6 +103,11 @@ What OpenAI really does is decided by its terms, and CodeSage cannot check it.
 | Your sessions, only as a hash | 7 days after they ended | `app/services/sessions.py` |
 | Accounts and repositories with the app: numbers and names | no end | `app/models/installation.py`, `app/models/repository.py` |
 
+If an administrator has closed CodeSage for new people and you have never signed in, nothing
+of the last sign-in step is stored: no user, no token, no session
+(`app/services/accounts.py`). GitHub still lists CodeSage among the apps you have
+authorized, until you remove it there.
+
 "No end" means: today nothing deletes it by itself. The worker deletes once an hour, so 30
 days can be an hour more (`app/jobs/retention.py`), and longer if it does not run. A copy
 of the database that somebody made before (`docs/runbook.md`) is not touched by any of

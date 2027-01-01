@@ -12,6 +12,7 @@
 
     PUT  .../switches/ai              {"on": true}
     PUT  .../switches/sandbox         {"on": true}
+    PUT  .../switches/signups         {"on": true}
     POST .../emergency-stop           (no body)
     POST .../emergency-stop/lift      {"stopped_at": "<as shown>"}
     PUT  .../budget/day, .../budget/month            {"limit_usd": "0.20"}
@@ -242,6 +243,8 @@ class AdminSettings(BaseModel):
     ai_enabled: bool
     emergency_stop: EmergencyStopState
     sandbox_enabled: bool
+    # Whether somebody who has never signed in gets in.
+    signups_enabled: bool
     # From the environment. Nothing here changes it.
     openai_live: bool
     model: str
@@ -370,6 +373,7 @@ async def _settings_now(admin: AdminContext, views: AdminViews) -> AdminSettings
             reason=switches.stop_reason,
         ),
         sandbox_enabled=switches.sandbox_enabled,
+        signups_enabled=switches.signups_enabled,
         openai_live=found.openai_live,
         model=found.model,
         reasoning_effort_review=found.effort_review,
@@ -627,6 +631,22 @@ async def set_sandbox(
 ) -> AdminSettings:
     response.headers["Cache-Control"] = "no-store"
     await actions.set_switch(admin, record, Switch.SANDBOX, on=body.on)
+    return await _settings_now(admin, views)
+
+
+@router.put(
+    "/switches/signups", response_model=AdminSettings, name="admin.signups_switch.set"
+)
+async def set_signups(
+    response: Response,
+    admin: Admin,
+    record: Record,
+    body: Annotated[SwitchRequest, Depends(body_of(SwitchRequest))],
+    actions: Actions,
+    views: Views,
+) -> AdminSettings:
+    response.headers["Cache-Control"] = "no-store"
+    await actions.set_switch(admin, record, Switch.SIGNUPS, on=body.on)
     return await _settings_now(admin, views)
 
 

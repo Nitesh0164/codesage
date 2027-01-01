@@ -44,6 +44,12 @@ a second row with the old and the new value, in the same transaction
 (`app/services/admin_actions.py`). The database refuses to change or delete a row
 (`migrations/0005_audit_log.py`).
 
+An administrator can close CodeSage for new people. Then only those who have signed in
+before, and the administrators, get in. Somebody new is sent away at the end of the
+sign-in, and nothing about them is stored (`app/services/accounts.py`). This does not keep
+anybody from installing the app at GitHub. Without consent nothing is reviewed there, and
+to give it somebody has to sign in.
+
 Outside of a developer machine sign-in is closed until the owner opens it
 (`sign_in_allowed_here` in `app/core/config.py`).
 
@@ -213,9 +219,6 @@ it after every restart of the machine.
 - A signed-in user without admin rights who sends a changing request without the CSRF
   token gets 403 below `/admin`, and not the 404 of every other case. Also this shows only
   that the area exists (`app/api/deps.py`).
-- `signups_enabled` is stored and shown in the administration, but **nothing asks for it
-  yet**: switching it off in the database keeps nobody from signing in
-  (`app/repositories/app_settings.py`).
 - Withdrawing consent does not take back the approval for the sandbox. Without consent
   nothing runs; if consent is given again, the approval is still there. Removing,
   transferring, suspending and uninstalling do end it

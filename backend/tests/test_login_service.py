@@ -549,4 +549,5 @@ def test_failure_words_are_fixed_and_url_safe() -> None:
         "access_denied",
         "github_error",
         "unavailable",
+        "signups_closed",
     }

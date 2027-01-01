@@ -78,12 +78,14 @@ def recorder(
     *,
     keys: tuple[str, ...] = (DUMMY_KEY,),
     max_sessions: int = 10,
+    admins: frozenset[int] = frozenset(),
 ) -> LoginRecorder:
     return LoginRecorder(
         factory,
         cipher(*keys),
         max_age=MAX_AGE,
         max_sessions=max_sessions,
+        admin_github_ids=admins,
         clock=clock or MovingClock(),
     )
 

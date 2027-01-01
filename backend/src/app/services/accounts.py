@@ -4,7 +4,8 @@
 has confirmed who is signing in; this writes it down, in ONE transaction:
 
     1. create the user, or refresh the labels of the existing one
-       (this locks the user's row until the commit)
+       (this locks the user's row until the commit). Somebody new is only
+       stored while ``signups_enabled`` is on, or as an administrator
     2. store the GitHub tokens, encrypted
     3. end the session this browser had before, if any
     4. create the new session
@@ -16,6 +17,10 @@ Step 1 also notes that the user's repository access should be synced (see
 All five or none: a failure anywhere rolls everything back, the sign-in
 fails, and the browser gets no cookie. There is never a user without
 tokens or a session without a user.
+
+Why the switch is asked AFTER the user was created (1): only the insert knows for
+certain whether somebody is new, also if two sign-ins run at once. If the answer is no,
+everything is rolled back, and the user was never there.
 
 Why the old session is ended (3): a sign-in always gets a brand-new token
 (no session fixation), and a browser that switches accounts does not leave
@@ -44,10 +49,11 @@ from app.core.clock import Clock, utc_now
 from app.core.config import Settings
 from app.github.oauth import GitHubOAuthClient, GitHubUser, UserTokens
 from app.repositories import sessions, user_credentials, users
+from app.repositories.app_settings import new_users_allowed
 from app.repositories.context import SystemContext
 from app.repositories.users import GitHubProfile
 from app.services.credentials import encrypt_tokens
-from app.services.login import GitHubLoginService, NewSession
+from app.services.login import GitHubLoginService, NewSession, SignupsClosedError
 
 log = structlog.get_logger(__name__)
 
@@ -70,6 +76,7 @@ class LoginRecorder:
         *,
         max_age: timedelta,
         max_sessions: int = MAX_SESSIONS_PER_USER,
+        admin_github_ids: frozenset[int] = frozenset(),
         request_access_sync: RequestAccessSync | None = None,
         clock: Clock = utc_now,
     ) -> None:
@@ -77,6 +84,9 @@ class LoginRecorder:
         self._cipher = cipher
         self._max_age = max_age
         self._max_sessions = max_sessions
+        # They get in also if nobody new does. Otherwise an administrator who has
+        # never signed in could not open it again.
+        self._admins = admin_github_ids
         self._request_access_sync = request_access_sync
         self._clock = clock
 
@@ -98,6 +108,12 @@ class LoginRecorder:
             user_id, created = await users.upsert_github_user(
                 session, SIGN_IN, profile, now
             )
+            if (
+                created
+                and user.id not in self._admins
+                and not await new_users_allowed(session, SIGN_IN)
+            ):
+                raise SignupsClosedError()
             await user_credentials.save_credential(
                 session, SIGN_IN, encrypt_tokens(self._cipher, user_id, tokens)
             )
@@ -180,6 +196,7 @@ def build_login_service(
             session_factory,
             TokenCipher(keys),
             max_age=timedelta(hours=settings.session_max_age_hours),
+            admin_github_ids=settings.admin_ids(),
             request_access_sync=request_access_sync,
         ),
     )

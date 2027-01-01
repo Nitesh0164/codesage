@@ -96,6 +96,13 @@ ACTIONS = [
         ("off", "on"),
     ),
     Action(
+        "PUT",
+        "/switches/signups",
+        {"on": False},
+        "admin.signups_switch.changed",
+        ("on", "off"),
+    ),
+    Action(
         "POST", "/emergency-stop", None, "admin.emergency_stop.changed", ("off", "on")
     ),
     Action(
@@ -389,7 +396,7 @@ async def test_nobody_else_changes_anything(s: Scene, action: Action) -> None:
 
 
 async def test_the_audit_log_shows_the_values(s: Scene) -> None:
-    await s.do(ACTIONS[3])
+    await s.do(ACTIONS[4])
 
     answer = await s.send("GET", "/audit-log")
 
@@ -472,21 +479,23 @@ async def test_off_needs_no_price_and_no_redis(s: Scene) -> None:
     for path, body in (
         ("/switches/ai", {"on": False}),
         ("/switches/sandbox", {"on": False}),
+        ("/switches/signups", {"on": False}),
         ("/emergency-stop", None),
     ):
         method = "PUT" if body else "POST"
         assert (await s.send(method, path, body)).status_code == 200, path
 
     row = await s.one("SELECT * FROM app_settings")
-    assert (row.ai_enabled, row.sandbox_enabled, row.ai_emergency_stop) == (
+    assert (row.ai_enabled, row.sandbox_enabled, row.signups_enabled) == (
         False,
         False,
-        True,
+        False,
     )
-    assert len(await s.changes()) == 3
+    assert row.ai_emergency_stop is True
+    assert len(await s.changes()) == 4
 
 
-@pytest.mark.parametrize("action", ACTIONS[:3], ids=IDS[:3])
+@pytest.mark.parametrize("action", ACTIONS[:4], ids=IDS[:4])
 async def test_without_the_row_of_switches_nothing_is_changed(
     s: Scene, action: Action, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -1014,7 +1023,8 @@ async def test_the_way_down_brings_the_old_overrun_function_back(
 async def test_the_switches_are_columns_that_exist(s: Scene) -> None:
     row = await s.one("SELECT * FROM app_settings")
     for switch in Switch:
-        assert getattr(row, switch.value) is False
+        # Only new people are welcome from the start.
+        assert getattr(row, switch.value) is (switch is Switch.SIGNUPS)
     async with s.t.world.factory() as session:
         state = await admin_changes.hold_switches(session, await s.admin())
     assert state is not None

@@ -365,6 +365,7 @@ def test_service_is_built_from_settings_alone(
         github_app_private_key_path=app_key_file,
         github_app_client_secret=DUMMY_CLIENT_SECRET,
         token_encryption_keys=DUMMY_KEY,
+        admin_github_ids="31337",
     )
 
     # Neither the Redis client nor the session factory connects here.
@@ -377,6 +378,8 @@ def test_service_is_built_from_settings_alone(
     # What is written down after a sign-in is the real thing, not a stand-in.
     assert isinstance(service._complete, LoginRecorder)
     assert service._complete._max_age == timedelta(hours=settings.session_max_age_hours)
+    # They get in while nobody new does.
+    assert service._complete._admins == settings.admin_ids() == {31337}
     assert build_login_service(make_settings(), Redis(), sessions) is None
     for text in (repr(vars(service)), repr(vars(service._complete))):
         assert DUMMY_CLIENT_SECRET not in text

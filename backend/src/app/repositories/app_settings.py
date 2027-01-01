@@ -1,5 +1,8 @@
 """``app_settings``: the switches as they are right now, and pulling the stop.
 
+Whether somebody new may sign in is asked on its own (``new_users_allowed``), because
+that answer has to hold until the user is stored.
+
 ``pull_emergency_stop`` is the only change code can make: towards the safe
 side. Lifting a stop and every other switch is for a person
 (``app.repositories.admin_changes``).
@@ -60,6 +63,22 @@ async def read_switches(session: AsyncSession, ctx: SystemContext) -> Switches:
         signups_enabled=row.signups_enabled,
         ai_emergency_stop=row.ai_emergency_stop,
     )
+
+
+async def new_users_allowed(session: AsyncSession, ctx: SystemContext) -> bool:
+    """Asked in the transaction that creates a user, and true until its end.
+
+    ``FOR SHARE``: whoever switches it off waits until this user is committed, and who
+    comes later waits for the switch. So once "off" is answered, nobody gets in any
+    more. Without the row nobody does.
+    """
+    _require(ctx)
+    found = await session.scalar(
+        select(AppSettings.signups_enabled)
+        .where(AppSettings.id == THE_ROW)
+        .with_for_update(read=True)
+    )
+    return found is True
 
 
 async def pull_emergency_stop(

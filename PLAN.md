@@ -16,10 +16,10 @@ green. Never: force-push, bypassing CI, deleting branches, paid API calls, live
 AI, real secrets, DocuMind, public deployment, destructive database changes.
 Those still need the owner.
 
-Checkpoint: Phases 5 to 10 are built, tested with simulated answers only. Open and the
+Checkpoint: Phases 5 to 11 are built, tested with simulated answers only. Open and the
 owner's: 4.6 (billing, price, both switches) and the real test transfer of 5.1
 (webhook delivery, App permissions "Contents: Read-only" and "Pull requests: Read
-and write" and "Checks: Read and write"). Next: Phase 11.
+and write" and "Checks: Read and write"). Next: Phase 12.
 
 ## Phase 0 — Scaffold (feat/scaffold)
 0.1 Pre-flight + monorepo skeleton
@@ -247,6 +247,7 @@ ARM64 (production machine). Brought forward: server side of 11.3 and 11.4, 12.1,
      are built but open: they cost money and need the owner.
 
 ## Phase 11 — Dashboard (feat/dashboard)
+Done 2027-01-02, looked at in a browser with invented data.
 11.1 Pastel-peach light design system (tokens from CLAUDE.md) in Tailwind
      config + shadcn theme. No dark mode, no violet or indigo.
 11.2 Landing, login, overview, repositories (with consent flow),
