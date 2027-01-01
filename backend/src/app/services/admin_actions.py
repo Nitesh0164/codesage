@@ -62,6 +62,7 @@ STOP_REASON = "switched on by an administrator"
 _SWITCH_ACTIONS = {
     Switch.AI: "admin.ai_switch.changed",
     Switch.SANDBOX: "admin.sandbox_switch.changed",
+    Switch.SIGNUPS: "admin.signups_switch.changed",
 }
 ACCOUNT_TARGET = "github_account"
 
@@ -139,7 +140,11 @@ class AdminActions:
         async with self._sessions() as session, session.begin():
             now = await admin_reads.database_now(session, admin)
             state = await self._hold_switches(session, admin)
-            was = state.ai_enabled if switch is Switch.AI else state.sandbox_enabled
+            was = {
+                Switch.AI: state.ai_enabled,
+                Switch.SANDBOX: state.sandbox_enabled,
+                Switch.SIGNUPS: state.signups_enabled,
+            }[switch]
             if was is on:
                 return
             if on and switch is Switch.AI:

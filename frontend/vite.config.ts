@@ -1,6 +1,7 @@
 // defineConfig comes from vitest/config (not vite) so the `test` block below
 // is type-checked. Vitest reuses this same file, so tests and the dev server
 // transform code identically.
+import tailwindcss from '@tailwindcss/vite'
 import react from '@vitejs/plugin-react'
 import { defineConfig } from 'vitest/config'
 
@@ -19,7 +20,7 @@ const apiProxy = Object.fromEntries(
 )
 
 export default defineConfig({
-  plugins: [react()],
+  plugins: [react(), tailwindcss()],
   server: {
     // Loopback only: the dev server is not reachable from the network.
     host: '127.0.0.1',
@@ -39,5 +40,8 @@ export default defineConfig({
     // jsdom gives tests a browser-like `document` inside Node.
     environment: 'jsdom',
     setupFiles: ['./src/test/setup.ts'],
+    // Otherwise every stylesheet is empty in a test. This one is read as text, to
+    // compute the contrast of its colours.
+    css: { include: [/index\.css/] },
   },
 })

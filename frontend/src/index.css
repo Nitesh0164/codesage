@@ -1,42 +1,83 @@
-/* Design tokens from CLAUDE.md (pastel peach, light theme only).
-   Only the tokens this page uses are defined; the full system arrives with
-   Tailwind in Phase 11. */
-:root {
-  color-scheme: light;
+@import 'tailwindcss';
+
+/* The design tokens of CLAUDE.md ("Frontend rules"): light only, pastel peach with
+   warm neutrals. `--color-*: initial` removes every colour that Tailwind brings along,
+   so a class for a colour that is not in this list simply does not exist here.
+   Which text may stand on which background is checked in theme/theme.test.ts. */
+@theme {
+  --color-*: initial;
 
   --color-background: #fffcfa;
-  --color-text: #1f1a17;
-  --color-text-muted: #6b625c;
+  --color-surface: #ffffff;
+  --color-subtle: #faf6f3;
+  --color-border: #ede6e1;
+  --color-ink: #1f1a17;
+  --color-muted: #6b625c;
 
-  font-family:
-    system-ui,
-    -apple-system,
-    'Segoe UI',
-    Roboto,
-    sans-serif;
-  line-height: 1.5;
+  --color-peach-50: #fff4ee;
+  --color-peach-100: #fde7dc;
+  --color-peach-200: #f9d2bf;
+  --color-peach-300: #f4b79b;
+  /* Links and active text. */
+  --color-peach-ink: #9a4421;
+
+  --color-primary: #f4b79b;
+  --color-primary-hover: #f0a582;
+
+  --color-critical: #b42318;
+  --color-critical-soft: #fef3f2;
+  --color-high: #b54708;
+  --color-high-soft: #fffaeb;
+  --color-medium: #8a5a00;
+  --color-medium-soft: #fff8e6;
+  --color-low: #475467;
+  --color-low-soft: #f2f4f7;
+
+  /* The fonts of the system: nothing is loaded from anywhere. */
+  --font-sans: system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif;
 }
 
-body {
-  margin: 0;
-  min-height: 100vh;
-  background: var(--color-background);
-  color: var(--color-text);
-}
+@layer base {
+  :root {
+    color-scheme: light;
+  }
 
-.shell {
-  max-width: 40rem;
-  margin: 0 auto;
-  padding: 4rem 1.5rem;
-}
+  *,
+  ::before,
+  ::after {
+    border-color: var(--color-border);
+  }
 
-.shell h1 {
-  margin: 0 0 0.5rem;
-  font-size: 2rem;
-  font-weight: 600;
-}
+  body {
+    min-height: 100vh;
+    background: var(--color-background);
+    color: var(--color-ink);
+  }
 
-.shell p {
-  margin: 0;
-  color: var(--color-text-muted);
+  /* While a dialog is open. The library would add this as a style element, and the
+     Content-Security-Policy (Caddyfile) allows none. The attribute is its own. */
+  body[data-scroll-locked] {
+    overflow: hidden;
+  }
+
+  :focus-visible {
+    outline: 2px solid var(--color-peach-ink);
+    outline-offset: 2px;
+  }
+
+  /* A heading gets the focus after a change of page, so that a screen reader says
+     where one is. It is nothing to press, so it needs no ring. */
+  h1:focus-visible {
+    outline: none;
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    *,
+    ::before,
+    ::after {
+      animation-duration: 0.01ms !important;
+      animation-iteration-count: 1 !important;
+      transition-duration: 0.01ms !important;
+    }
+  }
 }

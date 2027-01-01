@@ -35,6 +35,7 @@ class Switch(StrEnum):
 
     AI = "ai_enabled"
     SANDBOX = "sandbox_enabled"
+    SIGNUPS = "signups_enabled"
 
 
 @dataclass(frozen=True)

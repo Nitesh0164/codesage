@@ -64,6 +64,13 @@ class LoginFailure(StrEnum):
     GITHUB_ERROR = "github_error"
     # GitHub or Redis could not be reached. Trying again may work.
     UNAVAILABLE = "unavailable"
+    # Nobody new gets in at the moment.
+    SIGNUPS_CLOSED = "signups_closed"
+
+
+class SignupsClosedError(Exception):
+    """Raised by the completion for somebody who has never signed in. Nothing was
+    stored. Nobody is told why it is closed."""
 
 
 @dataclass(frozen=True)
@@ -193,6 +200,9 @@ class GitHubLoginService:
             user = await self._oauth.get_user(tokens.access_token)
             fields["step"] = "complete"
             granted = await self._complete(user, tokens, previous_session)
+        except SignupsClosedError:
+            # Not even the id: nothing is kept about somebody who was sent away.
+            failure = LoginFailure.SIGNUPS_CLOSED
         except OAuthExchangeError as exc:
             failure = LoginFailure.GITHUB_ERROR
             fields = {

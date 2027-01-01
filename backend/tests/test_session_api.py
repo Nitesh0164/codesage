@@ -532,6 +532,7 @@ def test_no_changing_route_can_skip_the_check(make_settings: SettingsFactory) ->
         ("/admin/repositories/{repository_id}/sandbox-approval", "PUT"),
         ("/admin/switches/ai", "PUT"),
         ("/admin/switches/sandbox", "PUT"),
+        ("/admin/switches/signups", "PUT"),
         ("/auth/logout", "POST"),
         # Giving and withdrawing a repository's consent (Phase 3.2).
         ("/repos/{repo_id}/consent", "DELETE"),

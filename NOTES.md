@@ -7489,3 +7489,114 @@ limits of its run.
 - the two containers, and why there are two
 - why the host could be reached from an "internal" network
 - what happens if consent is withdrawn while a test is running
+
+## 2027-01-02 - Phase 11 (11.1 to 11.4): the dashboard
+
+### Built
+
+- Pages: start, sign-in, overview, repositories with the consent, reviews, one review with
+  findings, generated tests and cost, own usage, and the administration
+- The switch for new accounts works. It was stored and shown before, and kept nobody out
+
+### Files
+
+- `frontend/src/api/`: the one client, types, queries. `frontend/src/pages/`: one file a page
+- `frontend/src/index.css`: every colour as a token. `src/theme/theme.test.ts` checks them
+- `backend/tests/test_frontend_words.py`: compares the words of both sides
+- `app/services/accounts.py`: who new may come in
+
+### How it works
+
+```text
+page -> query (TanStack) -> api client -> /api/v1 (same address, session cookie)
+change -> client adds the CSRF token -> server decides -> affected queries load again
+```
+
+The pages decide nothing. What is hidden in the browser is also refused by the server.
+
+### Key concepts
+
+- **Server state:** data that belongs to the server. TanStack Query loads it, keeps it and
+  renews it, so no page has a copy that gets old.
+- **CSRF token:** a second secret in a header. A foreign page can send our cookie, but cannot
+  read this token.
+- **Contrast:** 4.5:1 between text and background, computed by a test from the style sheet.
+
+### Decisions
+
+- **Text from a repository or the AI is always shown as text.** *Rejected:* rendering it as
+  Markdown. A finding could then bring links and pictures of a stranger into our page.
+- **No Shiki and no Recharts.** At most five lines of code and a few bars: plain HTML does it,
+  with less to load and a stricter content policy.
+- **Money stays a text with all its digits.** *Rejected:* numbers of JavaScript, which round.
+- **The switch for new accounts is asked after the user was inserted.** Only the insert knows
+  for certain who is new. A "no" rolls everything back.
+
+### Commands (PowerShell)
+
+```powershell
+cd backend; uv run poe dev              # terminal 1
+cd frontend; npm.cmd ci; npm.cmd run dev   # terminal 2, then http://127.0.0.1:5174
+npm.cmd run lint; npm.cmd test; npm.cmd run build
+```
+
+### Interview Q&A
+
+**1. Why is there no token in the browser's storage?**
+Any script on the page could read it. The session is in an HttpOnly cookie, which scripts
+cannot read.
+
+**2. How do you keep frontend and backend from drifting apart?**
+A test reads the words of both, for example each way a review can end. A new one without a
+sentence for the user fails the build.
+
+**3. What happens if an administrator opens the page of somebody without rights?**
+The server answers 404, as for an address that does not exist. Hiding the menu is a courtesy.
+
+### Gotchas
+
+- A switch that is stored and shown, but asked by nobody, looks finished. It was found only
+  when somebody wrote down what it does.
+- Headless browsers have a minimum width. Phone width was looked at in frames of 390 pixels.
+
+### Not verified
+
+- The pages with a real review: all data in the browser check was invented
+
+### Test results
+
+- Backend: 9,026 passed, 31 skipped, coverage 99.42 %. Dashboard: 340 passed, build clean
+- Mutations: backend 8 of 8 caught, dashboard 6 of 7. The seventh changes nothing (at the
+  limit both ways give 100 %)
+- The computer stopped the mutation run for lack of memory, in the middle of a mutation. The
+  changed file was found by comparing with the copy, restored, and the run repeated
+- Most pages looked at in Edge, wide and at phone width, with invented data. Signed out, the
+  pages were also tried with the real API
+
+## 2027-01-02 - Phase 11 recap
+
+**Technologies and why**
+
+| Technology | Why | How it works here |
+|---|---|---|
+| React, TypeScript | pages from parts, with checked types | one file a page |
+| Vite | fast start and build | also passes `/api` and `/auth` on, in development |
+| TanStack Query | loading, errors, renewal | one file of queries |
+| Tailwind, shadcn/ui | one set of tokens, accessible dialogs | only the parts we use are copied in |
+| Vitest, Testing Library | tests like a user | `fetch` is a stand-in |
+
+**Architecture after this phase**
+
+```text
+browser -> Vite (later Caddy) -> API -> services -> PostgreSQL
+```
+
+**Security notes:** same address for pages and API, so no CORS. Foreign text is never HTML.
+
+**Cost notes:** a page never starts a paid call. "Review again" can, within the quota.
+
+**What I should be able to explain in an interview**
+
+- why the browser holds no token, and what CSRF is
+- what happens between a click on "Withdraw consent" and the new page
+- why hiding a button is not security

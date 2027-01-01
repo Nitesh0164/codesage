@@ -11,6 +11,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.models import AppSettings
 from app.repositories.app_settings import (
     Switches,
+    new_users_allowed,
     pull_emergency_stop,
     read_switches,
 )
@@ -196,6 +197,8 @@ async def test_only_the_system_reads_the_switches(ctx: Any) -> None:
     session: Any = None
     with pytest.raises(TypeError, match="a SystemContext is required"):
         await read_switches(session, ctx)
+    with pytest.raises(TypeError, match="a SystemContext is required"):
+        await new_users_allowed(session, ctx)
 
 
 # --- Pulling the stop ----------------------------------------------------------------

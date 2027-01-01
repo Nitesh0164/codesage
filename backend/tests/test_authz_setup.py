@@ -209,12 +209,18 @@ def test_the_app_builds_its_admin_service_from_the_settings_only() -> None:
 
     assert source.count("AdminService(") == 1
     assert "admin_github_ids=settings.admin_ids()" in source
-    # ... and nothing else reads the setting.
-    assert _files_with("admin_ids(") == ["core/config.py", "main.py"]
+    # ... and nothing else reads the setting. Only the sign-in lets an administrator
+    # in while nobody new gets in. That gives no rights.
+    assert _files_with("admin_ids(") == [
+        "core/config.py",
+        "main.py",
+        "services/accounts.py",
+    ]
     assert _files_with("admin_github_ids") == [
         "core/config.py",
         "main.py",
         "repositories/context.py",
+        "services/accounts.py",
         "services/admin.py",
     ]
 
@@ -714,6 +720,7 @@ def test_no_admin_route_lives_outside_the_admin_router(
         "/api/v1/admin/settings",
         "/api/v1/admin/switches/ai",
         "/api/v1/admin/switches/sandbox",
+        "/api/v1/admin/switches/signups",
         "/api/v1/admin/users",
     ]
 
@@ -733,6 +740,7 @@ def test_every_admin_route_has_a_fixed_action_name() -> None:
         "admin.users.read",
         "admin.ai_switch.set",
         "admin.sandbox_switch.set",
+        "admin.signups_switch.set",
         "admin.emergency_stop.set",
         "admin.emergency_stop.lift",
         "admin.day_limit.set",

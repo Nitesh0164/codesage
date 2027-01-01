@@ -210,7 +210,7 @@ Set-Location ..\frontend
 npm.cmd run dev                # terminal 2: the frontend on 5174
 ```
 
-Then open `http://127.0.0.1:5174/auth/github/login` in the browser. The
+Then open `http://127.0.0.1:5174` in the browser and sign in. The
 frontend dev server passes `/auth` and `/api` on to the API, so pages, API
 and sign-in share one address, as they will behind Caddy. Use `127.0.0.1`,
 not `localhost`: a cookie belongs to one host name.
@@ -402,7 +402,7 @@ they exist only where sign-in is allowed (this machine).
 | `GET .../runs/{run_id}`, and `/findings`, `/tool-calls`, `/usage` under it | the same | one review, what it found, what the model looked at, what it did cost |
 | `GET /api/v1/admin/repositories` | an administrator | every repository of every account |
 | `GET /api/v1/admin/audit-log` | an administrator | what administrators did, newest first; `?before=`, `?changes_only=true` |
-| more under `/api/v1/admin/` | an administrator | settings, budgets, reservations, accounts, users; switches, lower limits, quotas, sandbox approvals, emergency stop |
+| more under `/api/v1/admin/` | an administrator | settings (AI, sandbox, new accounts), budgets, reservations, accounts, users; switches, lower limits, quotas, sandbox approvals, emergency stop |
 | `GET /api/v1/usage` | a signed-in user | quota and spending of the own account |
 
 **One rule for users: `require_repo_access(user, repo_id, min_permission)`.**

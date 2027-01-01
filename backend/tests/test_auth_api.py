@@ -23,7 +23,7 @@ from app.core.config import Settings
 from app.core.logging import configure_logging
 from app.github.oauth import GitHubOAuthClient
 from app.main import create_app
-from app.services.login import GitHubLoginService
+from app.services.login import GitHubLoginService, SignupsClosedError
 from support.keys import DUMMY_KEY
 from support.oauth import (
     BASE_URL,
@@ -360,6 +360,30 @@ async def test_sign_in_that_cannot_be_stored_sets_no_session_cookie(
 
     assert response.headers["location"] == f"{BASE_URL}/login?error=unavailable"
     assert SESSION_COOKIE not in response.headers.get("set-cookie", "")
+
+
+async def test_somebody_new_is_told_that_it_is_closed(
+    browser: httpx.AsyncClient,
+    completion: MemoryCompletion,
+    http_mock: respx.MockRouter,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    configure_logging("INFO", "json")
+    mock_exchange(http_mock)
+    mock_user(http_mock)
+    completion.fail = SignupsClosedError()
+    state = await _sign_in(browser)
+    capsys.readouterr()
+
+    response = await browser.get(CALLBACK, params={"code": DUMMY_CODE, "state": state})
+
+    assert response.status_code == 302
+    assert response.headers["location"] == f"{BASE_URL}/login?error=signups_closed"
+    assert SESSION_COOKIE not in response.headers.get("set-cookie", "")
+    logged = capsys.readouterr().out
+    assert '"outcome": "signups_closed"' in logged
+    # Nothing is kept about somebody who was sent away.
+    assert str(GITHUB_USER_ID) not in logged
 
 
 async def test_callback_without_the_cookie_is_refused(

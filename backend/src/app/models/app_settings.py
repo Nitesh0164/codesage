@@ -16,6 +16,9 @@ NEW stop even if one is on: new time, and this as the reason (migration ``0017``
 who presses the button, and an answer that cannot be stored yet, change nothing of a
 stop that is on.
 
+``signups_enabled`` is about people who have never signed in. Everybody else, and the
+administrators, get in whatever it says (``app.services.accounts``).
+
 The row cannot be deleted. If it is missing all the same, every switch counts
 as off and nothing can be reserved.
 """

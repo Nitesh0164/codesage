@@ -24,7 +24,9 @@ from app.repositories import repo_access as access_queries
 from app.repositories import sessions as session_queries
 from app.repositories import user_credentials as credential_queries
 from app.repositories import users as user_queries
+from app.repositories.app_settings import new_users_allowed
 from app.services.accounts import MAX_SESSIONS_PER_USER, SIGN_IN, LoginRecorder
+from app.services.login import SignupsClosedError
 from support.accounts import (
     MAX_AGE,
     OTHER_GITHUB_USER_ID,
@@ -720,3 +722,136 @@ async def test_query_without_a_context_is_refused_before_it_runs(
     # No session is needed to find out: the check comes first.
     with pytest.raises(TypeError, match="SystemContext"):
         await query(None, ctx, *by_position, **by_keyword)
+
+
+# --- Nobody new, at the moment -------------------------------------------------------
+
+CLOSE = "UPDATE app_settings SET signups_enabled = false"
+
+
+async def _sql(factory: SessionFactory, *statements: str) -> None:
+    async with factory() as session, session.begin():
+        for statement in statements:
+            await session.execute(text(statement))
+
+
+async def _nothing_stored(factory: SessionFactory) -> bool:
+    return not (
+        await all_users(factory)
+        or await all_credentials(factory)
+        or await all_sessions(factory)
+    )
+
+
+@pytest.mark.parametrize(
+    "why",
+    [
+        (CLOSE,),
+        # Without the row nobody knows, so it is closed.
+        (
+            "SET LOCAL session_replication_role = replica",
+            "DELETE FROM app_settings",
+        ),
+    ],
+    ids=["switched off", "no row"],
+)
+async def test_nobody_new_is_stored_while_it_is_closed(
+    session_factory: SessionFactory, why: tuple[str, ...]
+) -> None:
+    await _sql(session_factory, *why)
+    queued: list[int] = []
+
+    async def queue(user_id: int) -> bool:
+        queued.append(user_id)
+        return True
+
+    sign_in = LoginRecorder(
+        session_factory, cipher(), max_age=MAX_AGE, request_access_sync=queue
+    )
+
+    with pytest.raises(SignupsClosedError) as caught:
+        await sign_in(github_user(), user_tokens(), None)
+
+    assert str(caught.value) == ""
+    assert await _nothing_stored(session_factory)
+    assert queued == []
+
+
+async def test_whoever_was_here_before_still_gets_in(
+    session_factory: SessionFactory, sign_in: LoginRecorder
+) -> None:
+    await sign_in(github_user(), user_tokens(), None)
+    await _sql(session_factory, CLOSE)
+
+    await sign_in(github_user(login="renamed"), user_tokens(), None)
+
+    assert [user.github_login for user in await all_users(session_factory)] == [
+        "renamed"
+    ]
+    assert len(await active_sessions(session_factory)) == 2
+
+
+async def test_an_administrator_gets_in_for_the_first_time(
+    session_factory: SessionFactory,
+) -> None:
+    await _sql(session_factory, CLOSE)
+    sign_in = recorder(session_factory, admins=frozenset({GITHUB_USER_ID}))
+
+    await sign_in(github_user(), user_tokens(), None)
+    with pytest.raises(SignupsClosedError):
+        await sign_in(github_user(OTHER_GITHUB_USER_ID), user_tokens(), None)
+
+    (user,) = await all_users(session_factory)
+    assert user.github_user_id == GITHUB_USER_ID
+
+
+async def test_a_refusal_leaves_the_session_of_this_browser_alone(
+    session_factory: SessionFactory, sign_in: LoginRecorder
+) -> None:
+    mine = await sign_in(github_user(), user_tokens(), None)
+    await _sql(session_factory, CLOSE)
+
+    with pytest.raises(SignupsClosedError):
+        await sign_in(github_user(OTHER_GITHUB_USER_ID), user_tokens(), mine.token)
+
+    (session,) = await active_sessions(session_factory)
+    assert session.token_sha256 == session_token_hash(mine.token)
+
+
+async def test_a_sign_in_waits_for_somebody_who_is_closing_it(
+    committing_sessions: SessionFactory,
+) -> None:
+    async with committing_sessions() as session, session.begin():
+        await session.execute(text(CLOSE))
+        new = asyncio.create_task(
+            recorder(committing_sessions)(github_user(), user_tokens(), None)
+        )
+        done, _ = await asyncio.wait({new}, timeout=0.5)
+        assert not done
+
+    with pytest.raises(SignupsClosedError):
+        await new
+    assert await _nothing_stored(committing_sessions)
+
+
+async def test_closing_it_waits_for_a_sign_in_under_way(
+    committing_sessions: SessionFactory,
+) -> None:
+    """So nobody new appears after an administrator was told that it is closed."""
+    async with committing_sessions() as session, session.begin():
+        assert await new_users_allowed(session, SIGN_IN) is True
+        closing = asyncio.create_task(_sql(committing_sessions, CLOSE))
+        done, _ = await asyncio.wait({closing}, timeout=0.5)
+        assert not done
+    await closing
+
+
+async def test_two_new_people_at_once_do_not_wait_for_each_other(
+    committing_sessions: SessionFactory,
+) -> None:
+    async with committing_sessions() as session, session.begin():
+        assert await new_users_allowed(session, SIGN_IN) is True
+        await asyncio.wait_for(
+            recorder(committing_sessions)(github_user(), user_tokens(), None), 5
+        )
+    assert len(await all_users(committing_sessions)) == 1
