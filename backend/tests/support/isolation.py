@@ -34,6 +34,7 @@ from collections.abc import Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import datetime
+from decimal import Decimal
 from enum import StrEnum
 from typing import Any
 
@@ -61,9 +62,11 @@ from app.services.installations import InstallationSyncService, SyncResult
 from app.services.pull_requests import PullRequestIntake
 from app.services.repo_authz import RepoAuthorizer
 from app.services.repositories import RepositoryService
+from app.services.rerun import RerunService
 from app.services.review_quota import QuotaDefaults
 from app.services.run_views import RunViewService
 from app.services.sessions import SessionService, SignedInUser
+from app.services.usage_views import UsageViewService
 from app.services.webhook_processing import WebhookProcessor, build_handlers
 from support.access import (
     MAX_AGE,
@@ -557,6 +560,7 @@ ROUTES: tuple[Rule, ...] = (
     Rule("POST", "/auth/logout", Kind.SESSION),
     Rule("GET", "/api/v1/me", Kind.SESSION),
     Rule("GET", "/api/v1/repos", Kind.SESSION),
+    Rule("GET", "/api/v1/usage", Kind.SESSION),
     Rule("GET", "/api/v1/consent-text", Kind.SIGNED_IN),
     Rule("GET", "/api/v1/repos/{repo_id}", Kind.REPOSITORY, Permission.READ),
     Rule("GET", "/api/v1/repos/{repo_id}/consent", Kind.REPOSITORY, Permission.READ),
@@ -573,10 +577,34 @@ ROUTES: tuple[Rule, ...] = (
             "/{run_id}/findings",
             "/{run_id}/tool-calls",
             "/{run_id}/usage",
+            "/{run_id}/tests",
         )
+    ),
+    Rule(
+        "POST",
+        "/api/v1/repos/{repo_id}/runs/{run_id}/rerun",
+        Kind.REPOSITORY,
+        Permission.WRITE,
     ),
     Rule("GET", "/api/v1/admin/audit-log", Kind.ADMIN),
     Rule("GET", "/api/v1/admin/repositories", Kind.ADMIN),
+    Rule("GET", "/api/v1/admin/settings", Kind.ADMIN),
+    Rule("GET", "/api/v1/admin/budget", Kind.ADMIN),
+    Rule("GET", "/api/v1/admin/reservations", Kind.ADMIN),
+    Rule("GET", "/api/v1/admin/accounts", Kind.ADMIN),
+    Rule("GET", "/api/v1/admin/sandbox-approvals", Kind.ADMIN),
+    Rule("GET", "/api/v1/admin/users", Kind.ADMIN),
+    Rule("PUT", "/api/v1/admin/switches/ai", Kind.ADMIN),
+    Rule("PUT", "/api/v1/admin/switches/sandbox", Kind.ADMIN),
+    Rule("PUT", "/api/v1/admin/budget/day", Kind.ADMIN),
+    Rule("PUT", "/api/v1/admin/budget/month", Kind.ADMIN),
+    Rule("PUT", "/api/v1/admin/accounts/{account_id}/budget", Kind.ADMIN),
+    Rule("PUT", "/api/v1/admin/accounts/{account_id}/quota", Kind.ADMIN),
+    Rule(
+        "PUT", "/api/v1/admin/repositories/{repository_id}/sandbox-approval", Kind.ADMIN
+    ),
+    Rule("POST", "/api/v1/admin/emergency-stop", Kind.ADMIN),
+    Rule("POST", "/api/v1/admin/emergency-stop/lift", Kind.ADMIN),
     *(
         Rule(method, "/api/v1/admin/{rest:path}", Kind.ADMIN)
         for method in _ADMIN_METHODS
@@ -1561,6 +1589,7 @@ TENANT_TABLES = (
     "findings",
     "tool_calls",
     "generated_tests",
+    "sandbox_executions",
     "users",
     "user_credentials",
     "sessions",
@@ -1607,6 +1636,21 @@ def attach_services(
         factory, max_age=MAX_AGE, text_version=LATEST_VERSION, clock=clock
     )
     app.state.run_view_service = RunViewService(factory, max_age=MAX_AGE, clock=clock)
+    jobs = FakeJobQueue()
+    app.state.rerun_service = RerunService(
+        factory,
+        max_age=MAX_AGE,
+        text_version=LATEST_VERSION,
+        quota=QuotaDefaults(10, 30),
+        enqueue=jobs.enqueue_review_run,
+        clock=clock,
+    )
+    app.state.usage_view_service = UsageViewService(
+        factory,
+        quota=QuotaDefaults(10, 30),
+        account_month_usd=Decimal("0.5"),
+        clock=clock,
+    )
     app.state.admin_service = AdminService(
         factory,
         admin_github_ids=frozenset(PEOPLE[key].github_user_id for key in admins),
@@ -1633,7 +1677,7 @@ def attach_services(
         ),
         clock=clock,
     )
-    app.state.job_queue = FakeJobQueue()
+    app.state.job_queue = jobs
     app.state.redis = _Pong()
     if engine is not None:
         app.state.engine = engine

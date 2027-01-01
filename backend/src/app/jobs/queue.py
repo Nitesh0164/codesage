@@ -23,11 +23,15 @@ QUOTA_NOTICE_JOB_NAME = "post_quota_notice"
 BUDGET_CLEAN_UP_JOB_NAME = "clean_up_reservations"
 REVIEW_JOB_NAME = "process_review_run"
 REVIEW_RECOVERY_JOB_NAME = "recover_reviews"
+SANDBOX_JOB_NAME = "run_generated_tests"
+SANDBOX_RECOVERY_JOB_NAME = "recover_sandbox"
 
 # Reviews wait in a queue of their own, for a worker of their own. One takes
 # minutes, and webhooks must not wait for it. (arq also blocks the id of a job
 # whose worker was killed for as long as the LONGEST job may take.)
 REVIEW_QUEUE = "codesage:reviews"
+# And the sandbox: only its worker may use Docker.
+SANDBOX_QUEUE = "codesage:sandbox"
 
 _SOCKET_TIMEOUT_SECONDS = 2.0
 
@@ -100,6 +104,17 @@ class JobQueue:
             run_id,
             _job_id=f"review-run:{run_id}",
             _queue_name=REVIEW_QUEUE,
+        )
+        return job is not None
+
+    async def enqueue_sandbox_run(self, run_id: int) -> bool:
+        """Queue the generated tests of one run. A pointer: what waits is found in
+        PostgreSQL once a minute, and the job asks whether it may."""
+        job = await self._redis.enqueue_job(
+            SANDBOX_JOB_NAME,
+            run_id,
+            _job_id=f"sandbox-run:{run_id}",
+            _queue_name=SANDBOX_QUEUE,
         )
         return job is not None
 

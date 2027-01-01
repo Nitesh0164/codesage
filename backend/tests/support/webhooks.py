@@ -96,8 +96,13 @@ class FakeIntake:
 class FakeJobQueue:
     def __init__(self) -> None:
         self.jobs: list[str] = []
+        self.review_runs: list[int] = []
         self.fail = False
         self.already_queued = False
+
+    async def enqueue_review_run(self, run_id: int) -> bool:
+        self.review_runs.append(run_id)
+        return True
 
     async def enqueue_webhook(self, delivery_id: str) -> bool:
         if self.fail:

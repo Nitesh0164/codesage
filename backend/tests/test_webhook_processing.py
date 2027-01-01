@@ -907,7 +907,7 @@ async def test_error_message_of_a_handler_is_stored_and_logged_nowhere(
     assert LEAK_MARKER not in " ".join(str(value) for value in tuple(row))
 
 
-def test_handlers_exist_for_the_installation_and_pull_request_events_only() -> None:
+def test_handlers_exist_for_these_events_only() -> None:
     intake = PullRequestIntake(text_version="v1", quota=QuotaDefaults(10, 30))
     handlers = build_handlers(InstallationSyncService(RecordingTokenCache()), intake)
 
@@ -916,6 +916,7 @@ def test_handlers_exist_for_the_installation_and_pull_request_events_only() -> N
         "installation_repositories",
         "github_app_authorization",
         "pull_request",
+        "repository",
     }
     assert handlers["pull_request"] == intake.on_pull_request
     # Still the word for an event without a handler, should one be recorded.

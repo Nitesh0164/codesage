@@ -840,6 +840,7 @@ async def test_fourth_migration_adds_and_removes_only_the_access_table_and_colum
         later = {"repo_access", "audit_log", "repo_consents", "review_runs"}
         later |= {"consent_text_activations", "pull_requests", *BUDGET_TABLES}
         later |= {"findings", "tool_calls", "generated_tests"}
+        later |= {"sandbox_executions"}
         assert tables == {"alembic_version", *APP_TABLES} - later
         assert not columns & new_columns
     finally:
@@ -1233,6 +1234,7 @@ def test_me_shows_the_time_of_the_sync_and_nothing_about_repositories() -> None:
         "csrf_token",
         "access_synced_at",
         "is_admin",
+        "github_app_slug",
     }
     source = ast.unparse(_tree("api/routes/me.py"))
     assert "access_synced_at: datetime | None" in source

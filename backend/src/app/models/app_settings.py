@@ -10,6 +10,12 @@ request dispatched before that may still be on its way, and can be settled.
 
 is enough: the database fills in the time and a reason that is missing.
 
+If a call cost more than was reserved or charged, or its usage cannot be true, that is a
+NEW stop even if one is on: new time, and this as the reason (migration ``0017``,
+``pull_emergency_stop``). So nobody lifts it who has only seen the earlier one. A person
+who presses the button, and an answer that cannot be stored yet, change nothing of a
+stop that is on.
+
 The row cannot be deleted. If it is missing all the same, every switch counts
 as off and nothing can be reserved.
 """

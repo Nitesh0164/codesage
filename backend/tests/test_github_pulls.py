@@ -32,7 +32,9 @@ from app.github.pulls import (
     PullState,
     TooLarge,
     TooManyFiles,
+    Visibility,
     pull_scope,
+    visibility_scope,
 )
 from app.github.tokens import UNRESTRICTED, InstallationToken, TokenScope
 from support.github import API, DUMMY_TOKEN, NOW
@@ -228,6 +230,94 @@ async def test_only_a_number_gets_into_the_address(
     with pytest.raises(ValueError, match="pull request number"):
         await GitHubPulls().list_files(_token(), pull=_state(), max_files=5, **where)
     assert not http_mock.calls
+
+
+# --- Is it private? -------------------------------------------------------------------
+
+
+def _whole(**changes: Any) -> dict[str, Any]:
+    values = {
+        "id": REPOSITORY,
+        "private": True,
+        "visibility": "private",
+        "updated_at": "2026-12-01T12:00:00Z",
+        "full_name": MARK,
+    }
+    return {k: v for k, v in (values | changes).items() if v is not ...}
+
+
+async def _seen(scope: TokenScope | None = None) -> Visibility:
+    found = await GitHubPulls().get_visibility(
+        _token(scope or visibility_scope(REPOSITORY)),
+        github_repository_id=REPOSITORY,
+        still_allowed=_yes,
+    )
+    assert found.updated_at.isoformat() == "2026-12-01T12:00:00+00:00"
+    return found.visibility
+
+
+def test_the_scope_of_that_question_reads_no_code() -> None:
+    assert visibility_scope(REPOSITORY).request_body() == {
+        "repository_ids": [REPOSITORY],
+        "permissions": {"metadata": "read"},
+    }
+
+
+@pytest.mark.parametrize(
+    "scope",
+    [UNRESTRICTED, pull_scope(REPOSITORY), visibility_scope(REPOSITORY + 1)],
+)
+async def test_no_other_token_asks_it(
+    http_mock: respx.MockRouter, scope: TokenScope
+) -> None:
+    with pytest.raises(ValueError, match="not limited to this question"):
+        await _seen(scope)
+    assert not http_mock.calls
+
+
+@pytest.mark.parametrize(
+    ("private", "word"), [(True, "private"), (True, "internal"), (False, "public")]
+)
+async def test_who_may_read_a_repository(
+    http_mock: respx.MockRouter, private: bool, word: str
+) -> None:
+    http_mock.get(ROOT).respond(200, json=_whole(private=private, visibility=word))
+    assert await _seen() == word
+
+
+@pytest.mark.parametrize(
+    "answer",
+    [
+        _whole(id=FORK),
+        _whole(private=False),
+        _whole(visibility="public"),
+        _whole(private=False, visibility="internal"),
+        _whole(private=...),
+        _whole(private=None),
+        _whole(private="true"),
+        _whole(private=1),
+        _whole(visibility=...),
+        _whole(visibility="secret"),
+        _whole(updated_at=...),
+        _whole(updated_at="2026-12-01T12:00:00"),
+        [],
+        None,
+    ],
+)
+async def test_what_is_not_clear_is_an_error(
+    http_mock: respx.MockRouter, answer: Any
+) -> None:
+    http_mock.get(ROOT).respond(200, json=answer)
+    with pytest.raises(GitHubUnavailableError) as caught:
+        await _seen()
+    assert MARK not in "".join(traceback.format_exception(caught.value))
+
+
+@pytest.mark.parametrize("status", [301, 401, 403, 404, 451, 500])
+async def test_no_answer_is_an_error(http_mock: respx.MockRouter, status: int) -> None:
+    http_mock.get(ROOT).respond(status, json=_whole())
+    with pytest.raises(GitHubAppError):
+        await _seen()
 
 
 # --- The pull request -----------------------------------------------------------------

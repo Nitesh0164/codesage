@@ -79,6 +79,15 @@ class RepositorySnapshot:
     private: bool
 
 
+@dataclass(frozen=True)
+class SeenRepository:
+    """Which row, and what was in it before."""
+
+    repository_id: int
+    was_private: bool
+    was_approved: bool
+
+
 class SyntheticCleanupRefusedError(RuntimeError):
     """The records to delete are not exactly the expected test records."""
 
@@ -181,7 +190,14 @@ async def apply_repository_access(
         new_clock = tuple_(new.access_github_at, new.access_received_at)
         values: dict[str, Any] = {
             "full_name": new.full_name,
-            "private": new.private,
+            # Unless we have heard of this alone more recently.
+            "private": case(
+                (
+                    Repository.visibility_received_at > new.access_received_at,
+                    Repository.private,
+                ),
+                else_=new.private,
+            ),
             "access_github_at": new.access_github_at,
             "access_received_at": new.access_received_at,
             "updated_at": func.now(),
@@ -285,6 +301,70 @@ async def end_agreements(
         )
     await session.execute(update(Repository).where(*conditions).values(**values))
     return approved
+
+
+async def set_visibility(
+    session: AsyncSession,
+    ctx: SystemContext,
+    *,
+    github_installation_id: int,
+    github_repository_id: int,
+    private: bool,
+    clock: EventClock,
+) -> SeenRepository | None:
+    """GitHub says that this repository is public, or that it is private now.
+
+    Public ends the sandbox approval, in every case: also if the news is late, the
+    repository WAS public in between. Private never gives one. ``private`` itself only
+    follows news that is newer than all we have heard.
+
+    ``None``: nothing was written. There is no such repository under this installation,
+    or it was all known.
+    """
+    _require(ctx)
+    row = (
+        await session.execute(
+            select(
+                Repository.id,
+                Repository.private,
+                Repository.sandbox_approved,
+                Repository.access_received_at,
+                Repository.visibility_github_at,
+                Repository.visibility_received_at,
+            )
+            .join(Installation, Installation.id == Repository.installation_id)
+            .where(
+                Repository.github_repository_id == github_repository_id,
+                Installation.github_installation_id == github_installation_id,
+            )
+            # Until the end of the transaction. Whoever takes an approval or gives
+            # one waits, and then sees what was written here.
+            .with_for_update(of=Repository, key_share=True)
+        )
+    ).one_or_none()
+    if row is None:
+        return None
+    is_news = clock.received_at > row.access_received_at and (
+        row.visibility_github_at is None
+        or clock > EventClock(row.visibility_github_at, row.visibility_received_at)
+    )
+    values: dict[str, Any] = {}
+    if is_news:
+        values |= {
+            "private": private,
+            "visibility_github_at": clock.github_at,
+            "visibility_received_at": clock.received_at,
+        }
+    if not private and row.sandbox_approved:
+        values["sandbox_approved"] = False
+    if not values:
+        return None
+    await session.execute(
+        update(Repository)
+        .where(Repository.id == row.id)
+        .values(**values, updated_at=func.now())
+    )
+    return SeenRepository(row.id, row.private, row.sandbox_approved)
 
 
 async def remove_all_repositories(

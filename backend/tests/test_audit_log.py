@@ -1,7 +1,9 @@
 """The ``audit_log`` table: rows are added and read, never changed."""
 
 import dataclasses
+import re
 from datetime import UTC, datetime, timedelta
+from pathlib import Path
 from typing import Any
 
 import pytest
@@ -81,6 +83,8 @@ async def test_an_entry_says_who_did_what_when(session_factory: SessionFactory) 
         target_type=None,
         target_id=None,
         request_id="request-0001",
+        old_value=None,
+        new_value=None,
     )
 
 
@@ -127,6 +131,30 @@ async def test_entries_come_newest_first_in_pages(
     assert [e.id for e in first] == ids[:2:-1][:2] == [ids[4], ids[3]]
     assert [e.id for e in second] == [ids[2], ids[1]]
     assert [e.id for e in rest] == [ids[0]]
+
+
+async def test_only_the_changes_in_pages(session_factory: SessionFactory) -> None:
+    changes = []
+    for new_value in ("on", "off", "on"):
+        await _add(session_factory)
+        changes.append(
+            await _add(
+                session_factory,
+                action="admin.ai_switch.changed",
+                method="PUT",
+                old_value="on",
+                new_value=new_value,
+            )
+        )
+        await _add(session_factory)
+
+    first = await _list(session_factory, limit=2, changes_only=True)
+    rest = await _list(
+        session_factory, limit=2, changes_only=True, before_id=first[-1].id
+    )
+
+    assert [e.id for e in first + rest] == changes[::-1]
+    assert len(await _list(session_factory)) == 9
 
 
 @pytest.mark.parametrize("limit", [0, -1, 102, True, None, "5"])
@@ -338,7 +366,7 @@ async def test_fifth_migration_adds_and_removes_only_the_audit_log(
         # Without what this migration and the later ones add.
         later = {"audit_log", "repo_consents", "review_runs", "pull_requests"}
         later |= {"consent_text_activations", "findings", "tool_calls"}
-        later |= {"generated_tests"}
+        later |= {"generated_tests", "sandbox_executions"}
         later |= BUDGET_TABLES
         assert tables == {"alembic_version", *APP_TABLES} - later
         # Nothing is left behind: no trigger and no function either.
@@ -409,6 +437,8 @@ async def test_fifth_migration_adds_and_removes_only_the_audit_log(
         "target_type",
         "target_id",
         "request_id",
+        "old_value",
+        "new_value",
     }
     assert indexes == {"ix_audit_log_actor_user_id"}
     assert keys == []
@@ -447,6 +477,8 @@ def test_no_column_could_hold_a_name_a_token_or_a_body() -> None:
         "target_type",
         "target_id",
         "request_id",
+        "old_value",
+        "new_value",
     }
     # No free text: every string column is short and has a fixed meaning.
     lengths = {
@@ -460,6 +492,9 @@ def test_no_column_could_hold_a_name_a_token_or_a_body() -> None:
         "route": 200,
         "target_type": 32,
         "request_id": 64,
+        # Only on, off, amounts and quotas: a CHECK (see test_admin_actions).
+        "old_value": 64,
+        "new_value": 64,
     }
 
 
@@ -515,6 +550,8 @@ async def test_a_repository_entry_names_the_grants_user_and_repository(
         target_type="repository",
         target_id=t.repo_a,
         request_id="request-0002",
+        old_value=None,
+        new_value=None,
     )
     assert ALICE_GITHUB_ID != BOB_GITHUB_ID
 
@@ -548,6 +585,47 @@ async def test_a_repository_entry_needs_a_grant_with_admin(
         await _add_for_repository(t, t.alice, t.repo_b, Permission.READ)
     with pytest.raises(TypeError, match="needs a grant with admin"):
         await _add_for_repository(t, t.bob, t.repo_c, Permission.WRITE)
+
+    assert await _list(session_factory) == []
+
+
+async def test_one_action_needs_only_a_grant_with_write(
+    session_factory: SessionFactory,
+) -> None:
+    t = await two_tenants(session_factory)
+    rerun = audit_log.RERUN_ACTION
+
+    with pytest.raises(TypeError, match="needs a grant with write"):
+        await _add_for_repository(t, t.alice, t.repo_b, Permission.READ, action=rerun)
+    await _add_for_repository(t, t.bob, t.repo_c, Permission.WRITE, action=rerun)
+
+    (entry,) = await _list(session_factory)
+    assert (entry.action, entry.target_id) == (rerun, t.repo_c)
+    assert entry.actor_user_id == t.bob.user_id
+
+
+async def test_every_other_action_still_needs_admin(
+    session_factory: SessionFactory,
+) -> None:
+    t = await two_tenants(session_factory)
+    source = Path(audit_log.__file__).parents[1]
+    named = {
+        found
+        for path in source.rglob("*.py")
+        for found in re.findall(
+            r'"((?:admin|repository)\.[a-z_]+\.[a-z_]+)"',
+            path.read_text(encoding="utf-8"),
+        )
+    }
+    assert audit_log.RERUN_ACTION in named
+    others = named - {audit_log.RERUN_ACTION} | {REPOSITORY_ACTION, "", "unknown"}
+    assert len(others) > 10
+
+    for action in sorted(others):
+        with pytest.raises(TypeError, match="needs a grant with admin"):
+            await _add_for_repository(
+                t, t.bob, t.repo_c, Permission.WRITE, action=action
+            )
 
     assert await _list(session_factory) == []
 

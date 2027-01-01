@@ -271,6 +271,8 @@ class BudgetSettler:
                         session,
                         BUDGET,
                         f"the answer for reservation {reservation_id} cannot be stored",
+                        # Tried every half minute. Every time it is in the log, above.
+                        only_if_off=True,
                     )
 
     def _keep(self, reservation_id: int, usage: TokenUsage | None) -> None:

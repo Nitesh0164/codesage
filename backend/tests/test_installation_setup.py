@@ -111,13 +111,18 @@ _FIRST_STATEMENT = {
     # Written by the system, read with any grant.
     "findings.py": {"_require(ctx)", "grant = require_grant(session, ctx)"},
     "generated_tests.py": {"_require(ctx)", "grant = require_grant(session, ctx)"},
+    "rerun.py": {"_require(ctx)", "grant = require_grant(session, ctx)"},
     # What a run did cost is read with any grant, the rest by the system.
     "usage_ledger.py": {"_require(ctx)", "grant = require_grant(session, ctx)"},
+    # A user's own account, looked up from who asks.
+    "own_usage.py": {"user = require_user(ctx)"},
     "tenant.py": {"require_user(ctx)", "require_grant(session, ctx)"},
     # The audit log: an administrator of CodeSage, or (for the one entry
     # about a repository's own administrator) the grant of that request.
     "audit_log.py": {"require_admin(ctx)", "grant = require_grant(session, ctx)"},
     "admin.py": {"require_admin(ctx)"},
+    "admin_changes.py": {"require_admin(ctx)"},
+    "admin_reads.py": {"require_admin(ctx)"},
     # Consent: given and withdrawn with a grant that carries "admin", read
     # with any grant or by the system, ended by the system.
     "consents.py": {
@@ -165,6 +170,8 @@ def test_every_data_access_function_takes_a_context() -> None:
     assert set(counted) == {
         "account_quotas.py",
         "admin.py",
+        "admin_changes.py",
+        "admin_reads.py",
         "app_settings.py",
         "audit_log.py",
         "budget_reserve.py",
@@ -174,15 +181,20 @@ def test_every_data_access_function_takes_a_context() -> None:
         "consents.py",
         "findings.py",
         "generated_tests.py",
+        "own_usage.py",
         "tenant.py",
         "installations.py",
         "model_prices.py",
         "repo_access.py",
+        "rerun.py",
         "review_intake.py",
         "review_runs.py",
         "reviews.py",
         "run_processing.py",
+        "sandbox_executions.py",
         "sessions.py",
+        "skipped_runs.py",
+        "system_audit.py",
         "usage_ledger.py",
         "user_credentials.py",
         "users.py",
@@ -198,16 +210,22 @@ def test_every_data_access_function_takes_a_context() -> None:
     # Exactly three: add an entry (as an administrator of CodeSage, or
     # with the grant of a repository's administrator), and read.
     assert counted["audit_log.py"] == 3
+    # Exactly one: what CodeSage did by itself. It is not in audit_log.py, because
+    # that module answers people and knows no SystemContext.
+    assert counted["system_audit.py"] == 1
     assert counted["admin.py"] >= 1
     # Exactly three: which text is in force; lock, and put a newer one there.
     assert counted["consent_activations.py"] == 3
     # Exactly five: switch on, switch off, and the gate for a grant, for
     # the system and for an event that waited.
     assert counted["reviews.py"] == 5
-    # Exactly six: record a skipped event, read one or a page for a user, read
-    # for the manual check, and two that say yes or no: for the budget, and before
-    # every call to GitHub or OpenAI.
-    assert counted["review_runs.py"] == 6
+    # Exactly seven: record a skipped event, read one or a page for a user, read
+    # for the manual check, and three that say yes or no: for the budget, before
+    # every call to GitHub or OpenAI, and before every container of the sandbox.
+    assert counted["review_runs.py"] == 7
+    # What waits, taking it, its end; the end of what nobody finished (one run, and
+    # all that are too old), and the purge.
+    assert counted["sandbox_executions.py"] == 6
     # The account and its turn, the known run, the count, the new run; the
     # place of a comment, its turn, its claim; ending what is replaced.
     assert counted["review_intake.py"] == 9
@@ -363,6 +381,7 @@ def test_tables_and_their_keys() -> None:
         "consent_text_activations",
         "findings",
         "generated_tests",
+        "sandbox_executions",
         "installations",
         "model_prices",
         "pull_requests",

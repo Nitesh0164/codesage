@@ -188,30 +188,10 @@ services:
           memory: 768M
     logging: *default-logging
 
-  sandbox-worker:
-    profiles: ["prod"]
-    image: codesage_backend:local
-    build:
-      context: ./backend
-    container_name: codesage_sandbox_worker
-    restart: unless-stopped
-    depends_on:
-      postgres:
-        condition: service_healthy
-      redis:
-        condition: service_healthy
-    # How this worker is allowed to start sandbox containers is a security
-    # decision of its own. It is designed and tested in Phase 9, not here.
-    networks:
-      - backend
-    security_opt:
-      - no-new-privileges:true
-    deploy:
-      resources:
-        limits:
-          cpus: "0.50"
-          memory: 512M
-    logging: *default-logging
+  # There is no service for the sandbox worker. It has to start containers, and a
+  # container that may talk to Docker is root on the machine without looking like it.
+  # So it is a process of the host (`uv run poe sandbox-worker`), and nothing in this
+  # file ever mounts the Docker socket.
 
   egress-proxy:
     profiles: ["prod"]
@@ -224,8 +204,10 @@ services:
     # installs live, no route out) and `egress_out` (its own way out).
     # Deliberately NOT on `backend`: the proxy must never reach the database.
     networks:
-      - sandbox_egress
-      - egress_out
+      sandbox_egress:
+        # Fixed, because the firewall of the host names it (infra/sandbox-firewall.sh).
+        ipv4_address: 172.30.240.2
+      egress_out: {}
     security_opt:
       - no-new-privileges:true
     deploy:
@@ -285,6 +267,13 @@ networks:
   sandbox_egress:
     name: codesage_sandbox_egress
     internal: true
+    driver_opts:
+      # "internal" alone leaves this machine an address in the network, and with it
+      # everything that listens on all addresses. Isolated: it has none in there.
+      com.docker.network.bridge.gateway_mode_ipv4: isolated
+    ipam:
+      config:
+        - subnet: 172.30.240.0/28
   # The proxy's own route to PyPI.
   egress_out:
     name: codesage_egress_out

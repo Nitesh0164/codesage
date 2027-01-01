@@ -104,6 +104,8 @@ async def test_me_says_who_is_signed_in(browser: httpx.AsyncClient, token: str) 
         "access_synced_at": None,
         # Nobody is an admin unless ADMIN_GITHUB_IDS names them.
         "is_admin": False,
+        # Not in the settings of this test.
+        "github_app_slug": None,
     }
 
 
@@ -520,11 +522,22 @@ def test_no_changing_route_can_skip_the_check(make_settings: SettingsFactory) ->
         for method in sorted(set(route.methods or ()) - {"GET", "HEAD", "OPTIONS"})
         if path != "/admin/{rest:path}"
     ) == [
+        # What administrators change. Behind the gate for them as well.
+        ("/admin/accounts/{account_id}/budget", "PUT"),
+        ("/admin/accounts/{account_id}/quota", "PUT"),
+        ("/admin/budget/day", "PUT"),
+        ("/admin/budget/month", "PUT"),
+        ("/admin/emergency-stop", "POST"),
+        ("/admin/emergency-stop/lift", "POST"),
+        ("/admin/repositories/{repository_id}/sandbox-approval", "PUT"),
+        ("/admin/switches/ai", "PUT"),
+        ("/admin/switches/sandbox", "PUT"),
         ("/auth/logout", "POST"),
         # Giving and withdrawing a repository's consent (Phase 3.2).
         ("/repos/{repo_id}/consent", "DELETE"),
         ("/repos/{repo_id}/consent", "POST"),
         ("/repos/{repo_id}/reviews", "PUT"),
+        ("/repos/{repo_id}/runs/{run_id}/rerun", "POST"),
         ("/webhooks/github", "POST"),
     ]
     assert "/admin/{rest:path}" in {path for path, _ in changing}

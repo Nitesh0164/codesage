@@ -3,6 +3,8 @@
 import io
 import json
 from collections.abc import Callable
+from datetime import date
+from decimal import Decimal
 from pathlib import Path
 from typing import Any
 
@@ -18,9 +20,14 @@ from app.core.errors import NotFoundError, ServiceUnavailableError
 from app.core.logging import configure_logging
 from app.main import create_app
 from app.repositories import admin as admin_queries
-from app.repositories import audit_log
-from app.repositories.context import AdminContext
+from app.repositories import admin_reads, audit_log
+from app.repositories.budget_reserve import database_now
+from app.repositories.context import AdminContext, SystemContext
+from app.repositories.review_intake import ReviewCount, count_reviews
+from app.repositories.reviews import ReceivedEvent
 from app.services.admin import AdminService
+from app.services.admin_views import AdminViews
+from app.services.review_quota import QuotaDefaults, accept_run
 from support.accounts import SessionFactory, all_credentials, all_sessions
 from support.authz import (
     ALICE_GITHUB_ID,
@@ -28,6 +35,7 @@ from support.authz import (
     BOB_GITHUB_ID,
     BOB_LOGIN,
     CSRF,
+    NO_SUCH_ID,
     Api,
     TwoTenants,
     build_api,
@@ -35,14 +43,24 @@ from support.authz import (
     two_tenants,
     without_request_id,
 )
+from support.budget import (
+    book,
+    insert_periods,
+    insert_price,
+    insert_reservation,
+    set_state,
+)
 from support.installations import (
+    ACCOUNT_ID,
     LOGIN_MARKER,
+    OTHER_INSTALLATION_ID,
     REPO_A,
     REPO_B,
     REPO_C,
     REPO_NAME_MARKER,
 )
 
+TEST = SystemContext("admin_api_tests")
 SettingsFactory = Callable[..., Settings]
 
 ADMIN = "/api/v1/admin"
@@ -51,6 +69,14 @@ REPOSITORIES = f"{ADMIN}/repositories"
 ME = "/api/v1/me"
 # What the framework itself answers for an address that does not exist.
 PLAIN_404 = {"error": {"code": "not_found", "message": "Not Found"}}
+READS = [
+    "settings",
+    "budget",
+    "reservations",
+    "accounts",
+    "sandbox-approvals",
+    "users",
+]
 METHODS = ["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"]
 
 
@@ -62,7 +88,9 @@ async def t(session_factory: SessionFactory) -> TwoTenants:
 @pytest.fixture
 def api(make_settings: SettingsFactory, t: TwoTenants) -> Api:
     """Alice is the administrator. Bob is an ordinary user."""
-    return build_api(create_app(make_settings()), t.world, ALICE_GITHUB_ID)
+    built = build_api(create_app(make_settings()), t.world, ALICE_GITHUB_ID)
+    built.app.state.session_factory = t.world.factory
+    return built
 
 
 async def _rows(t: TwoTenants) -> list[dict[str, Any]]:
@@ -246,6 +274,8 @@ async def test_every_admin_request_is_recorded_once(api: Api, t: TwoTenants) -> 
         "target_type": None,
         "target_id": None,
         "request_id": "request-id-0001",
+        "old_value": None,
+        "new_value": None,
     }
 
 
@@ -292,6 +322,8 @@ async def test_admin_reads_the_audit_log_newest_first(api: Api, t: TwoTenants) -
         "target_type",
         "target_id",
         "request_id",
+        "old_value",
+        "new_value",
     }
     assert entry["actor_user_id"] == t.alice.user_id
     assert entry["route"] == "/api/v1/admin/audit-log"
@@ -316,6 +348,16 @@ async def test_audit_log_in_pages(api: Api, t: TwoTenants) -> None:
     ids = [e["id"] for e in first["entries"] + second["entries"]]
     assert ids == sorted(ids, reverse=True)
     assert len(set(ids)) == len(ids) == 4
+
+
+async def test_audit_log_with_changes_only(api: Api, t: TwoTenants) -> None:
+    async with api.browser(t.alice) as browser:
+        await browser.get(REPOSITORIES)
+        # Nothing was switched, and asking is no change.
+        only = await browser.get(AUDIT, params={"changes_only": "true"})
+        odd = await browser.get(AUDIT, params={"changes_only": "maybe"})
+    assert only.json() == {"entries": [], "next_before": None}
+    assert odd.status_code == 422
 
 
 async def test_the_record_is_written_before_the_route_runs(
@@ -707,6 +749,33 @@ async def test_me_tells_the_frontend_who_is_an_admin(api: Api, t: TwoTenants) ->
     assert await _rows(t) == []
 
 
+@pytest.mark.parametrize("who", ["visitor", "bob", "alice"])
+@pytest.mark.parametrize("method", ["TRACE", "FOO", "PROPFIND"])
+async def test_a_method_nobody_knows_finds_nothing(
+    api: Api, t: TwoTenants, who: str, method: str
+) -> None:
+    """The framework answers those itself, before any check, and with the methods that
+    the address does have. Also for an administrator: none of them does anything."""
+    user = {"visitor": None, "bob": t.bob, "alice": t.alice}[who]
+    async with api.browser(user) if user else api.browser() as browser:
+        nowhere = await browser.request(method, "/api/v1/no-such-address")
+        for path in (
+            AUDIT,
+            f"{ADMIN}/switches/ai",
+            f"{ADMIN}/accounts/1/quota",
+            f"{ADMIN}/nothing-here",
+            f"{ADMIN}/",
+        ):
+            response = await browser.request(method, path)
+            assert response.status_code == nowhere.status_code == 404, path
+            assert without_request_id(response.json()) == PLAIN_404
+            assert response.headers.keys() == nowhere.headers.keys()
+            assert "allow" not in response.headers
+        # Elsewhere it is no secret.
+        assert (await browser.request(method, ME)).status_code == 405
+    assert await _rows(t) == []
+
+
 # --- The catch-all ----------------------------------------------------------------
 
 
@@ -779,29 +848,32 @@ async def test_no_admin_answer_contains_a_token_a_session_or_a_key(
             await browser.get(REPOSITORIES),
             await browser.get(AUDIT),
             await browser.get(AUDIT, params={"limit": 1}),
-            await browser.get(f"{ADMIN}/users"),
+            *[await browser.get(f"{ADMIN}/{name}") for name in READS],
             await browser.get(f"{ADMIN}/credentials"),
             await browser.get(f"{ADMIN}/sessions"),
         ]
         forbidden |= set(api.sessions.users)
         forbidden.add(api.csrf(t.alice)[CSRF])
 
-    assert [r.status_code for r in answers] == [200, 200, 200, 404, 404, 404]
+    assert [r.status_code for r in answers] == [200] * (3 + len(READS)) + [404, 404]
     for response in answers:
         for value in forbidden:
             assert value not in response.text
         assert "set-cookie" not in response.headers
-        # Users appear as ids. Not even a login name of a user is shown.
-        assert ALICE_LOGIN not in response.text
-        assert BOB_LOGIN not in response.text
+        # Users appear as ids, but for the one list that is about them.
+        is_users = response.url.path == f"{ADMIN}/users"
+        assert (ALICE_LOGIN in response.text) is is_users
+        assert (BOB_LOGIN in response.text) is is_users
 
 
 def test_no_admin_answer_has_a_field_for_a_secret() -> None:
-    models: list[type[BaseModel]] = [
-        admin_routes.AuditLogItem,
-        admin_routes.AuditLogList,
-        admin_routes.AdminRepositoryItem,
-        admin_routes.AdminRepositoryList,
+    # Every model of the module, so a new one cannot be forgotten.
+    models = [
+        value
+        for value in vars(admin_routes).values()
+        if isinstance(value, type)
+        and issubclass(value, BaseModel)
+        and value.__module__ == admin_routes.__name__
     ]
     names = {name for model in models for name in model.model_fields}
 
@@ -830,6 +902,58 @@ def test_no_admin_answer_has_a_field_for_a_secret() -> None:
         "account_login",
         "installation_suspended",
         "installation_uninstalled",
+        "old_value",
+        "new_value",
+        # The switches and the model.
+        "ai_enabled",
+        "emergency_stop",
+        "sandbox_enabled",
+        "openai_live",
+        "model",
+        "reasoning_effort_review",
+        "reasoning_effort_tests",
+        "price",
+        "on",
+        "stopped_at",
+        "reason",
+        "effective_from",
+        "input_usd",
+        "cached_input_usd",
+        "cache_write_usd",
+        "output_usd",
+        "covers_longest_call",
+        # Money and quotas.
+        "day",
+        "month",
+        "defaults",
+        "day_usd",
+        "month_usd",
+        "account_month_usd",
+        "starts_on",
+        "limit_usd",
+        "spent_usd",
+        "reserved_usd",
+        "left_usd",
+        "reservations",
+        "review_run_id",
+        "status",
+        "created_at",
+        "expires_at",
+        "accounts",
+        "github_account_id",
+        "quota",
+        "reviews_per_day",
+        "reviews_per_month",
+        "is_default",
+        "reviews_today",
+        "reviews_this_month",
+        "budget_month",
+        # Approvals, and who signed in.
+        "repository_id",
+        "approved",
+        "users",
+        "login",
+        "last_sign_in_at",
     }
     for name in names:
         for part in ("token", "secret", "password", "key", "session", "csrf", "hash"):
@@ -897,3 +1021,304 @@ async def test_admin_routes_do_not_exist_where_nobody_can_sign_in(
     assert [r.status_code for r in answers] == [404, 404]
     assert api.sessions.asked == []
     assert await _rows(t) == []
+
+
+# --- Money, accounts, switches: what is shown -----------------------------------------
+
+
+async def _get(api: Api, t: TwoTenants, name: str, **params: Any) -> Any:
+    async with api.browser(t.alice) as browser:
+        answer = await browser.get(f"{ADMIN}/{name}", params=params)
+    assert answer.status_code == 200, answer.text
+    assert answer.headers["cache-control"] == "no-store"
+    return answer.json()
+
+
+async def _database_day(t: TwoTenants) -> date:
+    async with t.world.factory() as session:
+        found = await session.execute(text("SELECT (now() AT TIME ZONE 'UTC')::date"))
+        return date.fromisoformat(str(found.scalar_one()))
+
+
+@pytest.mark.parametrize("name", READS)
+async def test_the_new_lists_do_not_exist_for_anybody_else(
+    api: Api, t: TwoTenants, name: str
+) -> None:
+    async with api.browser() as nobody, api.browser(t.bob) as bob:
+        answers = [await who.get(f"{ADMIN}/{name}") for who in (nobody, bob)]
+
+    for answer in answers:
+        assert answer.status_code == 404
+        assert without_request_id(answer.json()) == PLAIN_404
+    assert await _rows(t) == []
+
+
+async def test_settings_at_the_start(api: Api, t: TwoTenants) -> None:
+    assert await _get(api, t, "settings") == {
+        "ai_enabled": False,
+        "emergency_stop": {"on": False, "stopped_at": None, "reason": None},
+        "sandbox_enabled": False,
+        "openai_live": False,
+        "model": "gpt-6-luna",
+        "reasoning_effort_review": "low",
+        "reasoning_effort_tests": "low",
+        "price": None,
+    }
+
+
+@pytest.mark.parametrize(("longest", "covers"), [(12_000, True), (11_999, False)])
+async def test_settings_show_the_price_in_force_as_text(
+    api: Api, t: TwoTenants, longest: int, covers: bool
+) -> None:
+    async with t.world.factory() as session, session.begin():
+        price_id = await insert_price(session, model="gpt-6-luna", max_input=longest)
+
+    price = (await _get(api, t, "settings"))["price"]
+
+    assert price.pop("effective_from")
+    assert price.pop("id") == price_id
+    assert price.pop("covers_longest_call") is covers
+    assert all(isinstance(value, str) for value in price.values())
+    assert {name: Decimal(value) for name, value in price.items()} == {
+        "input_usd": 2,
+        "cached_input_usd": 1,
+        "cache_write_usd": 3,
+        "output_usd": 8,
+    }
+
+
+async def test_without_the_row_of_switches_nothing_is_shown_as_off(
+    api: Api, t: TwoTenants, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    async def missing(*_: Any) -> None:
+        return None
+
+    monkeypatch.setattr(admin_reads, "switch_state", missing)
+    async with api.browser(t.alice) as browser:
+        answer = await browser.get(f"{ADMIN}/settings")
+
+    assert answer.status_code == 503
+
+
+async def test_the_budget_before_the_first_call_is_that_of_the_settings(
+    api: Api, t: TwoTenants
+) -> None:
+    today = await _database_day(t)
+    nothing = {"spent_usd": "0.00000000", "reserved_usd": "0.00000000"}
+
+    assert await _get(api, t, "budget") == {
+        "day": {
+            "starts_on": today.isoformat(),
+            "limit_usd": "0.40000000",
+            "left_usd": "0.40000000",
+            **nothing,
+        },
+        "month": {
+            "starts_on": today.replace(day=1).isoformat(),
+            "limit_usd": "4.00000000",
+            "left_usd": "4.00000000",
+            **nothing,
+        },
+        "defaults": {
+            "day_usd": "0.40000000",
+            "month_usd": "4.00000000",
+            "account_month_usd": "0.50000000",
+        },
+    }
+
+
+async def test_what_is_spent_and_what_is_set_aside(api: Api, t: TwoTenants) -> None:
+    async with t.world.factory() as session, session.begin():
+        price = await insert_price(session)
+        periods = await insert_periods(session, account=ACCOUNT_ID)
+        first = await insert_reservation(session, price, periods)
+        sent = await insert_reservation(session, price, periods)
+        done = await insert_reservation(session, price, periods)
+        for one in (sent, done):
+            await set_state(session, one, "dispatched")
+        await set_state(session, done, "settled")
+        await book(session, periods)
+
+    budget = await _get(api, t, "budget")
+    expected = {
+        "limit_usd": "1.00000000",
+        "spent_usd": "0.00100000",
+        "reserved_usd": "0.02200000",
+        "left_usd": "0.97700000",
+    }
+    for period in ("day", "month"):
+        assert {k: v for k, v in budget[period].items() if k != "starts_on"} == expected
+    (account,) = (await _get(api, t, "accounts"))["accounts"]
+    assert {
+        k: v for k, v in account["budget_month"].items() if k != "starts_on"
+    } == expected
+
+    # Only what is open.
+    page = await _get(api, t, "reservations", limit=1)
+    assert page["reservations"][0] | {"created_at": "", "expires_at": ""} == {
+        "id": first,
+        "review_run_id": None,
+        "status": "reserved",
+        "reserved_usd": "0.01100000",
+        "created_at": "",
+        "expires_at": "",
+    }
+    assert page["next_after"] == first
+    rest = await _get(api, t, "reservations", limit=1, after=first)
+    assert [(r["id"], r["status"]) for r in rest["reservations"]] == [
+        (sent, "dispatched")
+    ]
+    assert rest["next_after"] is None
+
+
+async def test_left_is_never_below_zero(api: Api, t: TwoTenants) -> None:
+    async with t.world.factory() as session, session.begin():
+        price = await insert_price(session)
+        periods = await insert_periods(session)
+        await insert_reservation(session, price, periods)
+        await book(session, periods)
+        await session.execute(text("UPDATE budget_periods SET limit_usd = 0.001"))
+
+    assert (await _get(api, t, "budget"))["day"]["left_usd"] == "0.00000000"
+
+
+async def test_accounts_show_quota_and_what_was_used(api: Api, t: TwoTenants) -> None:
+    # A second account, by the same path every installation takes.
+    await t.world.execute(
+        "UPDATE installations SET account_id = :id, account_login = 'other-account' "
+        "WHERE github_installation_id = :installation",
+        id=ACCOUNT_ID + 1,
+        installation=OTHER_INSTALLATION_ID,
+    )
+    await t.world.execute(
+        "INSERT INTO account_quotas (github_account_id, reviews_per_day, "
+        "reviews_per_month) VALUES (:id, 2, 5)",
+        id=ACCOUNT_ID + 1,
+    )
+    async with t.world.factory() as session, session.begin():
+        now = await database_now(session, TEST)
+        for number, repository in enumerate((t.repo_a, t.repo_b, t.repo_c)):
+            found = await session.execute(
+                text("SELECT installation_id FROM repositories WHERE id = :id"),
+                {"id": repository},
+            )
+            await accept_run(
+                session,
+                TEST,
+                repository_id=repository,
+                installation_id=found.scalar_one(),
+                delivery_id=f"d-{number}",
+                pull_request_number=1,
+                event=ReceivedEvent(now, 5, 1),
+                # The second of Alice's account is blocked and does not count.
+                defaults=QuotaDefaults(1, 1),
+                now=now,
+            )
+
+    first = await _get(api, t, "accounts", limit=1)
+    second = await _get(api, t, "accounts", limit=1, after=first["next_after"])
+
+    assert first["next_after"] == ACCOUNT_ID
+    assert second["next_after"] is None
+    (hers,), (his,) = first["accounts"], second["accounts"]
+    assert hers["account_login"] == LOGIN_MARKER
+    assert hers["quota"] == {
+        "reviews_per_day": 10,
+        "reviews_per_month": 30,
+        "is_default": True,
+    }
+    assert (hers["reviews_today"], hers["reviews_this_month"]) == (1, 1)
+    assert hers["budget_month"]["limit_usd"] == "0.50000000"
+    assert (his["github_account_id"], his["account_login"]) == (
+        ACCOUNT_ID + 1,
+        "other-account",
+    )
+    assert his["quota"] == {
+        "reviews_per_day": 2,
+        "reviews_per_month": 5,
+        "is_default": False,
+    }
+    # The quota itself counts the same.
+    async with t.world.factory() as session, session.begin():
+        for shown in (hers, his):
+            counted = await count_reviews(
+                session, TEST, shown["github_account_id"], now=now
+            )
+            assert counted == ReviewCount(
+                shown["reviews_today"], shown["reviews_this_month"]
+            )
+
+
+async def test_an_account_without_an_installation_is_not_found(
+    api: Api, t: TwoTenants
+) -> None:
+    admin = await t.world.admins(ALICE_GITHUB_ID).authorize(
+        t.alice,
+        action="admin.accounts.read",
+        method="GET",
+        route="/api/v1/admin/accounts",
+        request_id="request-0001",
+    )
+    views = AdminViews(t.world.factory, api.app.state.settings)
+
+    assert (await views.account(admin, ACCOUNT_ID)).account_login == LOGIN_MARKER
+    with pytest.raises(NotFoundError):
+        await views.account(admin, NO_SUCH_ID)
+
+
+async def test_sandbox_approvals_in_pages(api: Api, t: TwoTenants) -> None:
+    await t.world.execute(
+        "UPDATE repositories SET sandbox_approved = true WHERE id <> :id", id=t.repo_b
+    )
+
+    first = await _get(api, t, "sandbox-approvals", limit=1)
+    second = await _get(api, t, "sandbox-approvals", limit=1, after=first["next_after"])
+
+    assert first == {
+        "repositories": [
+            {
+                "id": t.repo_a,
+                "full_name": f"{REPO_NAME_MARKER}/{REPO_A}",
+                "private": True,
+                "account_login": LOGIN_MARKER,
+            }
+        ],
+        "next_after": t.repo_a,
+    }
+    assert [r["id"] for r in second["repositories"]] == [t.repo_c]
+    assert second["next_after"] is None
+
+
+async def test_users_are_four_fields(api: Api, t: TwoTenants) -> None:
+    first = await _get(api, t, "users", limit=1)
+    second = await _get(api, t, "users", limit=1, after=first["next_after"])
+
+    (alice,), (bob,) = first["users"], second["users"]
+    assert set(alice) == {"id", "login", "created_at", "last_sign_in_at"}
+    assert (alice["id"], alice["login"]) == (t.alice.user_id, ALICE_LOGIN)
+    assert (bob["id"], bob["login"]) == (t.bob.user_id, BOB_LOGIN)
+    assert second["next_after"] is None
+
+
+@pytest.mark.parametrize(
+    "query",
+    [
+        admin_reads.open_reservations,
+        admin_reads.sandbox_approvals,
+        admin_reads.users,
+    ],
+)
+@pytest.mark.parametrize("limit", [0, 102, True, "10"])
+async def test_the_queries_refuse_a_page_size_out_of_range(
+    t: TwoTenants, query: Callable[..., Any], limit: object
+) -> None:
+    admin = await t.world.admins(ALICE_GITHUB_ID).authorize(
+        t.alice,
+        action="admin.users.read",
+        method="GET",
+        route="/api/v1/admin/users",
+        request_id="request-0001",
+    )
+    async with t.world.factory() as session, session.begin():
+        with pytest.raises(ValueError, match="limit"):
+            await query(session, admin, limit=limit)

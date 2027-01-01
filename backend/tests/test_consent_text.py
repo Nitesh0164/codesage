@@ -302,12 +302,13 @@ def test_the_app_takes_the_version_from_the_settings_only() -> None:
     # The service that records consents asks that one for the version.
     assert "texts=app.state.consent_service" in compact
     # The setting is read in that one place. The two services that show
-    # whether a repository is reviewed are handed the version the consent
+    # whether a repository is reviewed, and the one that asks for a review again, are
+    # handed the version the consent
     # service holds, so all of them mean the same text.
     assert main.count("consent_text_version") == 1
     assert "current_text=app.state.consent_service.current_version" in compact
-    assert compact.count("text_version=current_text") == 2
-    assert compact.count("text_version=") == 3
+    assert compact.count("text_version=current_text") == 3
+    assert compact.count("text_version=") == 4
 
 
 # --- The same words in three places ---------------------------------------------------
@@ -379,8 +380,12 @@ def test_one_module_talks_to_openai_and_only_the_client_uses_it() -> None:
         return sorted(found)
 
     assert users("openai") == ["llm/openai_provider.py"]
-    # It is built in one place, and there it is handed to the client.
-    assert users("app.llm.openai_provider") == ["jobs/review_worker.py"]
+    # It is built in the two workers that may ask a model, and there it is handed to
+    # the client.
+    assert users("app.llm.openai_provider") == [
+        "jobs/review_worker.py",
+        "jobs/sandbox_worker.py",
+    ]
 
 
 def test_what_quotes_code_is_deleted_after_30_days() -> None:

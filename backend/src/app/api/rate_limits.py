@@ -102,6 +102,11 @@ WRITE = Limit("write", RateLimitItemPerMinute(30))
 ANONYMOUS = Limit("anonymous", RateLimitItemPerMinute(120))
 # Each request writes a row to the audit log.
 ADMIN = Limit("admin", RateLimitItemPerMinute(120))
+# Counted apart: whatever else an administrator, or a page of theirs that asks too
+# often, has used up, the emergency stop still works.
+ADMIN_STOP = Limit("admin_stop", RateLimitItemPerMinute(30))
+# The name of its route (``api/routes/admin.py``).
+STOP_ROUTE = "admin.emergency_stop.set"
 # 50 a second, and all 3000 may come at once. GitHub lets one user create about
 # 80 things (pull requests, comments) a minute, so this is some 35 users of
 # CodeSage at GitHub's own limit at the same time. All of GitHub's deliveries
@@ -266,6 +271,7 @@ async def limit_user(request: Request, limiter: Limiter, user: OptionalUser) -> 
 
 
 async def limit_admin(
+    request: Request,
     limiter: Limiter,
     user: OptionalUser,
     admins: Annotated[AdminService, Depends(get_admin_service)],
@@ -276,7 +282,9 @@ async def limit_admin(
     every time. A 429 would tell them that there is something.
     """
     if user is not None and admins.is_admin(user):
-        await limiter.check(ADMIN, f"user:{user.user_id}")
+        is_stop = request.scope["route"].name == STOP_ROUTE
+        limit = ADMIN_STOP if is_stop else ADMIN
+        await limiter.check(limit, f"user:{user.user_id}")
 
 
 async def limit_webhook(request: Request, limiter: Limiter) -> None:

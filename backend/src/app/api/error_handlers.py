@@ -10,8 +10,10 @@ import structlog
 from fastapi import FastAPI, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
+from starlette._utils import get_route_path
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
+from app.api.paths import ADMIN_PATH_PREFIX
 from app.api.responses import error_response
 from app.core.errors import AppError, ErrorDetail
 
@@ -66,6 +68,13 @@ async def _handle_app_error(request: Request, exc: Exception) -> JSONResponse:
 async def _handle_http_exception(request: Request, exc: Exception) -> JSONResponse:
     if not isinstance(exc, StarletteHTTPException):
         raise exc
+    if exc.status_code == 405 and get_route_path(request.scope).startswith(
+        ADMIN_PATH_PREFIX
+    ):
+        # A method that no route there takes, not even the last one (``TRACE``, or an
+        # invented word). The framework refuses it before the check for administrators,
+        # and names the methods of the address. So anybody could find the real ones.
+        exc = StarletteHTTPException(404)
     code = _HTTP_ERROR_CODES.get(exc.status_code, "http_error")
     # The standard phrase ("Not Found"), not exc.detail: the reply never
     # depends on what a library or a caller put into the exception.

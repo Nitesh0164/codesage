@@ -22,6 +22,7 @@ from app.models import (
     NoTestReason,
     ReviewRun,
     ReviewRunStatus,
+    SandboxExecution,
     StoredTest,
 )
 from app.models.generated_test import (
@@ -110,14 +111,29 @@ async def list_tests(
     """Those of one run of the grant's repository. Any permission will do. A run of
     another repository is an empty answer, like one that does not exist."""
     grant = require_grant(session, ctx)
-    if type(run_id) is not int:
-        raise TypeError("a run id is a number")
+    _check_run_id(run_id)
     found = await session.execute(
         runs_of_grant(grant)
         .where(ReviewRun.id == run_id)
         .join(StoredTest, StoredTest.review_run_id == ReviewRun.id)
         .with_only_columns(StoredTest)
         .order_by(StoredTest.id)
+    )
+    return list(found.scalars())
+
+
+async def list_attempts(
+    session: AsyncSession, ctx: RepoGrant, run_id: int
+) -> list[SandboxExecution]:
+    """How the sandbox ran the tests of one run. The same filter as ``list_tests``."""
+    grant = require_grant(session, ctx)
+    _check_run_id(run_id)
+    found = await session.execute(
+        runs_of_grant(grant)
+        .where(ReviewRun.id == run_id)
+        .join(SandboxExecution, SandboxExecution.review_run_id == ReviewRun.id)
+        .with_only_columns(SandboxExecution)
+        .order_by(SandboxExecution.generated_test_id, SandboxExecution.attempt)
     )
     return list(found.scalars())
 
@@ -153,6 +169,11 @@ def _row(run_id: int, new: NewTest) -> dict[str, object]:
         "code": new.code,
         "code_sha256": digest,
     }
+
+
+def _check_run_id(run_id: object) -> None:
+    if type(run_id) is not int:
+        raise TypeError("a run id is a number")
 
 
 def _check(name: str, holds: bool) -> None:

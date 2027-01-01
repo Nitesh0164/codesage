@@ -1,6 +1,6 @@
 """The row of switches (``app_settings``) and how it is read."""
 
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from typing import Any
 
 import pytest
@@ -201,19 +201,52 @@ async def test_only_the_system_reads_the_switches(ctx: Any) -> None:
 # --- Pulling the stop ----------------------------------------------------------------
 
 
-async def test_the_stop_is_pulled_once_and_keeps_its_first_reason(
-    session: AsyncSession,
-) -> None:
-    assert await pull_emergency_stop(session, TEST, "first") is True
-    assert await pull_emergency_stop(session, TEST, "second") is False
-
+async def _stop(session: AsyncSession) -> tuple[bool, str, datetime]:
     row = await session.execute(
         text(
             "SELECT ai_emergency_stop, ai_emergency_stop_reason, "
-            "ai_emergency_stopped_at IS NOT NULL FROM app_settings"
+            "ai_emergency_stopped_at FROM app_settings"
         )
     )
-    assert tuple(row.one()) == (True, "first", True)
+    on, reason, at = row.one()
+    return on, reason, at
+
+
+async def test_each_stop_is_a_new_one(session: AsyncSession) -> None:
+    """An administrator lifts the stop that was shown, by its time. With the time of the
+    first one the second would be lifted as well, and nobody would have seen it."""
+    assert await pull_emergency_stop(session, TEST, "first") is True
+    on, reason, first = await _stop(session)
+    assert (on, reason) == (True, "first")
+
+    assert await pull_emergency_stop(session, TEST, "second") is True
+    on, reason, second = await _stop(session)
+    assert (on, reason) == (True, "second")
+    assert second > first
+
+
+async def test_a_stop_is_later_than_the_one_before_also_by_a_wrong_clock(
+    session: AsyncSession,
+) -> None:
+    await session.execute(
+        text(
+            "UPDATE app_settings SET ai_emergency_stop = true, "
+            "ai_emergency_stopped_at = now() + interval '1 day'"
+        )
+    )
+    _, _, before = await _stop(session)
+    await pull_emergency_stop(session, TEST, "x")
+    assert (await _stop(session))[2] == before + timedelta(microseconds=1)
+
+
+@pytest.mark.parametrize("again", ["first", "another"])
+async def test_what_is_tried_again_and_again_changes_no_stop(
+    session: AsyncSession, again: str
+) -> None:
+    assert await pull_emergency_stop(session, TEST, "first", only_if_off=True) is True
+    before = await _stop(session)
+    assert await pull_emergency_stop(session, TEST, again, only_if_off=True) is False
+    assert await _stop(session) == before
 
 
 async def test_a_stop_does_not_fail_over_a_long_reason(session: AsyncSession) -> None:

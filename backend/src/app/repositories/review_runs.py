@@ -17,24 +17,30 @@ as the system: ``list_installation_runs``.
 
 The budget asks whether a run may be charged to a repository, and gets a yes
 or a no: ``is_run_of``. Whoever is about to call GitHub or OpenAI for a run asks
-``may_process_run``, every time.
+``may_process_run``, every time. After the review, whoever wants to run its tests or
+have one of them repaired asks ``may_run_tests``.
 
 Nothing here changes or deletes a run, and nothing commits.
 """
 
 from datetime import datetime
 
-from sqlalchemy import Select, select
+from sqlalchemy import ColumnElement, Select, exists, select
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import aliased
 
 from app.models import (
+    AppSettings,
+    GeneratedTestStatus,
     Installation,
     RepoAccess,
     Repository,
     ReviewRun,
     ReviewRunStatus,
+    StoredTest,
 )
+from app.models.app_settings import THE_ROW
 from app.repositories.context import RepoGrant, SystemContext, require_grant
 from app.repositories.repo_access import effective_rows
 from app.repositories.reviews import ReceivedEvent, reviews_allowed
@@ -195,31 +201,103 @@ async def may_process_run(
     ``review_gate_for_event``; as there, the answer is for this moment only.
     """
     _require(ctx)
+    return await _still_authorized(
+        session,
+        run_id,
+        repository_id,
+        current_version,
+        ReviewRun.status.in_([ReviewRunStatus.QUEUED, ReviewRunStatus.RUNNING]),
+    )
+
+
+async def may_run_tests(
+    session: AsyncSession,
+    ctx: SystemContext,
+    *,
+    run_id: int,
+    repository_id: int,
+    current_version: str,
+) -> bool:
+    """THE question before every container of the sandbox, and before every call to
+    GitHub or OpenAI for the tests of a run whose review is over.
+
+    All that ``may_process_run`` asks of the event, and:
+
+    - the review is completed, and no event of the same pull request came after it,
+      whatever became of that one,
+    - the repository is private and an administrator has approved it,
+    - the sandbox is switched on. A missing row of switches is a no,
+    - a test was generated for it. So nothing can be asked or started in the name of a
+      run that has none.
+
+    "Private" is our copy, and it can be old. So whoever runs code of the repository
+    asks GitHub as well (``app.services.sandbox_runs``).
+
+    A pull request from a fork is not refused: of a private repository only somebody who
+    was given access can have a fork, or open a pull request.
+    """
+    _require(ctx)
+    newer = aliased(ReviewRun)
+    return await _still_authorized(
+        session,
+        run_id,
+        repository_id,
+        current_version,
+        ReviewRun.status == ReviewRunStatus.COMPLETED,
+        ~exists().where(
+            newer.repository_id == ReviewRun.repository_id,
+            newer.pull_request_number == ReviewRun.pull_request_number,
+            newer.id > ReviewRun.id,
+        ),
+        Repository.private.is_(True),
+        Repository.sandbox_approved.is_(True),
+        exists().where(
+            AppSettings.id == THE_ROW, AppSettings.sandbox_enabled.is_(True)
+        ),
+        exists().where(
+            StoredTest.review_run_id == ReviewRun.id,
+            StoredTest.status == GeneratedTestStatus.GENERATED,
+        ),
+    )
+
+
+async def _still_authorized(
+    session: AsyncSession,
+    run_id: int,
+    repository_id: int,
+    current_version: str,
+    *conditions: ColumnElement[bool],
+) -> bool:
+    """What both questions have in common, once: the consent and the switching on of
+    the event still hold, under the same installation. ``conditions``: on the run and
+    its repository."""
     run = (
         await session.execute(
             select(
-                ReviewRun.installation_id,
                 ReviewRun.event_received_at,
                 ReviewRun.authorized_consent_id,
                 ReviewRun.authorized_switch_on_number,
-            ).where(
-                ReviewRun.id == run_id,
-                ReviewRun.repository_id == repository_id,
-                ReviewRun.status.in_([ReviewRunStatus.QUEUED, ReviewRunStatus.RUNNING]),
-            )
+            ).where(ReviewRun.id == run_id, ReviewRun.repository_id == repository_id)
         )
     ).one_or_none()
     if run is None:
         return False
+    # None of these three ever changes (trigger). All the rest is one statement, so
+    # the answer is about one moment.
     event = ReceivedEvent(
         received_at=run.event_received_at,
         authorized_consent_id=run.authorized_consent_id,
         authorized_switch_on_number=run.authorized_switch_on_number,
     )
     found = await session.execute(
-        select(reviews_allowed(current_version, event=event)).where(
-            Repository.id == repository_id,
-            Repository.installation_id == run.installation_id,
+        select(reviews_allowed(current_version, event=event))
+        .select_from(ReviewRun)
+        .join(Repository, Repository.id == ReviewRun.repository_id)
+        .where(
+            ReviewRun.id == run_id,
+            ReviewRun.repository_id == repository_id,
+            Repository.installation_id == ReviewRun.installation_id,
+            *conditions,
         )
     )
     return found.scalar_one_or_none() is True

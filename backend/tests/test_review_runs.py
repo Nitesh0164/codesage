@@ -1104,29 +1104,40 @@ def test_a_run_holds_nothing_from_the_repository() -> None:
     ]
 
 
-def test_runs_are_read_and_written_in_five_modules() -> None:
-    # The model, its export and FIVE data-access modules: the runs a user or a
+def test_runs_are_read_and_written_in_six_modules() -> None:
+    # The model, its export and SIX data-access modules: the runs a user or a
     # job asks for, accepting one, working through one (the next tests), what
-    # was found in one, and what it did cost. The service that shows them to a
-    # user names the model as well, and asks nothing itself.
+    # was found in one, running its tests, and what it did cost. The service that
+    # shows them to a user names the model as well, and asks nothing itself.
     # Whoever builds a query of its own could forget whose runs they are.
     assert _modules_matching(r"\bReviewRun\b") == [
         "models/__init__.py",
         "models/review_run.py",
         FINDINGS,
         "repositories/generated_tests.py",
+        "repositories/rerun.py",
         RUN_INTAKE,
         RUNS,
         RUN_WORK,
+        "repositories/sandbox_executions.py",
+        "repositories/skipped_runs.py",
         LEDGER,
+        "services/rerun.py",
         "services/run_views.py",
     ]
+    # Asking for a review again: about the one run the grant was asked for. Read, and
+    # never changed.
+    again = _source("repositories/rerun.py")
+    assert "runs_of_grant(grant)" in _function("repositories/rerun.py", "hold_place")
+    assert not re.search(r"(?<!for_)(update|insert|delete)\(", again)
     # A user gets to what belongs to a run through the one filter only.
     own = "runs_of_grant(grant).where(ReviewRun.id == run_id)"
     assert own in _function(FINDINGS, "_run")
     for name in ("list_findings", "list_tool_calls"):
         assert "_run(grant, run_id)" in _function(FINDINGS, name)
     assert own in _function(LEDGER, "list_calls")
+    for name in ("list_tests", "list_attempts"):
+        assert own in _function("repositories/generated_tests.py", name)
     assert _source(LEDGER).count("ReviewRun.id") == 3
     # A run is asked about there, never changed.
     assert "update(ReviewRun)" not in _source(FINDINGS)
@@ -1144,10 +1155,14 @@ def test_runs_are_read_and_written_in_five_modules() -> None:
     asked = _function(RUNS, "is_run_of")
     assert "-> bool" in asked and "_require(ctx)" in asked
     assert "ReviewRun.installation_id == Repository.installation_id" in asked
-    # The question before every outside call: also a yes or a no.
-    asked = _function(RUNS, "may_process_run")
-    assert "-> bool" in asked and "_require(ctx)" in asked
-    assert "Repository.installation_id == run.installation_id" in asked
+    # The two questions before every outside call: also a yes or a no. What they have
+    # in common is there once.
+    for name in ("may_process_run", "may_run_tests"):
+        asked = _function(RUNS, name)
+        assert "-> bool" in asked and "_require(ctx)" in asked
+        assert "_still_authorized(" in asked
+    asked = _function(RUNS, "_still_authorized")
+    assert "Repository.installation_id == ReviewRun.installation_id" in asked
     assert "reviews_allowed(current_version, event=event)" in asked
     # Nor does anybody else name the table, in SQL written by hand or in a
     # lookup. (Importing the module is no string, so it does not count.)
@@ -1161,6 +1176,7 @@ def test_runs_are_read_and_written_in_five_modules() -> None:
         "models/finding.py",
         "models/generated_test.py",
         "models/review_run.py",
+        "models/sandbox_execution.py",
         "models/tool_call.py",
     ]
     # Whoever asks for a run does not change it.
@@ -1199,20 +1215,28 @@ def test_accepting_a_run_is_for_the_system_and_changes_only_what_it_says() -> No
         if _names_the_runs(node)
     ] == [
         ("AsyncFunctionDef", "run_of_delivery"),
-        ("AsyncFunctionDef", "count_reviews"),
         ("AsyncFunctionDef", "add_run"),
         ("AsyncFunctionDef", "supersede_older"),
         ("AsyncFunctionDef", "notice_target"),
         ("AsyncFunctionDef", "claim_notice"),
+        # The rule for what counts, as a question: for the quota and for what a user
+        # is shown about it.
+        ("FunctionDef", "accepted_reviews"),
     ]
-    # No grant anywhere: nothing a user asks for goes through here. And only
-    # the three services of the quota know the module.
+    # No grant anywhere. A user gets here only through ``services/rerun.py``, after
+    # ``require_repo_access(WRITE)`` and the gate. Only that one, the services of the
+    # quota, and what shows a user their own or an administrator each account's, know
+    # the module.
     source = _source(RUN_INTAKE)
     assert "RepoGrant" not in source and "require_grant" not in source
     assert _modules_matching(r"app\.repositories\.review_intake\b") == [
+        "repositories/admin_reads.py",
+        "repositories/own_usage.py",
         "services/quota_notice.py",
+        "services/rerun.py",
         "services/review_quota.py",
         "services/run_follow_up.py",
+        "services/usage_views.py",
     ]
     # Two changes: the claim, and ending the open runs that are replaced. Nothing
     # is deleted.
@@ -1247,6 +1271,8 @@ def test_no_other_function_of_the_module_touches_the_runs() -> None:
         ("AsyncFunctionDef", "list_installation_runs"),
         ("AsyncFunctionDef", "is_run_of"),
         ("AsyncFunctionDef", "may_process_run"),
+        ("AsyncFunctionDef", "may_run_tests"),
+        ("AsyncFunctionDef", "_still_authorized"),
     ]
     # Under its own name only: no "import ReviewRun as ...", no second way
     # to the model.
@@ -1358,6 +1384,7 @@ async def test_ninth_migration_adds_and_removes_only_the_table_of_runs(
         "findings",
         "tool_calls",
         "generated_tests",
+        "sandbox_executions",
         "pull_requests",
         "review_runs",
         "consent_text_activations",
@@ -1385,6 +1412,13 @@ async def test_ninth_migration_adds_and_removes_only_the_table_of_runs(
         "tool_calls",
         # 0016: test_generated_tests_store.py.
         "generated_tests",
+        # 0017: test_admin_actions.py.
+        "old_value",
+        "new_value",
+        # 0018: test_sandbox_runs.py.
+        "sandbox_executions",
+        # 0019: test_repository_visibility.py.
+        "visibility_",
         # 0011 and 0012: test_budget_*.py, test_model_prices.py, test_app_settings.py.
         *BUDGET_TABLES,
         *BUDGET_GUARDS,

@@ -11,8 +11,11 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
+import httpx
 import pytest
 
+from app.api.paths import ADMIN_PATH_PREFIX
+from app.core.body_limit import MAX_BODY_BYTES, BodyLimitMiddleware
 from app.core.config import Settings
 from app.github import webhook_check
 from app.github.token_cache import InstallationTokenCache
@@ -38,6 +41,7 @@ from app.jobs.queue import (
 )
 from app.jobs.review_worker import build_review_worker
 from app.jobs.worker import MAX_PARALLEL_JOBS, build_worker
+from app.main import create_app
 from app.services.installations import InstallationSyncService
 from app.services.pull_requests import PullRequestIntake
 from app.services.review_quota import QuotaDefaults
@@ -470,6 +474,7 @@ def test_poe_tasks_for_the_worker_and_the_check_exist() -> None:
 
     assert tasks["worker"]["cmd"] == "python -m app.jobs.worker"
     assert tasks["review-worker"]["cmd"] == "python -m app.jobs.review_worker"
+    assert tasks["sandbox-worker"]["cmd"] == "python -m app.jobs.sandbox_worker"
     assert tasks["webhook-check"]["cmd"] == "python -m app.github.webhook_check"
     assert tasks["deliveries"]["cmd"] == "python -m app.cli.deliveries"
 
@@ -519,14 +524,37 @@ def test_webhook_route_touches_no_redis_no_queue_and_no_json() -> None:
     assert "read_limited_body" in source
 
 
-def test_no_code_reads_a_request_body_without_a_limit() -> None:
+async def test_no_code_reads_a_request_body_without_a_limit(
+    make_settings: SettingsFactory,
+) -> None:
+    """One place reads a whole body: the admin routes, after the check who it is. It is
+    behind the middleware that counts every body, and this proves that it is."""
     offenders = [
         path.relative_to(SOURCE_DIR).as_posix()
         for path in (SOURCE_DIR / "api").rglob("*.py")
-        if "request.body()" in path.read_text(encoding="utf-8")
+        for _ in range(path.read_text(encoding="utf-8").count("request.body()"))
     ]
 
-    assert offenders == []
+    assert offenders == ["api/routes/admin.py"]
+    app = create_app(make_settings())
+    counting: Any = BodyLimitMiddleware
+    limits: list[Any] = [
+        middleware.kwargs
+        for middleware in app.user_middleware
+        if middleware.cls is counting
+    ]
+    # With the normal limit, and only the webhook counts for itself.
+    assert limits == [{"counted_elsewhere": {"/webhooks/github"}}]
+    assert not any(
+        path.startswith(ADMIN_PATH_PREFIX) for path in limits[0]["counted_elsewhere"]
+    )
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://test"
+    ) as client:
+        answer = await client.put(
+            f"{ADMIN_PATH_PREFIX}switches/ai", content=b" " * (MAX_BODY_BYTES + 1)
+        )
+    assert answer.status_code == 413
 
 
 def test_signature_is_checked_before_the_body_is_parsed() -> None:
@@ -555,9 +583,11 @@ def test_webhook_code_never_logs_payload_or_body_values() -> None:
         "services/pull_reader.py",
         "services/quota_notice.py",
         "services/run_processing.py",
+        "services/sandbox_runs.py",
         "jobs/webhooks.py",
         "jobs/quota_notice.py",
         "jobs/reviews.py",
+        "jobs/sandbox.py",
         "cli/deliveries.py",
         "api/routes/webhooks.py",
         "api/body.py",
@@ -625,9 +655,11 @@ def test_processing_code_never_logs_an_exception_message() -> None:
         "services/pull_reader.py",
         "services/quota_notice.py",
         "services/run_processing.py",
+        "services/sandbox_runs.py",
         "jobs/webhooks.py",
         "jobs/quota_notice.py",
         "jobs/reviews.py",
+        "jobs/sandbox.py",
     ):
         source = (SOURCE_DIR / relative).read_text(encoding="utf-8")
         assert "str(exc)" not in source, relative

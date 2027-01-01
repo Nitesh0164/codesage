@@ -64,6 +64,9 @@ async def test_a_database_that_is_down_is_told_by_its_kind_only() -> None:
         async def purge(self) -> int:
             raise OSError("leak-marker")
 
+        async def delete_skipped(self) -> int:
+            return 0
+
     ctx: dict[str, Any] = {RETENTION_SERVICE: Down()}
     with capture_logs() as logs:
         assert await purge_stored_code(ctx) == "error"

@@ -170,6 +170,7 @@ APP_TABLES = (
     "consent_text_activations",
     "findings",
     "tool_calls",
+    "sandbox_executions",
     "generated_tests",
     "pull_requests",
     "review_runs",

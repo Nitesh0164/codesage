@@ -12,7 +12,7 @@ Reserved for 1,000 tokens in and 1,000 out: 0.011.
 import asyncio
 import dataclasses
 from collections.abc import Awaitable, Callable, Coroutine
-from datetime import date
+from datetime import date, datetime, timedelta
 from decimal import Decimal
 from typing import Any, NamedTuple
 
@@ -407,8 +407,9 @@ async def test_an_emergency_stop_does_not_keep_calls_from_being_closed(
     await books.press_stop()
 
     assert await close(books.settler, made) is done
-    # Also where the way itself would stop: the first reason stays.
-    assert await books.stop() == "by hand"
+    # Usage that cannot be true is a stop of its own, which nobody has seen yet.
+    new = f"reservation {made}: the reported usage cannot be true"
+    assert await books.stop() == (new if way == "charge_unusable_usage" else "by hand")
 
 
 # --- More than was reserved ----------------------------------------------------------
@@ -501,14 +502,54 @@ async def test_after_an_overrun_nothing_new_is_reserved_or_sent(books: Books) ->
             await set_state(session, waiting, "dispatched")
 
 
-async def test_a_stop_that_is_on_already_keeps_its_reason(books: Books) -> None:
+async def _stopped_at(books: Books) -> datetime:
+    async with books.factory() as session:
+        found = await session.execute(
+            text("SELECT ai_emergency_stopped_at FROM app_settings")
+        )
+        at = found.scalar_one()
+        assert isinstance(at, datetime)
+        return at
+
+
+async def test_an_overrun_is_a_new_stop_also_if_one_is_on(books: Books) -> None:
+    """A stop is lifted by the time that was shown. If the earlier one kept its time and
+    reason, whoever lifts it would lift the overrun as well, without ever being told:
+    AI would go on with a price or a count that is known to be wrong."""
+    made, another = await books.add(), await books.add()
+    await books.press_stop()
+    times = [await _stopped_at(books)]
+
+    for one in (made, another):
+        result = await books.settler.settle(one, TOO_MUCH)
+        assert result is Closed.SETTLED_ABOVE_RESERVATION
+        assert await books.stop() == f"reservation {one} {_EXCEEDED}"
+        times.append(await _stopped_at(books))
+
+    assert times[0] < times[1] < times[2]
+
+
+async def test_the_new_stop_is_later_than_any_earlier_one(books: Books) -> None:
+    """Also if the clock was put back."""
+    made = await books.add()
+    async with books.factory() as session, session.begin():
+        await session.execute(
+            text(
+                "UPDATE app_settings SET ai_emergency_stop = true, "
+                "ai_emergency_stopped_at = now() + interval '1 day'"
+            )
+        )
+    before = await _stopped_at(books)
+    await books.settler.settle(made, TOO_MUCH)
+    assert await _stopped_at(books) == before + timedelta(microseconds=1)
+
+
+async def test_within_the_reservation_a_stop_stays_as_it_is(books: Books) -> None:
     made = await books.add()
     await books.press_stop()
-
-    result = await books.settler.settle(made, TOO_MUCH)
-
-    assert result is Closed.SETTLED_ABOVE_RESERVATION
-    assert await books.stop() == "by hand"
+    before = await _stopped_at(books)
+    assert await books.settler.settle(made, USAGE) is Closed.SETTLED
+    assert (await books.stop(), await _stopped_at(books)) == ("by hand", before)
 
 
 @pytest.mark.parametrize(
@@ -730,6 +771,28 @@ async def test_unusable_usage_that_comes_late_stops_as_well(
 
     assert await books.row(made) == row
     assert await books.stop() is not None
+
+
+@pytest.mark.parametrize("way", ["late_answer", "late_unusable", "unusable", "unknown"])
+async def test_what_is_wrong_with_the_money_is_a_new_stop_also_if_one_is_on(
+    books: Books, way: str
+) -> None:
+    """For the same reason as an overrun: see above."""
+    made = await books.add("dispatched" if way == "unusable" else "released")
+    await books.press_stop()
+    before = await _stopped_at(books)
+
+    if way == "late_answer":
+        await books.settler.settle(made, USAGE)
+    elif way == "unknown":
+        made += 1_000
+        await books.settler.settle(made, USAGE)
+    else:
+        await books.settler.charge_unusable_usage(made)
+
+    reason = await books.stop()
+    assert reason is not None and f"reservation {made}" in reason
+    assert await _stopped_at(books) > before
 
 
 async def test_the_same_answer_twice_is_harmless(books: Books) -> None:
