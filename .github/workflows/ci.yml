@@ -142,7 +142,8 @@ jobs:
       - name: Coverage gate over all parts
         working-directory: backend
         run: |
-          uv run coverage combine coverage-data
+          # By name: given a folder, coverage only takes files called .coverage*.
+          uv run coverage combine coverage-data/coverage-data-*
           uv run coverage report
 
   frontend:
