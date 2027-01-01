@@ -19,6 +19,7 @@ from sqlalchemy.ext.asyncio import AsyncEngine
 from app.models import Repository
 from app.repositories import reviews
 from app.repositories.context import SystemContext
+from support.budget import BUDGET_GUARDS, BUDGET_TABLES
 from support.database import downgrade_test_database, upgrade_test_database
 
 BACKEND_DIR = Path(__file__).resolve().parents[1]
@@ -112,17 +113,24 @@ async def test_eighth_migration_adds_and_removes_only_its_column_and_two_trigger
     again = await look()
 
     # Same tables (but for those later migrations add). One column, two
-    # triggers and their two functions more, and what 0010 adds.
-    assert after[0] - before[0] == {"review_runs", "consent_text_activations"}
+    # triggers and their two functions more, and what 0010
+    # and 0011 and 0012 add.
+    assert after[0] - before[0] == {
+        "review_runs",
+        "consent_text_activations",
+        *BUDGET_TABLES,
+    }
     assert before[0] <= after[0]
     of_0010 = {
         "consent_text_activations_forward_only",
         "repo_consents_need_current_text",
+        # 0013
+        "review_runs_origin_is_fixed",
         "repositories_count_switch_on",
         "webhook_deliveries_receipt_is_fixed",
     }
     for kind in (1, 2):
-        assert set(after[kind]) - set(before[kind]) - of_0010 == {
+        assert set(after[kind]) - set(before[kind]) - of_0010 - BUDGET_GUARDS == {
             "repo_consents_revocation_disables_reviews",
             "repositories_reviews_need_consent",
         }
@@ -248,6 +256,9 @@ def test_every_answer_that_shows_the_switch_shows_the_gates_answer() -> None:
     )
     assert _modules_mentioning("reviews_allowed(") == [
         "repositories/admin.py",
+        # Before a comment about a blocked run.
+        "repositories/review_intake.py",
+        "repositories/review_runs.py",
         REVIEWS,
         "repositories/tenant.py",
     ]

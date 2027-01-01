@@ -17,12 +17,14 @@ import structlog
 
 from app.github.webhook_events import valid_delivery_id
 from app.jobs.queue import JobQueue
-from app.services.webhook_processing import WebhookProcessor
+from app.services.run_follow_up import RunFollowUp
+from app.services.webhook_processing import ProcessOutcome, WebhookProcessor
 
 log = structlog.get_logger(__name__)
 
 # Key of the processor in the worker's context (see worker.py).
 PROCESSOR = "webhook_processor"
+RUN_FOLLOW_UP = "run_follow_up"
 
 
 async def process_github_webhook(ctx: dict[str, Any], delivery_id: Any = None) -> str:
@@ -34,13 +36,33 @@ async def process_github_webhook(ctx: dict[str, Any], delivery_id: Any = None) -
     processor: WebhookProcessor = ctx[PROCESSOR]
     problem: str | None = None
     try:
-        return (await processor.process(delivery_id)).value
+        outcome = await processor.process(delivery_id)
+        if outcome is ProcessOutcome.PROCESSED:
+            await _follow_up(ctx, delivery_id)
+        return outcome.value
     except Exception as exc:
         # The database is unreachable, most likely. The delivery stays
         # queued in PostgreSQL and the sweep picks it up again.
         problem = type(exc).__name__
     log.error("webhook_job_error", delivery_id=delivery_id, error_type=problem)
     return "error"
+
+
+async def _follow_up(ctx: dict[str, Any], delivery_id: str) -> None:
+    """Queue what the run of this delivery needs. The delivery is done and stays
+    done, whatever happens here."""
+    follow_up: RunFollowUp = ctx[RUN_FOLLOW_UP]
+    problem: str | None = None
+    try:
+        blocked = await follow_up.blocked_run(delivery_id)
+        if blocked is not None:
+            await JobQueue(ctx["redis"]).enqueue_quota_notice(blocked)
+    except Exception as exc:
+        problem = type(exc).__name__
+    if problem is not None:
+        log.warning(
+            "webhook_follow_up_failed", delivery_id=delivery_id, error_type=problem
+        )
 
 
 async def recover_webhook_deliveries(ctx: dict[str, Any]) -> str:

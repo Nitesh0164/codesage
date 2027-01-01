@@ -545,7 +545,7 @@ async def test_sign_in_does_not_exist_in_production(
 
     response = await _get(app, path)
 
-    # Exactly like a path that does not exist. Rate limiting comes first.
+    # Exactly like a path that does not exist. See sign_in_allowed_here.
     assert response.status_code == 404
     assert response.json()["error"]["code"] == "not_found"
     assert "set-cookie" not in response.headers

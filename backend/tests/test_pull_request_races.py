@@ -37,6 +37,7 @@ from app.repositories import consents, review_runs
 from app.services.consents import RequestRecord
 from app.services.installations import InstallationSyncService
 from app.services.pull_requests import PullRequestIntake
+from app.services.review_quota import QuotaDefaults
 from app.services.sessions import SignedInUser
 from app.services.webhook_deliveries import (
     MAX_ATTEMPTS,
@@ -99,10 +100,10 @@ class Worker:
     its transaction: before it asks the gate, and after it wrote its run.
     """
 
-    def __init__(self, t: TwoTenants) -> None:
+    def __init__(self, t: TwoTenants, *, reviews: int = 10) -> None:
         handlers = build_handlers(
             InstallationSyncService(RecordingTokenCache(), clock=t.world.clock),
-            PullRequestIntake(text_version="v1"),
+            PullRequestIntake(text_version="v1", quota=QuotaDefaults(reviews, reviews)),
         )
         self._intake = handlers["pull_request"]
         self.before: Hook | None = None
@@ -151,13 +152,17 @@ class Pause:
 
 @asynccontextmanager
 async def _held_open(
-    t: TwoTenants, delivery_id: str = ID, *, before_the_gate: bool = False
+    t: TwoTenants,
+    delivery_id: str = ID,
+    *,
+    before_the_gate: bool = False,
+    reviews: int = 10,
 ) -> AsyncIterator[Pause]:
     """While the block runs, a worker is in the middle of this delivery:
     everything is written and nothing committed (or, ``before_the_gate``,
     the transaction is open and the gate not yet asked). It finishes when
     the block is left."""
-    worker, pause = Worker(t), Pause()
+    worker, pause = Worker(t, reviews=reviews), Pause()
     if before_the_gate:
         worker.before = pause
     else:
@@ -541,15 +546,16 @@ async def test_a_redelivered_event_keeps_the_consent_it_arrived_under(
     t: TwoTenants,
 ) -> None:
     await _on(t)
-    await _receive(t)
+    first_arrival, _ = await _receive(t)
     await _give_up(t)
 
     _, outcome = await _receive(t)
     assert outcome is IntakeOutcome.REQUEUED
-    await Worker(t).process()
+    # The five failed attempts used nothing up.
+    await Worker(t, reviews=1).process()
 
-    await _ended_as(t, "not_implemented")
-    assert await _runs(t) == []
+    await _ended_as(t, "queued")
+    await _one_run(t, "queued", first_arrival)
 
 
 # --- Duplicates ----------------------------------------------------------------------
@@ -616,6 +622,29 @@ async def test_two_events_of_one_pull_request_at_the_same_moment_are_two_runs(
     assert {run.pull_request_number for run in runs} == {NUMBER}
 
 
+async def test_two_events_at_once_share_the_last_review_of_the_account(
+    t: TwoTenants,
+) -> None:
+    await _on(t)
+    await _receive(t)
+    await _receive(t, SECOND)
+
+    async with _held_open(t, reviews=1) as pause:
+        # Accepted and not committed yet. The second has to wait for it:
+        # otherwise it would count without it.
+        second = asyncio.create_task(Worker(t, reviews=1).process(SECOND))
+        await _until_blocked_by(t, pause.pid)
+        assert not second.done()
+
+    assert await asyncio.wait_for(second, LIMIT) is ProcessOutcome.PROCESSED
+    await _ended_as(t, "queued")
+    await _ended_as(t, "quota_blocked", delivery_id=SECOND)
+    assert {run.delivery_id: run.status for run in await _runs(t)} == {
+        ID: "queued",
+        SECOND: "quota_blocked",
+    }
+
+
 # --- Consent at both moments ----------------------------------------------------------
 
 
@@ -623,15 +652,14 @@ async def test_a_consent_from_before_the_event_that_still_stands_lets_it_through
     t: TwoTenants,
 ) -> None:
     await _on(t)
-    await _receive(t)
+    received_at, _ = await _receive(t)
     # However long it waits.
     t.world.clock.advance(hours=3)
 
     assert await Worker(t).process() is ProcessOutcome.PROCESSED
 
-    # The gate says yes, and there is no review pipeline yet.
-    await _ended_as(t, "not_implemented")
-    assert await _runs(t) == []
+    await _ended_as(t, "queued")
+    await _one_run(t, "queued", received_at)
 
 
 @pytest.mark.parametrize(
@@ -666,14 +694,15 @@ async def test_the_answer_of_a_failed_attempt_is_worth_nothing_for_the_next(
     worker = Worker(t)
     worker.after = _the_handler_fails
     assert await worker.process() is ProcessOutcome.FAILED
-    assert worker.answers == ["not_implemented"]
+    assert (worker.answers, worker.written) == (["queued"], [1])
+    await _nothing_happened(t)
 
     await meanwhile(t)
     worker.after = None
     t.world.clock.advance(seconds=RETRY_WAITS[0].total_seconds())
     assert await worker.process() is ProcessOutcome.PROCESSED
 
-    assert worker.answers == ["not_implemented", "skipped_no_consent"]
+    assert worker.answers == ["queued", "skipped_no_consent"]
     await _ended_as(t, "skipped_no_consent", attempts=2)
     await _one_run(t, "skipped_no_consent", received_at)
 
@@ -712,23 +741,24 @@ async def test_a_person_never_waits_for_an_event_and_is_never_told_to_try_again(
     await _receive(t)
 
     async with _held_open(t):
-        # "Off": the run is written, and its foreign keys hold the
-        # repository's row. "On": the event holds nothing of it at all.
-        assert await _is_held(t, "repositories", t.repo_a) is (reviews == "off")
+        # The run is written, and its foreign keys hold the repository's
+        # row: against a deletion, not against a change like these.
+        assert await _is_held(t, "repositories", t.repo_a)
 
         # A ConflictError ("try again", 409) would fail the test here.
         await asyncio.wait_for(change(t), LIMIT)
 
     # The event was answered before the change; it ends as answered.
-    result = "not_implemented" if reviews == "on" else "skipped_reviews_off"
+    result = "queued" if reviews == "on" else "skipped_reviews_off"
     await _ended_as(t, result)
-    assert len(await _runs(t)) == (0 if reviews == "on" else 1)
+    assert [run.status for run in await _runs(t)] == [result]
 
     # And "allowed" was nothing to keep: the next event is refused.
     await _receive(t, SECOND)
     await Worker(t).process(SECOND)
     refused = "skipped_no_consent" if change is _withdraw else "skipped_reviews_off"
     await _ended_as(t, refused, delivery_id=SECOND)
+    assert [run.status for run in await _runs(t)] == [result, refused]
 
 
 @pytest.mark.parametrize("reviews", ["on", "off"])
@@ -754,7 +784,7 @@ async def test_an_event_does_not_wait_for_a_withdrawal_that_is_not_committed_yet
         assert await Worker(t).process() is ProcessOutcome.PROCESSED
 
         # Not withdrawn yet, for anybody but her.
-        result = "not_implemented" if reviews == "on" else "skipped_reviews_off"
+        result = "queued" if reviews == "on" else "skipped_reviews_off"
         await _ended_as(t, result)
 
     # Committed: from now on it counts.
@@ -885,7 +915,8 @@ async def test_a_late_event_of_the_former_owner_shows_the_new_one_nothing(
     # An event under his own installation is his.
     await _receive(t, "bobs-own", installation_id=OTHER_INSTALLATION_ID)
     await Worker(t).process("bobs-own")
-    await _ended_as(t, "not_implemented", delivery_id="bobs-own")
+    await _ended_as(t, "queued", delivery_id="bobs-own")
+    assert await _shown_to(t, t.bob) == ["bobs-own"]
 
 
 async def test_a_run_that_is_committed_after_the_transfer_stays_the_former_owners(

@@ -20,11 +20,13 @@ from app.main import create_app
 from app.services import admin as admin_service
 from support.access import MAX_AGE
 from support.accounts import MovingClock
+from support.budget import BUDGET_TABLES
 from support.database import APP_TABLES
 from support.isolation import (
     ADMIN,
     PEOPLE,
     REPOS,
+    REVIEWS_PER_ACCOUNT,
     ROUTES,
     TENANT_TABLES,
     TENANTS,
@@ -32,6 +34,7 @@ from support.isolation import (
     WALK_STEPS,
     Kind,
     Model,
+    apply_to_model,
     orphaned,
     planned_walk,
     possible_events,
@@ -322,13 +325,63 @@ def test_model_a_consent_counts_for_later_events_only(model: Model) -> None:
     model.clock.advance(seconds=1)
     assert model.pull_request("later", "A1", "acme") == "skipped_reviews_off"
     model.reviews.add("A1")
-    assert model.pull_request("switched on", "A1", "acme") == "not_implemented"
-    assert [run.delivery_id for run in model.runs] == ["same moment", "later"]
+    assert model.pull_request("switched on", "A1", "acme") == "queued"
+    assert [run.delivery_id for run in model.runs] == [
+        "same moment",
+        "later",
+        "switched on",
+    ]
+
+
+@pytest.mark.parametrize("tenant", ["acme", "globex"])
+@pytest.mark.parametrize("event", ["add", "remove"])
+def test_model_news_of_a_repository_ends_what_was_agreed_about_it(
+    model: Model, event: str, tenant: str
+) -> None:
+    for repo, giver in (("A1", "alice"), ("S", "alice")):
+        model.consents[repo] = (giver, model.clock.now)
+        model.reviews.add(repo)
+
+    getattr(model, event)("A1", tenant)
+
+    assert set(model.consents) == model.reviews == {"S"}
+
+
+def test_model_an_account_has_its_own_number_of_reviews(model: Model) -> None:
+    for repo, giver in (("A1", "alice"), ("S", "alice"), ("B1", "bob")):
+        model.consents[repo] = (giver, model.clock.now)
+        model.reviews.add(repo)
+    model.clock.advance(seconds=1)
+    for number in range(REVIEWS_PER_ACCOUNT):
+        assert model.pull_request(f"n{number}", "A1", "acme") == "queued"
+
+    # Used up for every repository of the account, for nobody else.
+    assert model.pull_request("A1 again", "A1", "acme") == "quota_blocked"
+    assert model.pull_request("S", "S", "acme") == "quota_blocked"
+    assert model.pull_request("B1", "B1", "globex") == "queued"
+    # Shown as what they are, blocked ones too.
+    assert (model.visible_runs("alice", "A1") or [])[0] == "A1 again"
+    # A blocked one uses nothing up.
+    assert model.reviews_used("acme") == REVIEWS_PER_ACCOUNT
+
+
+def test_model_only_a_signed_in_administrator_can_agree(model: Model) -> None:
+    assert model.who_could_agree() == [("alice", "A1"), ("alice", "S"), ("bob", "B1")]
+    # GitHub says no, whatever the stored row says.
+    model.say("alice", "acme", "A1", "write")
+    model.sign_out("bob")
+    assert model.who_could_agree() == [("alice", "S")]
+    model.consents["S"] = ("alice", model.clock.now)
+    model.reviews.add("S")
+    assert model.who_could_agree() == []
 
 
 def test_every_table_is_one_of_this_suite_or_belongs_to_nobody() -> None:
     # A new table has to be put on one of the two sides, on purpose.
     nobodys = {"webhook_deliveries", "audit_log", "consent_text_activations"}
+    # Money and switches: only the system reads them, no user's request does.
+    # Budgets and quotas belong to a GitHub account, not to a user of ours.
+    nobodys |= BUDGET_TABLES
 
     assert set(TENANT_TABLES) | nobodys == set(APP_TABLES)
     assert not set(TENANT_TABLES) & nobodys
@@ -369,6 +422,40 @@ def test_the_walks_together_use_every_kind_of_event() -> None:
         "sign_in",
         "sign_out",
     }
+
+
+def _runs_of_a_walk(seed: int) -> Model:
+    """The walk of ``test_isolation_lifecycle``, in the model alone."""
+    model = Model(MovingClock())
+    for person in PEOPLE:
+        model.sign_in(person)
+        model.sync(person)
+    for event in planned_walk(seed):
+        apply_to_model(model, event)
+        for person, repo in model.who_could_agree():
+            assert model.change_consent(person, repo, give=True) == 200
+            assert model.switch_reviews(person, repo, on=True) == 200
+        model.clock.advance(seconds=1)
+        for tenant in TENANTS:
+            for repo in REPOS:
+                model.pull_request(f"d-{len(model.runs)}", repo, tenant)
+    return model
+
+
+def test_the_walks_contain_real_reviews_and_used_up_quotas() -> None:
+    # Otherwise they would say nothing about whom a review is shown to.
+    walks = [_runs_of_a_walk(seed) for seed in WALK_SEEDS]
+
+    for walk in walks:
+        assert "queued" in {run.status for run in walk.runs}
+    blocked = [w for w in walks if "quota_blocked" in {r.status for r in w.runs}]
+    assert len(blocked) >= 5
+    # Reviews of a former owner, that the present one must not be shown.
+    assert any(
+        run.status == "queued" and run.tenant != walk.home[run.repo]
+        for walk in walks
+        for run in walk.runs
+    )
 
 
 def test_the_possible_events_come_in_one_fixed_order() -> None:

@@ -19,6 +19,7 @@ from fastapi import FastAPI
 from redis.asyncio import Redis
 from sqlalchemy import text
 
+from app.api.rate_limits import KEY_PREFIX
 from app.auth.session_tokens import csrf_token_for, session_token_hash
 from app.auth.token_cipher import TokenCipher
 from app.core.config import Settings
@@ -221,7 +222,14 @@ async def test_no_secret_in_database_redis_answers_or_logs(
     # numeric user id and nothing else.
     keys = await redis_client.keys("*")
     assert [key for key in keys if "auth" in key] == []
-    assert sorted(keys) == ["arq:job:access-sync:1", "arq:queue"]
+    # And how often somebody asked: numbers, under keys that name nobody.
+    counts = [key for key in keys if key.startswith(f"{KEY_PREFIX}:")]
+    for key in counts:
+        assert (await redis_client.get(key)).isdecimal()
+        assert "127.0.0.1" not in key
+        for secret in (*secrets, LOGIN_NAME):
+            assert secret not in key
+    assert sorted(set(keys) - set(counts)) == ["arq:job:access-sync:1", "arq:queue"]
     queued = await redis_client.get("arq:job:access-sync:1")
     assert json.loads(queued)["a"] == [1]
     for secret in (*secrets, LOGIN_NAME, "Octo Cat"):

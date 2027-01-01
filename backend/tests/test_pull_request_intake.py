@@ -1,7 +1,6 @@
-"""A `pull_request` event: which are recorded as skipped, and that nobody
-is called.
+"""A `pull_request` event: what is recorded of it, and that nobody is called.
 
-The first half needs no database: stand-ins take the place of the two data
+The first half needs no database: stand-ins take the place of the data
 functions, so it shows what the handler decides and what it passes on. The
 second half sends recorded deliveries through the real processor, the real
 gate and the real tables, in the world of ``support.authz.two_tenants``:
@@ -29,14 +28,17 @@ from app.core.config import Settings
 from app.core.logging import configure_logging
 from app.github.webhook_payloads import PullRequestEvent
 from app.jobs import worker as worker_module
+from app.jobs.quota_notice import QUOTA_NOTICE
 from app.jobs.webhooks import PROCESSOR
 from app.models import ReviewRun, ReviewRunStatus
+from app.models.review_run import COUNTED
 from app.repositories.context import SystemContext
 from app.repositories.reviews import EventGate, ReceivedEvent, ReviewGate
 from app.services import pull_requests
 from app.services.consents import RequestRecord
 from app.services.installations import InstallationSyncService
 from app.services.pull_requests import PullRequestIntake
+from app.services.review_quota import Accepted, QuotaDefaults
 from app.services.webhook_processing import (
     ProcessOutcome,
     WebhookProcessor,
@@ -88,6 +90,7 @@ OTHER_ACTIONS = [
 ]
 
 ID = "delivery-0001"
+QUOTA = QuotaDefaults(reviews_per_day=10, reviews_per_month=30)
 NUMBER = 17
 
 
@@ -147,6 +150,8 @@ class Data:
         self.questions: list[dict[str, Any]] = []
         self.runs: list[dict[str, Any]] = []
         self.inserted = True
+        self.accepted: list[dict[str, Any]] = []
+        self.outcome = Accepted(1, ReviewRunStatus.QUEUED, created=True)
 
     def gate(self, gate: ReviewGate) -> None:
         # Ids unlike GitHub's, to see which ones the run is given.
@@ -160,23 +165,35 @@ class Data:
         self.runs.append({"session": session, "ctx": ctx, **arguments})
         return self.inserted
 
+    async def accept(self, session: Any, ctx: Any, **arguments: Any) -> Accepted:
+        self.accepted.append({"session": session, "ctx": ctx, **arguments})
+        return self.outcome
+
+    async def now(self, session: Any, ctx: Any) -> datetime:
+        assert (session, ctx) == (SESSION, pull_requests.INTAKE)
+        return DATABASE_NOW
+
 
 @pytest.fixture
 def data(monkeypatch: pytest.MonkeyPatch) -> Data:
     stand_in = Data()
     monkeypatch.setattr(pull_requests, "review_gate_for_event", stand_in.ask)
     monkeypatch.setattr(pull_requests, "record_skipped_run", stand_in.record)
+    monkeypatch.setattr(pull_requests, "accept_run", stand_in.accept)
+    monkeypatch.setattr(pull_requests, "database_now", stand_in.now)
     return stand_in
 
 
 # The handler only hands the session on.
 SESSION: AsyncSession = object()  # type: ignore[assignment]
+# Unlike the time of the event and unlike today.
+DATABASE_NOW = at(90)
 
 
 async def _handle(
     payload: dict[str, Any] | None = None, *, action: str | None = "opened"
 ) -> str:
-    return await PullRequestIntake(text_version="v1").on_pull_request(
+    return await PullRequestIntake(text_version="v1", quota=QUOTA).on_pull_request(
         SESSION, envelope(ID, action=action), _payload() if payload is None else payload
     )
 
@@ -264,7 +281,8 @@ async def test_a_payload_without_one_of_the_three_is_invalid(
             "skipped_reviews_off",
             ReviewRunStatus.SKIPPED_REVIEWS_OFF,
         ),
-        (ReviewGate.ALLOWED, "not_implemented", None),
+        # Not a skipped run: see the tests of the quota below.
+        (ReviewGate.ALLOWED, "queued", None),
     ],
 )
 async def test_each_answer_of_the_gate_has_its_result_and_its_run(
@@ -275,6 +293,48 @@ async def test_each_answer_of_the_gate_has_its_result_and_its_run(
     assert await _handle() == result
 
     assert [run["status"] for run in data.runs] == ([] if status is None else [status])
+    assert len(data.accepted) == (1 if gate is ReviewGate.ALLOWED else 0)
+
+
+async def test_an_allowed_event_is_accepted_with_what_the_gate_was_asked(
+    data: Data,
+) -> None:
+    data.gate(ReviewGate.ALLOWED)
+    label = envelope(ID).model_copy(
+        update={"authorized_consent_id": 51, "authorized_switch_on_number": 3}
+    )
+
+    await PullRequestIntake(text_version="v1", quota=QUOTA).on_pull_request(
+        SESSION, label, _payload()
+    )
+
+    # Never the account: it is looked up from the installation.
+    assert data.accepted == [
+        {
+            "session": SESSION,
+            "ctx": pull_requests.INTAKE,
+            "repository_id": 31,
+            "installation_id": 41,
+            "delivery_id": ID,
+            "pull_request_number": NUMBER,
+            "event": ReceivedEvent(T0, 51, 3),
+            "defaults": QUOTA,
+            "now": DATABASE_NOW,
+        }
+    ]
+    assert data.questions[0]["event"] == ReceivedEvent(T0, 51, 3)
+
+
+@pytest.mark.parametrize("status", sorted(COUNTED | {ReviewRunStatus.QUOTA_BLOCKED}))
+@pytest.mark.parametrize("created", [True, False])
+async def test_the_result_says_whether_the_account_had_a_review_left(
+    data: Data, status: ReviewRunStatus, created: bool
+) -> None:
+    data.gate(ReviewGate.ALLOWED)
+    data.outcome = Accepted(1, status, created=created)
+
+    blocked = status is ReviewRunStatus.QUOTA_BLOCKED
+    assert await _handle() == ("quota_blocked" if blocked else "queued")
 
 
 def test_the_gate_has_no_answer_this_file_does_not_know() -> None:
@@ -371,9 +431,12 @@ def test_the_intake_imports_nothing_it_could_call_anybody_with() -> None:
         "app.github.webhook_events",
         "app.github.webhook_payloads",
         "app.models",
+        # Only the time of the transaction.
+        "app.repositories.budget_reserve",
         "app.repositories.context",
         "app.repositories.review_runs",
         "app.repositories.reviews",
+        "app.services.review_quota",
     }
 
 
@@ -381,6 +444,10 @@ def test_the_intake_imports_nothing_it_could_call_anybody_with() -> None:
     "relative",
     [
         "services/pull_requests.py",
+        "services/review_quota.py",
+        "repositories/account_quotas.py",
+        "repositories/budget_reserve.py",
+        "repositories/review_intake.py",
         "github/webhook_events.py",
         "github/webhook_payloads.py",
         "repositories/reviews.py",
@@ -405,14 +472,17 @@ def test_nothing_on_the_way_can_open_a_connection_of_its_own(relative: str) -> N
             assert name in {"app.github.webhook_events", "app.github.webhook_payloads"}
 
 
-def test_the_intake_is_given_the_text_version_and_nothing_else() -> None:
+def test_the_intake_is_given_the_text_version_and_the_quota_only() -> None:
     parameters = inspect.signature(PullRequestIntake).parameters
 
-    assert list(parameters) == ["text_version"]
-    version = parameters["text_version"]
-    assert version.kind is inspect.Parameter.KEYWORD_ONLY
-    assert version.default is inspect.Parameter.empty
-    assert vars(PullRequestIntake(text_version="v1")) == {"_text_version": "v1"}
+    assert list(parameters) == ["text_version", "quota"]
+    for parameter in parameters.values():
+        assert parameter.kind is inspect.Parameter.KEYWORD_ONLY
+        assert parameter.default is inspect.Parameter.empty
+    assert vars(PullRequestIntake(text_version="v1", quota=QUOTA)) == {
+        "_text_version": "v1",
+        "_quota": QUOTA,
+    }
 
 
 def test_the_intake_never_commits_and_has_no_clock() -> None:
@@ -422,16 +492,22 @@ def test_the_intake_never_commits_and_has_no_clock() -> None:
         assert forbidden not in source, forbidden
 
 
-async def test_the_worker_gives_the_intake_the_current_text_version(
+async def test_the_worker_gives_the_intake_the_current_text_version_and_the_quota(
     make_settings: SettingsFactory,
 ) -> None:
-    ctx: dict[str, Any] = {"settings": make_settings(), "redis": None}
+    settings = make_settings(quota_reviews_per_day=2, quota_reviews_per_month=5)
+    ctx: dict[str, Any] = {"settings": settings, "redis": None}
 
     await worker_module.startup(ctx)
     try:
         handler = ctx[PROCESSOR]._handlers["pull_request"]
         assert isinstance(handler.__self__, PullRequestIntake)
-        assert vars(handler.__self__) == {"_text_version": "v1"}
+        assert vars(handler.__self__) == {
+            "_text_version": "v1",
+            "_quota": QuotaDefaults(reviews_per_day=2, reviews_per_month=5),
+        }
+        # No GitHub App in these settings: nobody who could comment.
+        assert ctx[QUOTA_NOTICE] is None
     finally:
         await worker_module.shutdown(ctx)
 
@@ -532,10 +608,12 @@ async def _receive(
     return received_at
 
 
-async def _process(t: TwoTenants, delivery_id: str = ID) -> ProcessOutcome:
+async def _process(
+    t: TwoTenants, delivery_id: str = ID, *, quota: QuotaDefaults = QUOTA
+) -> ProcessOutcome:
     handlers = build_handlers(
         InstallationSyncService(RecordingTokenCache(), clock=t.world.clock),
-        PullRequestIntake(text_version="v1"),
+        PullRequestIntake(text_version="v1", quota=quota),
     )
     processor = WebhookProcessor(t.world.factory, handlers, clock=t.world.clock)
     return await processor.process(delivery_id)
@@ -597,15 +675,30 @@ async def test_with_consent_and_the_switch_off_the_event_is_recorded_as_that(
     assert run.status == "skipped_reviews_off"
 
 
-async def test_an_event_that_may_be_reviewed_leaves_no_run(
-    t: TwoTenants, http_mock: respx.MockRouter
+@pytest.mark.parametrize(
+    ("quota", "result"), [(QUOTA, "queued"), (QuotaDefaults(0, 0), "quota_blocked")]
+)
+async def test_an_event_that_may_be_reviewed_leaves_a_run_with_its_snapshot(
+    t: TwoTenants, http_mock: respx.MockRouter, quota: QuotaDefaults, result: str
 ) -> None:
     await _on(t)
-    await _receive(t)
+    received_at = await _receive(t)
+    t.world.clock.advance(seconds=30)
 
-    await _process(t)
+    assert await _process(t, quota=quota) is ProcessOutcome.PROCESSED
 
-    assert await _ended_as(t, "not_implemented", http_mock) == []
+    (run,) = await _ended_as(t, result, http_mock)
+    assert run.status == result
+    assert run.repository_id == t.repo_a
+    assert run.installation_id == await _installation_pk(t)
+    assert (run.delivery_id, run.pull_request_number) == (ID, NUMBER)
+    assert run.event_received_at == received_at
+    # What was in effect when the event arrived, as its delivery says.
+    row = await delivery(t.world.factory, ID)
+    snapshot = (row.authorized_consent_id, row.authorized_switch_on_number)
+    assert None not in snapshot
+    assert (run.authorized_consent_id, run.authorized_switch_on_number) == snapshot
+    assert run.notice_claimed_at is None
 
 
 async def test_an_ignored_action_leaves_no_run(
@@ -712,8 +805,8 @@ async def test_a_new_consent_does_not_authorize_an_event_from_before_it(
     await _receive(t, delivery_id="delivery-0002")
     await _process(t, "delivery-0002")
     second = await delivery(t.world.factory, "delivery-0002")
-    assert second.result == "not_implemented"
-    assert len(await _runs(t)) == 1
+    assert second.result == "queued"
+    assert [run.status for run in await _runs(t)] == ["skipped_no_consent", "queued"]
 
 
 @pytest.mark.parametrize("happening", [_remove, _suspend])

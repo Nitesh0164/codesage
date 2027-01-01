@@ -223,7 +223,21 @@ def test_the_app_builds_its_admin_service_from_the_settings_only() -> None:
 
 
 def test_the_seal_never_leaves_its_module() -> None:
-    assert _files_with("_SEAL") == ["repositories/context.py"]
+    # Two modules, each with a seal of its own. Neither is imported anywhere:
+    # any other file that mentions it would be in this list.
+    owners = ["core/no_contact.py", "repositories/context.py"]
+    assert _files_with("_SEAL") == owners
+    for owner in owners:
+        assert _source(owner).count("_SEAL = object()") == 1
+
+
+def test_the_proof_that_nothing_was_sent_is_built_in_one_place() -> None:
+    issuer = _function("core/no_contact.py", "prove_no_contact")
+    assert "NoContactProof(" in issuer
+    calls = {
+        relative: len(_calls(relative, "NoContactProof")) for relative, _ in _files()
+    }
+    assert {name: n for name, n in calls.items() if n} == {"core/no_contact.py": 1}
 
 
 def test_grants_and_admin_contexts_are_only_built_by_their_issuers() -> None:
@@ -357,13 +371,21 @@ def test_a_system_context_is_a_named_constant_of_a_service() -> None:
         found[relative] = [ast.unparse(c.targets[0]) for c in constants]
 
     assert set(found) == {
+        # Acts for the run of a job; no user's request reaches it.
+        "llm/client.py",
         "services/access_sync.py",
         "services/accounts.py",
         "services/admin_check.py",
+        # The money of everybody. The account is read from the repository.
+        "services/budget.py",
         "services/consent_activation.py",
         "services/credentials.py",
         "services/installations.py",
+        # Prices belong to no user. Only a command writes them.
+        "services/model_prices.py",
         "services/pull_requests.py",
+        "services/quota_notice.py",
+        "services/run_follow_up.py",
         "services/sessions.py",
         "services/synthetic.py",
         "services/user_tokens.py",
@@ -630,7 +652,7 @@ def test_every_admin_route_is_behind_the_one_dependency() -> None:
         assert _depends_on(route, get_optional_user), route.path
     # Named once for the whole router, so a new route cannot forget it.
     source = _source("api/routes/admin.py")
-    assert "dependencies=[Depends(get_admin)]" in source
+    assert "dependencies=[Depends(limit_admin), Depends(get_admin)]" in source
     assert len(_calls("api/routes/admin.py", "APIRouter")) == 1
 
 

@@ -1,7 +1,7 @@
 """What happens to a `pull_request` event: may it be reviewed at all?
 
 This handler never reviews anything. It asks the consent gate about the
-event and writes down the ones that may not be reviewed:
+event, then the quota of the account, and writes down the answer:
 
     1. another action than the four below    "ignored_action"
     2. the payload has the wrong shape       "invalid_payload"
@@ -10,7 +10,9 @@ event and writes down the ones that may not be reviewed:
          in the event's installation         "skipped_no_consent", no run
          no consent that counts              "skipped_no_consent", one run
          consent, but reviews switched off   "skipped_reviews_off", one run
-         allowed                             "not_implemented", no run
+         allowed, and the account has
+         reviews left                        "queued", one run
+         allowed, and it has none            "quota_blocked", one run
 
 The words are the delivery's result; a "run" is a row in ``review_runs``.
 A repository CodeSage cannot place gets no run, because a run belongs to a
@@ -28,7 +30,7 @@ off and on again, is not covered by what is new. See
 
 "Allowed" is an answer for this moment only
 -------------------------------------------
-It is not stored anywhere. Whoever later fetches a diff from GitHub or
+A queued run is no permission. Whoever later fetches a diff from GitHub or
 sends code to OpenAI must ask the gate again right before doing so, with
 the same record of the arrival: a consent can end at any time.
 
@@ -41,9 +43,10 @@ request events never make somebody who withdraws consent wait.
 
 No calls
 --------
-The intake is given the version of the consent text and nothing else: no
-GitHub client, no token cache, no Redis, no settings. It has nothing it
-could call anybody with.
+The intake is given the version of the consent text and the default quota,
+and nothing else: no GitHub client, no token cache, no Redis, no settings. It
+has nothing it could call anybody with. The comment about a blocked run is a job
+of its own, queued after the COMMIT (``app.jobs.webhooks``).
 """
 
 from enum import StrEnum
@@ -56,6 +59,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.github.webhook_events import WebhookEnvelope
 from app.github.webhook_payloads import PullRequestEvent
 from app.models import ReviewRunStatus
+from app.repositories.budget_reserve import database_now
 from app.repositories.context import SystemContext
 from app.repositories.review_runs import record_skipped_run
 from app.repositories.reviews import (
@@ -63,6 +67,7 @@ from app.repositories.reviews import (
     ReviewGate,
     review_gate_for_event,
 )
+from app.services.review_quota import QuotaDefaults, accept_run
 
 log = structlog.get_logger(__name__)
 
@@ -78,14 +83,17 @@ class IntakeResult(StrEnum):
     INVALID_PAYLOAD = "invalid_payload"
     SKIPPED_NO_CONSENT = "skipped_no_consent"
     SKIPPED_REVIEWS_OFF = "skipped_reviews_off"
-    # The event may be reviewed, and there is no review pipeline yet.
-    NOT_IMPLEMENTED = "not_implemented"
+    # It may be reviewed. The pipeline that does it is Phase 5 and 6.
+    QUEUED = "queued"
+    # It may be reviewed, but the account has used up its reviews.
+    QUOTA_BLOCKED = "quota_blocked"
 
 
 class PullRequestIntake:
-    def __init__(self, *, text_version: str) -> None:
+    def __init__(self, *, text_version: str, quota: QuotaDefaults) -> None:
         # The only version for which a consent counts.
         self._text_version = text_version
+        self._quota = quota
 
     async def on_pull_request(
         self, session: AsyncSession, envelope: WebhookEnvelope, payload: dict[str, Any]
@@ -102,22 +110,36 @@ class PullRequestIntake:
         if event is None:
             return IntakeResult.INVALID_PAYLOAD
 
+        received = ReceivedEvent(
+            received_at=envelope.received_at,
+            authorized_consent_id=envelope.authorized_consent_id,
+            authorized_switch_on_number=envelope.authorized_switch_on_number,
+        )
         found = await review_gate_for_event(
             session,
             INTAKE,
             github_installation_id=event.installation.id,
             github_repository_id=event.repository.id,
-            event=ReceivedEvent(
-                received_at=envelope.received_at,
-                authorized_consent_id=envelope.authorized_consent_id,
-                authorized_switch_on_number=envelope.authorized_switch_on_number,
-            ),
+            event=received,
             current_version=self._text_version,
         )
         if found is None:
             return IntakeResult.SKIPPED_NO_CONSENT
         if found.gate is ReviewGate.ALLOWED:
-            return IntakeResult.NOT_IMPLEMENTED
+            accepted = await accept_run(
+                session,
+                INTAKE,
+                repository_id=found.repository_id,
+                installation_id=found.installation_id,
+                delivery_id=envelope.delivery_id,
+                pull_request_number=event.number,
+                event=received,
+                defaults=self._quota,
+                now=await database_now(session, INTAKE),
+            )
+            if accepted.status is ReviewRunStatus.QUOTA_BLOCKED:
+                return IntakeResult.QUOTA_BLOCKED
+            return IntakeResult.QUEUED
         # Only "switched off" is told apart. Whatever else the gate may
         # answer one day is treated as "no consent", never as a yes.
         if found.gate is ReviewGate.SWITCHED_OFF:

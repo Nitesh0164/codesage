@@ -61,6 +61,7 @@ from app.services.installations import InstallationSyncService, SyncResult
 from app.services.pull_requests import PullRequestIntake
 from app.services.repo_authz import RepoAuthorizer
 from app.services.repositories import RepositoryService
+from app.services.review_quota import QuotaDefaults
 from app.services.sessions import SessionService, SignedInUser
 from app.services.webhook_processing import WebhookProcessor, build_handlers
 from support.access import (
@@ -109,7 +110,7 @@ class Repo:
 
 @dataclass(frozen=True)
 class Run:
-    """A pull request event that was recorded as skipped."""
+    """What became of a pull request event: skipped, accepted or blocked."""
 
     delivery_id: str
     repo: str
@@ -156,6 +157,10 @@ BOB = Person("bob", 720000002, "bob-LOGIN-62c4", "Bob NAME-72d5")
 CAROL = Person("carol", 730000003, "carol-LOGIN-63e6", "Carol NAME-73f7")
 DANA = Person("dana", 740000004, "dana-LOGIN-64a8", "Dana NAME-74b9")
 PEOPLE = {person.key: person for person in (ALICE, BOB, CAROL, DANA)}
+
+# Reviews per account. Small enough that a walk uses it up. The day is as large as
+# the month: how the two differ is not a question of this suite.
+REVIEWS_PER_ACCOUNT = 6
 
 # Somebody without a session. Not a person: there is nothing to know.
 VISITOR = "visitor"
@@ -239,7 +244,7 @@ class Model:
     # The repositories whose reviews are switched on. Only ever a
     # repository that has a consent: when the consent goes, so does this.
     reviews: set[str] = field(default_factory=set)
-    # Every skipped pull request event, in the order of processing.
+    # Every recorded pull request event, in the order of processing.
     runs: list[Run] = field(default_factory=list)
 
     # --- What follows from the state ---
@@ -289,10 +294,18 @@ class Model:
             status = "skipped_no_consent"
         elif repo not in self.reviews:
             status = "skipped_reviews_off"
+        elif self.reviews_used(tenant) < REVIEWS_PER_ACCOUNT:
+            status = "queued"
         else:
-            return "not_implemented"
+            status = "quota_blocked"
         self.runs.append(Run(delivery_id, repo, tenant, status))
         return status
+
+    def reviews_used(self, tenant: str) -> int:
+        """Accepted under this installation, which is the only one of its
+        account. They stay its own when the repository moves away, and count
+        for it whatever happens to the repository or to the consent."""
+        return sum(r.tenant == tenant and r.status == "queued" for r in self.runs)
 
     def visible_runs(self, actor: str, repo: str) -> list[str] | None:
         """The runs of a repository this actor may be shown, newest first.
@@ -359,6 +372,24 @@ class Model:
         self.reviews.add(repo)
         return 200
 
+    def who_could_agree(self) -> list[tuple[str, str]]:
+        """(person, repository): for every repository whose reviews are off,
+        the first person who could switch them on right now."""
+        return [
+            (able[0], repo)
+            for repo in REPOS
+            if repo not in self.reviews
+            and (
+                able := [
+                    person
+                    for person in PEOPLE
+                    if self.signed_in[person]
+                    and self.visible(person).get(repo) == "admin"
+                    and self.github_says_admin(person, repo)
+                ]
+            )
+        ]
+
     def _end_consent(self, repo: str) -> None:
         """However a consent ends: the reviews go off with it, and a later
         consent does not bring them back."""
@@ -408,21 +439,26 @@ class Model:
         self._installation_event(tenant)
 
     def add(self, repo: str, tenant: str) -> None:
-        """'Repository added' sent by ``tenant``: the repository is theirs now."""
+        """'Repository added' sent by ``tenant``: the repository is theirs now.
+
+        Whoever had it: what was agreed before ends. Under another
+        installation it is a transfer; under the same one it was away in
+        between, also if nobody told us.
+        """
+        self._end_consent(repo)
         if tenant not in self.uninstalled:
-            if self.home[repo] != tenant:
-                # A transfer: what the old owners agreed to ends.
-                self._end_consent(repo)
             self.home[repo] = tenant
             self.removed.discard(repo)
         self._installation_event(tenant)
 
     def remove(self, repo: str, tenant: str) -> None:
         """'Repository removed' sent by ``tenant``. Only the installation
-        that has the repository can remove it."""
+        that has the repository can remove it. From another one the event
+        still proves that the repository was there for a while, so what was
+        agreed before ends."""
+        self._end_consent(repo)
         if tenant not in self.uninstalled and self.home[repo] == tenant:
             self.removed.add(repo)
-            self._end_consent(repo)
         self._installation_event(tenant)
 
     def say(self, person: str, tenant: str, repo: str, role: str | None) -> None:
@@ -859,13 +895,18 @@ class World:
         )
         handlers = build_handlers(
             InstallationSyncService(RecordingTokenCache(), clock=self.clock),
-            PullRequestIntake(text_version=LATEST_VERSION),
+            PullRequestIntake(
+                text_version=LATEST_VERSION,
+                quota=QuotaDefaults(REVIEWS_PER_ACCOUNT, REVIEWS_PER_ACCOUNT),
+            ),
         )
         await WebhookProcessor(self.factory, handlers, clock=self.clock).process(
             delivery_id
         )
         result = str((await delivery(self.factory, delivery_id)).result)
-        assert result == expected, f"{tenant}'s event about {repo}"
+        assert result == expected, (
+            f"{tenant}'s event about {repo}: {result}, not {expected}"
+        )
         return result
 
     async def pull_request(self, repo: str, tenant: str) -> str:
@@ -1072,6 +1113,14 @@ class World:
 
     async def withdraw(self, actor: str, repo: str) -> int:
         return await self._change_consent(actor, repo, give=False)
+
+    async def agree_everywhere(self) -> None:
+        """Every repository that somebody administers gets its consent and its
+        reviews switched on, so that the next events are real reviews."""
+        for person, repo in self.model.who_could_agree():
+            assert await self.give(person, repo) == 200
+            assert await self.enable(person, repo) == 200
+        self._tick()
 
     def consent_state(self, actor: str, repo: str) -> dict[str, Any]:
         """A repository's consent as this actor should be told it."""

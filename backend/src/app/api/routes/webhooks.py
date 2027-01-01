@@ -11,6 +11,7 @@ from fastapi import APIRouter, Depends, Request, status
 
 from app.api.body import read_limited_body
 from app.api.deps import get_webhook_body_limit, get_webhook_service
+from app.api.rate_limits import limit_webhook
 from app.github.webhook_events import DELIVERY_HEADER, EVENT_HEADER
 from app.github.webhook_signature import SIGNATURE_HEADER
 from app.services.webhooks import WebhookReceipt, WebhookService
@@ -18,7 +19,11 @@ from app.services.webhooks import WebhookReceipt, WebhookService
 router = APIRouter(tags=["webhooks"])
 
 
-@router.post("/webhooks/github", status_code=status.HTTP_202_ACCEPTED)
+@router.post(
+    "/webhooks/github",
+    status_code=status.HTTP_202_ACCEPTED,
+    dependencies=[Depends(limit_webhook)],
+)
 async def github_webhook(
     request: Request,
     # Resolved before the body is read: an unconfigured endpoint answers 503

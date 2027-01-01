@@ -47,6 +47,7 @@ from support.accounts import (
     active_sessions,
     all_credentials,
 )
+from support.budget import BUDGET_TABLES
 from support.connection_guard import expecting_refusals
 from support.database import (
     APP_TABLES,
@@ -837,7 +838,7 @@ async def test_fourth_migration_adds_and_removes_only_the_access_table_and_colum
         tables, columns = await look()
         # Without what this migration and the later ones add.
         later = {"repo_access", "audit_log", "repo_consents", "review_runs"}
-        later |= {"consent_text_activations"}
+        later |= {"consent_text_activations", *BUDGET_TABLES}
         assert tables == {"alembic_version", *APP_TABLES} - later
         assert not columns & new_columns
     finally:

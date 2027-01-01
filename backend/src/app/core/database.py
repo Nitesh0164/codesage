@@ -14,6 +14,12 @@ from sqlalchemy.ext.asyncio import (
 
 from app.core.config import Settings
 
+# A transaction that is open and does nothing for this long is ended by
+# PostgreSQL. Without it, one stuck process could hold a budget row, or keep the
+# emergency stop waiting, for as long as it lives. No code waits for anything
+# but the database while a transaction is open.
+IDLE_IN_TRANSACTION_SECONDS = 60
+
 
 def create_engine(settings: Settings) -> AsyncEngine:
     # URL.create takes the parts separately, so a password with special
@@ -33,6 +39,13 @@ def create_engine(settings: Settings) -> AsyncEngine:
         pool_pre_ping=True,
         pool_size=5,
         max_overflow=5,
+        connect_args={
+            "server_settings": {
+                "idle_in_transaction_session_timeout": (
+                    f"{IDLE_IN_TRANSACTION_SECONDS}s"
+                )
+            }
+        },
         # Keep SQL parameter values out of error messages and logs.
         hide_parameters=True,
     )

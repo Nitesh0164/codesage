@@ -46,6 +46,7 @@ from app.api.deps import (
     get_repository_consent_service,
     get_request_record,
 )
+from app.api.rate_limits import limit_user
 from app.api.routes.repos import RepoId
 from app.services.consents import (
     ConsentService,
@@ -55,7 +56,7 @@ from app.services.consents import (
 )
 from app.services.sessions import SignedInUser
 
-router = APIRouter(tags=["consent"])
+router = APIRouter(tags=["consent"], dependencies=[Depends(limit_user)])
 
 
 class ConsentTextResponse(BaseModel):

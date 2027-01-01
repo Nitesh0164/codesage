@@ -6114,3 +6114,570 @@ run the four transfer events in every order and with any of them missing.
 - Dropping a table in a downgrade can also drop a decision.
 - `pytest --cov-report=` without `--cov` measures nothing.
 - A test that builds its input from today's state cannot test a snapshot.
+
+## 2026-12-29 - Phase 4.1: tables for prices, budgets, reservations, quotas and switches
+
+The tables that have to agree before an OpenAI call is possible. Branch
+`feat/budget`, migration `0011`. No new dependency, no new setting, no OpenAI
+call, no price entered.
+
+### Built
+
+- **`model_prices`**: what a model costs, from when on. Append-only, entered
+  by a person with `uv run poe model-price add`.
+- **`budget_periods`**: limit, spent and reserved, for everybody per UTC day
+  and month, and per UTC month for each GitHub account.
+- **`budget_reservations`**: money set aside for one call, with the exact
+  price row, three budget rows and a state.
+- **`account_quotas`**: reviews per day and month (enforced in 4.5).
+- **`app_settings`**: one row with the switches for AI, sandbox and sign-ups,
+  and the emergency stop.
+- **`core/money.py`**: exact amounts, rounding and the worst case of a call.
+
+### Files
+
+- `migrations/versions/0011_budget_tables.py`, `core/money.py`
+- `models/{model_price,budget_period,budget_reservation,account_quota,app_settings}.py`
+- `repositories/{model_prices,budgets,account_quotas,app_settings}.py`,
+  `services/model_prices.py`, `cli/model_prices.py`
+- Tests: `test_money.py`, `test_model_prices.py`, `test_app_settings.py`,
+  `test_budget_periods.py`, `test_budget_reservations.py`,
+  `test_account_quotas.py`, `support/budget.py`
+
+### How it works
+
+```text
+ price in force x tokens (worst case) = amount to reserve
+        |
+        v
+ spent + reserved + amount <= limit ?     global month, global day, account month
+        |
+        v
+ reserved ---> released          never sent: costs nothing
+    |
+    v
+ dispatched -> settled           sent, cost known
+    |
+    +--------> settled_unknown   sent, cost unknown: charged in full
+```
+
+4.1 builds the tables and their rules. Reserving and settling is 4.2.
+
+PostgreSQL checks what code could forget:
+
+- the price is the one in force, and the amount covers the worst case
+- the budgets are those of today, by the database's own clock
+- the state only moves forward; an expired reservation is not sent any more
+- `reserved` never grows above the limit; a running limit can only be lowered
+- at COMMIT every budget equals the sum of its reservations
+- the emergency stop refuses every new reservation and every dispatch
+
+### What "one call costs at most $0.0025" means
+
+    12,000 input tokens  x $0.125 per million = $0.0015
+     2,000 output tokens x $0.50  per million = $0.0010
+
+- These are CodeSage's own limits per request, not what the model can take.
+  GPT-6 Luna takes 922,000 tokens in and 128,000 out (context: 1,050,000).
+- $0.125 is the price for writing to the cache, the dearest kind of input. It
+  replaces the normal input price of $0.10, it is not added to it.
+- 272,000 is a third number: up to there this price holds. Above it OpenAI
+  charges double for the whole input and 1.5 times for the output.
+- The largest request the model can take would cost up to about $0.33. The
+  request limit is what makes a call cheap, not the model.
+- It is the price of one call. A run may use 60,000 tokens in and 12,000 out
+  in all its calls together: at most $0.0135.
+- Reasoning tokens are part of the 2,000 output tokens.
+
+Source: OpenAI's model, pricing and prompt caching pages, read on 2026-12-29.
+
+### Key concepts
+
+- **Decimal and NUMERIC.** Floats cannot hold 0.1. PostgreSQL rounds a value
+  with too many places to the nearest one without a word, so rounding is
+  done before, on purpose: costs up, limits down.
+- **Counter with a condition.** One `UPDATE ... WHERE spent + reserved +
+  amount <= limit` decides. Adding up old calls first would let two calls at
+  once both see enough money.
+- **Write-ahead.** `dispatched` is saved before the request leaves. After a
+  crash the state tells whether money may have been spent.
+- **Deferred constraint trigger.** It runs at COMMIT, so within a transaction
+  counter and reservation may differ for a moment.
+- **NaN.** PostgreSQL sorts NaN above every number. `> 0` lets it in, an
+  upper bound keeps it out.
+- **`FOR SHARE` on the switches.** A stop and a dispatch cannot pass each
+  other unseen.
+
+### Decisions
+
+- **Account = GitHub's account id.** Rejected: our installation. Installing
+  the App again would open a fresh budget.
+- **Counters in rows.** Rejected: a sum over past calls (see above).
+- **Prices entered by a person.** Rejected: prices in the migration. They
+  would be a guess that looks like a fact.
+- **The database checks the books itself.** Rejected: trusting the service of
+  4.2 to keep both sides equal. The cost was measured: about 5 ms with 21,500
+  reservations.
+- **A running limit can be lowered, not raised.** Not in the plan. It lets a
+  mistyped limit be corrected at once.
+
+### Test results
+
+| Check | Result |
+|---|---|
+| Tests | 4,481 passed, 2 skipped |
+| Coverage | 98.96% (gate 80%) |
+| Mutation check | 84 of 84 caught |
+| Migration on the development database | `0011 (head)`, no difference to the models |
+| API and worker on the new schema, `installation-check` | 12 of 12, no error logged |
+| Lint with security rules, mypy strict, secret scan | clean |
+
+- The manual verification was done by Claude, as the user had asked.
+- One mutation survived at first: nothing tested that `model-price` keeps the
+  text of a database error to itself. The test exists now.
+- The first mutation run was stopped for low memory and left one mutation in
+  the source. It was put back and the run finished.
+
+### Independent review
+
+Two rounds by an agent that wrote none of it and changed nothing. Nothing
+critical or high. First round (schema): 6 medium, 8 low. Second round (all
+code): 8 low. The main ones that were fixed:
+
+- a reservation could exist without being counted in a budget
+- yesterday's budget could be used today
+- the stop needed three columns to be set; now one is enough
+- settling one call and reserving the next in one step could pass the limit
+
+What belongs to later steps is in PLAN.md, 4.2 and 4.3. The last fixes had
+no third review; tests and mutations cover them.
+
+### Remaining limitations
+
+- The stop cannot call back a request that has left.
+- Nobody can check a typed price against OpenAI's page. The command shows
+  what one call would cost, so that a wrong digit is seen.
+- Around midnight UTC a reservation can be refused and needs a second try.
+- Row triggers do not see `TRUNCATE`.
+- Nothing reads `signups_enabled`, `sandbox_enabled` or the quotas yet.
+
+### Commands (PowerShell, in `backend`)
+
+```powershell
+# Stop the API and the worker first (Ctrl+C).
+uv run poe db-upgrade; uv run poe db-current   # 0011 (head)
+uv run poe model-price                         # NONE until a price is entered
+uv run poe model-price add --help              # without --yes nothing is written
+uv run poe test-up; uv run poe test-cov; uv run poe test-down
+```
+
+### Interview Q&A
+
+**1. How do you keep an LLM app from spending more than its budget?**
+Before each call the worst case is reserved: measured input and the output
+limit, at the dearest rate. The call may only start if it fits into three
+budgets at once. Afterwards the reservation is replaced by the real cost.
+
+**2. What happens if the worker crashes in the middle of a call?**
+`dispatched` was saved before the request left. A row that is still
+`reserved` was never sent and is released. A `dispatched` one may have cost
+money, so it is charged in full. Guessing too high only stops us earlier.
+
+**3. Why put these rules into triggers when the service checks them too?**
+They hold for every writer: an older release, a script, a mistake in new
+code. The service gives good answers, the database makes sure.
+
+### Gotchas
+
+- A mutation run that is killed leaves the mutation behind. Compare with a
+  copy before going on.
+- A test that needs the database but no database fixture counts as an offline
+  test, and can pass there for the wrong reason.
+- `now()` is the start of the transaction, `clock_timestamp()` is now.
+- Python's clock can be behind the database's: "from now on" is left to the
+  database.
+
+## 2026-12-30 - Phase 4.2: reserve, send, settle, clean up
+
+Money is set aside before a call, the call may go out exactly once, and
+afterwards the real cost or the worst case is counted. Migration `0012`. No
+OpenAI call, no price entered, no new dependency. Nothing uses the services
+yet: the client comes in 4.3.
+
+### Built
+
+- **`BudgetGate`**: `reserve` puts the worst case into three budgets or none;
+  `dispatch` gives the permission to send, once.
+- **`BudgetSettler`**: closes a reservation with the real cost, the worst
+  case, or the proof that nothing was sent.
+- **Clean-up job**, every minute: closes what a crashed worker left open.
+- **`UnsavedAnswers`**: an answer whose cost could not be stored is not
+  forgotten, and its process sends nothing until it is stored.
+- **Migration `0012`**: the state `not_charged`, the tokens a call used, and a
+  trigger that pulls the emergency stop if more was used than reserved.
+
+### Files
+
+- `services/{budget,budget_reserve,budget_settle}.py`,
+  `repositories/{budget_reserve,budget_settle}.py`, `jobs/budget.py`
+- `core/no_contact.py`, `core/money.py` (`TokenUsage`, `actual_usd`),
+  `core/database.py` (idle limit), `repositories/{app_settings,review_runs}.py`
+- Tests: `test_budget_{reserve,settle,cleanup,together}.py`,
+  `test_actual_cost.py`, `test_no_contact.py`
+
+### How it works
+
+| What happened | State | Cost |
+|---|---|---|
+| never sent | `released` | 0 |
+| the connection was refused, or the name unknown | `not_charged` | 0 |
+| answered, with usable numbers | `settled` | real usage, rounded up |
+| HTTP error, timeout, lost connection, no usage | `settled_unknown` | in full |
+| usage that contradicts itself | `settled_unknown` and stop | in full |
+| more used than reserved, in tokens or money | `settled` and stop | real usage |
+| worker gone before sending, after 10 minutes | `released` | 0 |
+| worker gone after sending, 5 minutes later | `settled_unknown` | in full |
+
+### Key concepts
+
+- **Conditional UPDATE.** "Is there room?" and "take it" are one statement. Two
+  calls can never both see the last free money.
+- **Lock order.** Reservation, month, day, account, switches. Everybody takes
+  them in this order, so nobody waits in a circle.
+- **Permission once.** `dispatch` changes `reserved` to `dispatched` and
+  answers `GO` only after the COMMIT. The second one finds nothing to change.
+- **Proof by type and by origin.** A refused connection proves something only if
+  the HTTP library reports it. The same error from PostgreSQL does not.
+- **`SKIP LOCKED`.** The clean-up passes by a row somebody is closing.
+- **Cancellation is an exception too.** `except BaseException` keeps an answer
+  also when the job is cancelled, and raises again.
+
+### Decisions
+
+- **HTTP errors are charged in full.** Rejected: a list of free status codes.
+  OpenAI documents none.
+- **Too much used means stop.** Rejected: only recording it. The worst case was
+  wrong, so the next call is not safe either.
+- **A late answer changes no amount.** Rejected: opening the reservation again.
+  If it did cost more than is on record, everything stops.
+- **Answers are kept in memory.** Rejected: repeating `settle` in a loop. It
+  would hold up the job, and a cancelled job would lose the answer.
+- **A task per process stores them, not a queue job.** Any worker may take a
+  queue job, but only one has this memory.
+
+### Test results
+
+| Check | Result |
+|---|---|
+| Tests | 4,818 passed, 2 skipped |
+| Coverage | 99.02% (gate 80%) |
+| Mutation check | 86 mutations; the two that survived led to one new test and one removed line |
+| Migration on the development database | `0012 (head)`, no difference to the models |
+| API, worker, `installation-check` | healthy and ready, 12 of 12 checks |
+
+- The mutation run was stopped once for low memory and left one mutation in
+  the migration. It was put back from the copy and the run went on.
+- The full run found a real fault the single files had not shown: the worker
+  could hang when it was stopped (see Gotchas).
+- One database part failed once with a Redis timeout while the computer was
+  overloaded. It passed on its own and in the final run.
+
+### Independent review
+
+Five short rounds by an agent that wrote none of it. Nothing critical or high.
+The medium findings, all fixed:
+
+- the proof "never connected" did not recognise the real HTTP client, but did
+  accept the error of a database that is down
+- a stop could be lost while somebody lifted an earlier one
+- an overrun was forgotten if the database failed in that moment, or if the
+  worker was stopped
+
+### Remaining limitations
+
+- If a process crashes in the very moment its answer cannot be stored, only
+  the log knows the tokens. The clean-up then charges the reserved amount.
+- Other worker processes go on until a kept answer is stored.
+- If storing fails for a moment twice, the emergency stop goes on although the
+  next try might work. A person lifts it.
+- All of it is tested with real PostgreSQL, but never with the real OpenAI API.
+
+### Commands (PowerShell, in `backend`)
+
+```powershell
+uv run poe db-upgrade; uv run poe db-current   # 0012 (head)
+uv run poe test-up
+uv run pytest tests/test_budget_together.py --no-cov
+uv run poe test-down
+```
+
+### Interview Q&A
+
+**1. Two workers want the last 10 cents. What happens?**
+Both run `UPDATE ... WHERE spent + reserved + amount <= limit`. PostgreSQL lets
+one wait for the other and then checks the condition again with the new
+numbers. The second one changes no row and is refused.
+
+**2. The request timed out. Why not simply try again?**
+A timeout does not say whether the work was done and billed. A second attempt
+without a second reservation could spend money nobody counted. So the first is
+charged in full, and another attempt needs its own reservation.
+
+**3. How do you test a crash?**
+The process is replaced by another service object with its own memory, and the
+reservation is moved into the past. What counts is only what is in the
+database, exactly as after a real crash.
+
+### Gotchas
+
+- httpcore raises connection errors again `from None`. The reason is then only
+  in `__context__`.
+- `asyncio.wait_for` in Python 3.11 can swallow a cancellation. In a loop that is
+  ended by `cancel()` that means: never. In a small experiment half of all
+  cancellations were lost; with `async with asyncio.timeout(...)` none.
+- A queue job with `unique=True` runs in one worker, not in each of them.
+- A test run killed by a time limit can leave its child process behind, next to
+  the following run.
+
+## 2027-01-01 - Phase 4.3: the AI client, with simulated answers
+
+One class is the only door to a language model. Real calls are off and there is
+no real provider yet, so every answer is simulated and says so. Migration
+`0013`. No OpenAI call was made.
+
+### Built
+
+- **`LlmClient.ask`**: answers, refuses or fails; it never raises what a
+  provider raised.
+- **`FakeProvider`**: the same made-up answer every time.
+- **`may_process_run`**: the question before every outside call for a run.
+- **`usage_ledger`**: what kind of call it was and how it went. No content, and no
+  money: that is in the reservation, and a copy could only disagree.
+- **The consent snapshot on the run**: which consent and which switching on
+  allowed it. A trigger keeps it unchangeable.
+
+### Files
+
+- `llm/{client,providers,tokens,types}.py`, `repositories/usage_ledger.py`,
+  `repositories/review_runs.py`, `models/{usage_ledger,review_run}.py`
+- Tests: `test_llm_{client,tokens}.py`, `test_run_gate.py`, `test_usage_ledger.py`
+
+### How it works
+
+```text
+both switches on? -> may the run go on? -> measure -> room in the run?
+  -> reserve -> the first two again -> dispatch -> send ONCE -> settle -> ledger
+```
+
+Before `dispatch` every way out releases the reservation. After it, every way
+out settles it, also when the job is cancelled.
+
+### Key concepts
+
+- **Both switches or nothing.** `OPENAI_LIVE` (operator) and `ai_enabled`
+  (administrator) must both be on. Otherwise the answer is simulated.
+- **Ask late.** Consent is asked again after the reservation, because reserving
+  can take time and consent can end in it.
+- **Upper bound instead of a guess.** A token stands for at least one byte, so a
+  text never has more tokens than bytes.
+
+### Decisions
+
+- **Count bytes.** Rejected: tiktoken. It needs the vocabulary of exactly this
+  model and downloads it. The price: a call holds about a third of the code its
+  limit suggests.
+- **With both switches on and no provider: refuse.** Rejected: simulate. A made-up
+  review could be taken for a real one.
+- **The client looks consent up from the run id.** Rejected: a flag from the
+  caller, which could be wrong or old.
+
+### Commands (PowerShell, in `backend`)
+
+```powershell
+uv run poe test-up
+uv run pytest tests/test_llm_client.py tests/test_run_gate.py --no-cov
+uv run poe test-down
+```
+
+### Interview Q&A
+
+**1. How do you make sure no code goes to OpenAI without consent?**
+There is one client, and it asks the database itself, twice: at the start and
+right before sending. The run carries the consent it was created with, so a
+consent given later does not cover it.
+
+**2. What happens if the job is cancelled during the call?**
+The request may have been billed. So it is charged in full, recorded, and only
+then does the cancellation go on.
+
+**3. Why is the simulated answer no default for errors?**
+Because then a failure would look like a review. Simulation happens only
+when AI is switched off, and the answer carries `simulated=True`.
+
+### Gotchas
+
+- A lock in one transaction and the work in another needs two connections. Many
+  at once can use up the pool and wait for each other, so a process does one such
+  pair at a time.
+- Uninstalling a package while tests run can leave it half removed on Windows.
+  Change the lock file with `--no-sync` and sync afterwards.
+
+## 2027-01-01 - Phase 4.4: fifty at once, ten fit
+
+The gate before any real call. Five "workers" with ten connections each start
+fifty reservations behind one lock, against a budget for ten.
+
+- Result for the day, the month and the account budget: exactly 10 succeed, 40
+  are refused, and the books show exactly the limit.
+- A watcher reads the books all the time and never sees more than the limit.
+- After the ten are settled for half the price, exactly five more fit.
+- File: `tests/test_budget_fifty.py`. Decision: separate connection pools.
+  Rejected: one pool, because then calls would wait for a connection and not
+  compete in PostgreSQL.
+
+### Interview Q&A
+
+**1. Why is this test believable?** All fifty wait in PostgreSQL behind one lock
+before the first may go on. The test checks that they do.
+
+**2. What would fail without the conditional UPDATE?** Reading first and writing
+later: several calls see the same free money and all take it.
+
+**3. Is the CHECK in the table not enough?** It is the second wall. It turns too
+much into an error; the conditional UPDATE turns it into a clean "no".
+
+## 2027-01-01 - Phase 4.5: review quotas and rate limits
+
+Two limits that money does not cover: how many reviews an account gets, and how
+many requests somebody may send.
+
+### Built
+
+- **Quota**: 10 reviews per UTC day and 30 per month for each GitHub account,
+  unless `account_quotas` says otherwise.
+- **The comment**: a blocked pull request is told politely, at most once a day.
+- **Rate limits** for every route, counted in Redis.
+
+### Files
+
+- `services/{review_quota,quota_notice,run_follow_up}.py`,
+  `repositories/review_intake.py`, `github/comments.py`, `jobs/quota_notice.py`
+- `api/rate_limits.py`, `services/pull_requests.py`, `jobs/{webhooks,worker}.py`
+- Tests: `test_review_quota`, `test_quota_notice`, `test_quota_flow`,
+  `test_github_comments`, `test_rate_limits`
+
+### How it works
+
+An allowed event now leaves a run: `queued`, or `quota_blocked`. Counting and
+writing happen while the account has its turn (an advisory lock), so fifty
+events at once get exactly what is left. After the COMMIT the webhook job
+queues the comment. The comment job asks for consent, gets a token, asks again,
+claims the comment in the database and then posts it once.
+
+### Key concepts
+
+- **Claim, then act.** After a timeout nobody knows whether a comment is there.
+  The claim makes sure there are never two.
+- **Sliding window.** The last minute is weighted, so nobody gets double the
+  amount around the full minute.
+- **HMAC instead of a hash.** There are only four billion IPv4 addresses; a plain
+  hash of one is quickly guessed.
+
+### Decisions
+
+- **`limits.aio`.** Rejected: slowapi, as planned. It calls Redis blocking, and
+  while one request waits, all of them wait.
+- **Redis down: most things go on.** Rejected: refuse everything. Withdrawing
+  consent must never depend on Redis.
+- **Trust no `X-Forwarded-For`.** Uvicorn would believe it from this machine;
+  that is now off. Sign-in stays local until Caddy is named in Phase 13.
+
+### Test results (4.3 to 4.5)
+
+| Check | Result |
+|---|---|
+| Tests | 5,213 passed, 2 skipped |
+| Coverage | 99.08% (gate 80%) |
+| Mutation check | 60 mutations, 59 caught after three new tests; the last one is a second wall that cannot be reached today |
+| Migration `0013` on the development database | `0013 (head)`, no difference to the models |
+| API and worker | healthy, ready, 12 of 12 installation checks |
+| Rate limit on the running server | 120 answers, then 429; a forged `X-Forwarded-For` changes nothing |
+
+**Independent review** of the client and the quota by an agent that wrote neither:
+nothing critical, high or medium. It cancelled the client at each of some 80
+waiting points, and the books were right every time. Three low findings are
+fixed: usage of an unknown type, half characters in a text, and a cut-off answer
+without text. The fourth is the quota of public repositories below.
+
+### Remaining limitations
+
+- **Your step:** the GitHub App needs the permission "Pull requests: Read and
+  write" before a comment can be posted. Never tried against the real GitHub.
+- Queued runs wait: the pipeline that works on them is Phase 5 and 6.
+- On a public repository anyone can open a pull request and so use up its owner's
+  quota. Accepted for the demo; a count per author would be the next step.
+- Several GitHub accounts have several quotas. The global budget is the limit
+  for that.
+- A JSON body is read before the rate limit is asked. In PLAN 12.2.
+
+### Commands (PowerShell, in `backend`)
+
+```powershell
+uv run poe test-up
+uv run pytest tests/test_quota_flow.py tests/test_rate_limits.py --no-cov
+uv run poe test-down
+```
+
+### Interview Q&A
+
+**1. Budget, quota, rate limit: why three?**
+The budget limits money, the quota limits how much one account gets of it, and
+the rate limit protects the server. A request can be fine for two and not for
+the third.
+
+**2. Why answer 404 and not 429 on admin routes?**
+A 429 would tell a stranger that the route exists.
+
+**3. How is the quota safe with several workers?**
+The lock is in PostgreSQL, not in the process. And the count comes in a later
+statement than the lock, so it sees what the one before has committed.
+
+### Gotchas
+
+- A notice job queued before the COMMIT finds no run.
+- GitHub never repeats a webhook that got a 429, so that limit is very high.
+
+## 2027-01-01 - Phase 4 recap
+
+**Technologies and why**
+
+| Technology | Why | How it works here |
+|---|---|---|
+| PostgreSQL `NUMERIC` | money needs exact numbers | 8 decimals, rounded against us |
+| Conditional `UPDATE` | no overspending | room is checked and taken in one statement |
+| Triggers and CHECKs | rules that no code can skip | books balance, history stays, overrun stops AI |
+| Advisory locks | a turn for something without a row | account quota, tokens of a run |
+| arq cron | clean-up after crashes | every minute, one worker |
+| `limits.aio` and Redis | shared request counters | one Lua script checks and counts |
+
+**Architecture after this phase**
+
+```text
+pull request event -> consent gate -> quota -> run "queued"   (Phase 5 goes on here)
+                                            -> run "quota_blocked" -> one comment
+LlmClient -> switches, consent -> BudgetGate -> provider -> BudgetSettler -> ledger
+```
+
+**Security notes:** consent is looked up by the client itself and the run carries
+its own proof. Nothing that is sent or answered is logged or stored.
+
+**Cost notes:** limits $0.40 a day, $4.00 a month, $0.50 per account and month. One
+call costs $0.0025 at most, one run $0.0135. Spent so far: nothing.
+
+**What I should be able to explain in an interview**
+
+- why a reservation comes before a call, and what each of its states means
+- why an HTTP error is charged in full
+- how fifty calls at once can never take more than ten places
+- what happens to the money if a worker crashes at any step
+- why there are three kinds of limits

@@ -17,6 +17,7 @@ from app import __version__
 from app.api.error_handlers import register_error_handlers
 from app.api.middleware import RequestContextMiddleware
 from app.api.paths import API_V1_PREFIX
+from app.api.rate_limits import RateLimiter
 from app.api.routes import admin, auth, consent, health, me, repos, webhooks
 from app.core.config import Settings, get_settings
 from app.core.database import create_engine, create_session_factory
@@ -48,6 +49,8 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     app.state.engine = create_engine(settings)
     app.state.session_factory = create_session_factory(app.state.engine)
     app.state.redis = create_redis(settings)
+    # From here on all processes count together.
+    app.state.rate_limiter.use_redis(app.state.redis)
     # The queue has its own Redis client (arq needs raw bytes, the client
     # above decodes text). It connects on the first enqueue, not here.
     app.state.job_queue = create_job_queue(settings)
@@ -128,6 +131,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         redoc_url=None,
     )
     app.state.settings = settings
+    # The password is only the source of the key that hides who is counted: every
+    # process has it, and it is not among the data in Redis.
+    app.state.rate_limiter = RateLimiter(settings.redis_password)
 
     app.add_middleware(RequestContextMiddleware)
     register_error_handlers(app)

@@ -158,16 +158,24 @@ def test_every_data_access_function_takes_a_context() -> None:
             assert ast.unparse(first) in allowed, function.name
 
     assert set(counted) == {
+        "account_quotas.py",
         "admin.py",
+        "app_settings.py",
         "audit_log.py",
+        "budget_reserve.py",
+        "budget_settle.py",
+        "budgets.py",
         "consent_activations.py",
         "consents.py",
         "tenant.py",
         "installations.py",
+        "model_prices.py",
         "repo_access.py",
+        "review_intake.py",
         "review_runs.py",
         "reviews.py",
         "sessions.py",
+        "usage_ledger.py",
         "user_credentials.py",
         "users.py",
         "webhook_deliveries.py",
@@ -188,9 +196,27 @@ def test_every_data_access_function_takes_a_context() -> None:
     # Exactly five: switch on, switch off, and the gate for a grant, for
     # the system and for an event that waited.
     assert counted["reviews.py"] == 5
-    # Exactly three: record a skipped event, read for a user, and read
-    # for the manual check.
-    assert counted["review_runs.py"] == 3
+    # Exactly five: record a skipped event, read for a user, read for the
+    # manual check, and two that say yes or no: for the budget, and before
+    # every call to GitHub or OpenAI.
+    assert counted["review_runs.py"] == 5
+    # The account and its turn, the known run, the count, the new run; the
+    # place of a comment, its turn, its claim.
+    assert counted["review_intake.py"] == 8
+    # Exactly three: the turn of a run, its tokens, and a new entry. None
+    # changes or deletes one.
+    assert counted["usage_ledger.py"] == 3
+    # Opens budget periods and reads.
+    assert counted["budgets.py"] == 3
+    # The clock, the account, the money, the reservation, the dispatch.
+    assert counted["budget_reserve.py"] == 5
+    # Two ways to lock, the price, the money, the end.
+    assert counted["budget_settle.py"] == 5
+    # Exactly two: read the switches, and pull the emergency stop. Code never
+    # lifts a stop and never turns AI on.
+    assert counted["app_settings.py"] == 2
+    assert counted["model_prices.py"] == 3
+    assert counted["account_quotas.py"] == 2
 
 
 def test_data_access_functions_never_commit() -> None:
@@ -314,14 +340,20 @@ def test_payload_models_cannot_carry_a_switch() -> None:
 
 def test_tables_and_their_keys() -> None:
     assert set(Base.metadata.tables) == {
+        "account_quotas",
+        "app_settings",
         "audit_log",
+        "budget_periods",
+        "budget_reservations",
         "consent_text_activations",
         "installations",
+        "model_prices",
         "repo_access",
         "repo_consents",
         "repositories",
         "review_runs",
         "sessions",
+        "usage_ledger",
         "user_credentials",
         "users",
         "webhook_deliveries",
