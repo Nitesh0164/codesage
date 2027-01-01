@@ -1,0 +1,4 @@
+# The same rules as for the backend. `cases/` holds mistakes on purpose.
+extend = "../backend/pyproject.toml"
+src = [".", "../backend/src"]
+exclude = ["cases"]
