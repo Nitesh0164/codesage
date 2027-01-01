@@ -603,8 +603,13 @@ async def _keys(redis: Redis) -> list[str]:
 
 
 async def test_processes_count_together_and_never_one_too_many(
-    redis_client: Redis, make_settings: SettingsFactory
+    redis_client: Redis,
+    make_settings: SettingsFactory,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    # This is about the count. On a busy machine 60 answers can take longer than the
+    # second after which a request goes on without one (which has its own tests).
+    monkeypatch.setattr(rate_limits, "REDIS_TIMEOUT_SECONDS", 30.0)
     second = create_redis(make_settings())
     try:
         processes = [_with(redis_client), _with(second)]

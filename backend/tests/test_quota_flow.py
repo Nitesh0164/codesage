@@ -25,8 +25,9 @@ from structlog.testing import capture_logs
 from app.core.clock import utc_now
 from app.core.config import Settings
 from app.jobs import worker as worker_module
-from app.jobs.queue import JobQueue
+from app.jobs.queue import REVIEW_QUEUE, JobQueue
 from app.jobs.quota_notice import QUOTA_NOTICE, post_quota_notice
+from app.jobs.review_worker import build_review_worker
 from app.jobs.webhooks import RUN_FOLLOW_UP
 from app.jobs.worker import build_worker
 from app.main import create_app
@@ -206,7 +207,7 @@ async def test_the_event_after_the_last_review_gets_one_comment(
 
 @pytest.mark.parametrize(
     ("owner", "method"),
-    [(JobQueue, "enqueue_quota_notice"), (RunFollowUp, "blocked_run")],
+    [(JobQueue, "enqueue_quota_notice"), (RunFollowUp, "run_of")],
     ids=["the queue is down", "the database is down"],
 )
 async def test_a_failure_after_the_commit_leaves_the_delivery_processed(
@@ -244,6 +245,27 @@ async def test_a_failure_after_the_commit_leaves_the_delivery_processed(
     assert LEAK_MARKER not in str(logs)
 
 
+async def test_an_accepted_event_gets_to_the_worker_for_reviews(
+    start: Callable[..., Any], http_mock: respx.MockRouter
+) -> None:
+    flow: Flow = await start()
+    await flow.send("event-0001")
+    await flow.work()
+
+    assert await flow.redis.zcard(REVIEW_QUEUE) == 1
+    worker = build_review_worker(flow.settings, burst=True)
+    worker.poll_delay_s = 0.02
+    try:
+        await worker.async_run()
+    finally:
+        await worker.close()
+
+    # There is nobody who reviews yet, and it says so. Nothing was fetched.
+    assert await flow.runs() == [("event-0001", "failed", False)]
+    assert await flow.redis.zcard(REVIEW_QUEUE) == 0
+    assert len(http_mock.calls) == 0
+
+
 async def test_without_the_github_app_nobody_comments(
     start: Callable[..., Any], http_mock: respx.MockRouter
 ) -> None:
@@ -262,12 +284,9 @@ async def test_without_the_github_app_nobody_comments(
     ctx: dict[str, Any] = {"settings": flow.settings, "redis": flow.redis}
     await worker_module.startup(ctx)
     try:
-        run_id = await ctx[RUN_FOLLOW_UP].blocked_run("event-0002")
-        assert type(run_id) is int
-        assert await post_quota_notice(ctx, run_id) == "not_configured"
-        # Only a blocked run is something to follow up.
-        assert await ctx[RUN_FOLLOW_UP].blocked_run("event-0001") is None
-        assert await ctx[RUN_FOLLOW_UP].blocked_run("event-9999") is None
+        run = await ctx[RUN_FOLLOW_UP].run_of("event-0002")
+        assert await post_quota_notice(ctx, run.run_id) == "not_configured"
+        assert await ctx[RUN_FOLLOW_UP].run_of("event-9999") is None
     finally:
         await worker_module.shutdown(ctx)
 

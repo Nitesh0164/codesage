@@ -185,7 +185,13 @@ def test_a_newer_push_cancels_the_running_one() -> None:
 
 
 def test_jobs_are_exactly_the_planned_ones() -> None:
-    assert set(JOBS) == {"hygiene", "backend", "frontend", "arm64-build"}
+    assert set(JOBS) == {
+        "hygiene",
+        "backend-tests",
+        "backend",
+        "frontend",
+        "arm64-build",
+    }
 
 
 def test_backend_job_runs_lint_and_the_coverage_gate() -> None:
@@ -193,12 +199,35 @@ def test_backend_job_runs_lint_and_the_coverage_gate() -> None:
 
     assert "uv sync --locked" in script
     assert "uv run poe lint" in script
-    # test-cov, not plain test: the coverage gate must be part of CI.
-    assert "uv run poe test-cov" in script
-    assert script.index("poe test-up") < script.index("poe test-cov")
+    # The gate (fail_under in pyproject.toml) over what all parts measured.
+    assert script.index("coverage combine") < script.index("coverage report")
+    assert "fail-under" not in script
     # No way to make a failing step pass.
     assert "|| true" not in CI_TEXT
     assert "continue-on-error" not in CI_TEXT
+
+
+def test_the_parts_measure_coverage_with_a_database() -> None:
+    script = _script("backend-tests")
+
+    assert "uv sync --locked" in script
+    assert "uv run pytest --cov" in script
+    assert script.index("poe test-up") < script.index("uv run pytest")
+    # Nothing is left out by marker, name or path.
+    (pytest_line,) = [line for line in script.splitlines() if "pytest" in line]
+    assert pytest_line == "uv run pytest --cov --cov-report= --cov-fail-under=0"
+
+
+def test_a_failed_part_fails_the_backend_job() -> None:
+    """GitHub skips a job whose need has failed, and a skipped check does not
+    stop a merge. So the job always runs, and its first step asks."""
+    job = JOBS["backend"]
+    first = _steps("backend")[0]
+
+    assert job["needs"] == "backend-tests"
+    assert job["if"] == "always()"
+    assert first["env"] == {"RESULT": "${{ needs.backend-tests.result }}"}
+    assert first["run"] == 'test "$RESULT" = success'
 
 
 def test_hygiene_job_runs_the_secret_scan_on_all_files() -> None:

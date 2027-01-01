@@ -100,8 +100,9 @@ different repository or permission scopes never share a cache entry.
    Give it a unique name and any homepage URL, leave the callback URL empty
    for now (sign-in adds one, see below),
    untick **Webhook: Active**, set **Repository permissions: Metadata:
-   Read-only** and **Pull requests: Read and write** (for the comment when a
-   quota is used up) and nothing else, and choose **Only on this account**.
+   Read-only**, **Contents: Read-only** (to read the changed files) and **Pull
+   requests: Read and write** (for comments) and nothing else, and choose **Only
+   on this account**.
 2. On the App's page, note the **Client ID**, then **Generate a private
    key**. Move the downloaded `.pem` file to a folder outside this
    repository that only your user can read. CodeSage refuses a key file
@@ -760,7 +761,7 @@ same error from a database that is down proves nothing.
 with its real cost, and the emergency stop goes on in the same transaction: the
 worst case was wrong, so no other call is safe until a person has looked.
 
-**Nothing stays open.** Every minute the worker closes what nobody closed:
+**Nothing stays open.** Every minute the review worker closes what nobody closed:
 never sent after 10 minutes, released; sent, after 5 more minutes, charged in
 full. An answer that comes later changes no amount. If it did cost more than is
 on record, the emergency stop goes on.
@@ -855,6 +856,7 @@ uv run poe db-upgrade      # the tables (once, and after each new migration)
 uv run poe dev             # terminal 1: the API
 uv run poe webhook-check   # terminal 2: eight signed and unsigned requests
 uv run poe worker          # terminal 2: runs the queued job; Ctrl+C to stop
+uv run poe review-worker   # terminal 3: works through reviews and the budget clean-up
 ```
 
 #### Pull request events
@@ -921,6 +923,26 @@ Limits to know:
 - Rows in `review_runs` are kept without a time limit, also after the App is
   uninstalled. Delivery records are deleted after 30 days, runs are not:
   there is no clean-up job for them yet.
+
+#### How a review run is worked through
+
+A queued run is taken by the review worker (`uv run poe review-worker`, a process and a
+queue of its own, two runs at once at most), and ends in one of these states. A run only goes forward; a trigger refuses everything else.
+
+| State | Meaning | `end_reason` |
+|---|---|---|
+| `completed` | reviewed | none |
+| `not_reviewed` | nobody did anything wrong | `not_authorized`, `too_old`, `pull_request_closed`, `already_reviewed`, `too_large`, `nothing_to_review` |
+| `failed` | something went wrong | `github_unavailable`, `github_refused`, `kept_changing`, `timed_out`, `internal_error`, `interrupted`, `no_reviewer` |
+| `superseded` | a newer push took over | none |
+
+Permission (consent, switch, still wanted) is asked again before every request to
+GitHub. Reviewed are Python files only: no vendored, generated or migration files, and
+nothing whose name looks like a secret. Above `REVIEW_MAX_FILES`,
+`REVIEW_MAX_CHANGED_LINES` or `REVIEW_MAX_DIFF_BYTES` nothing is reviewed.
+
+There is no reviewer yet (Phase 6). Until then every run ends as `no_reviewer`, and no
+code is fetched.
 
 #### How a delivery is processed
 
@@ -1081,6 +1103,9 @@ whose `created` payload is larger than the body limit (it is refused with
 
 ### Tests, coverage and the test services
 
+No test reaches another machine: `tests/support/network_guard.py` refuses every
+connection that does not stay here, and fails the test.
+
 Tests that need PostgreSQL or Redis use throwaway services of their own,
 defined in `backend/docker-compose.test.yml`: the containers
 `codesage_postgres_test` on 127.0.0.1:55433 and `codesage_redis_test` on
@@ -1159,6 +1184,7 @@ secrets:
 | Job | What it checks |
 |-----|----------------|
 | `hygiene` | All pre-commit hygiene hooks and the secret scan, on every file. |
-| `backend` | ruff, mypy, all tests against the test database, coverage gate. |
+| `backend-tests` | All tests, in four parts side by side, each with its own test database. |
+| `backend` | ruff, mypy, the coverage gate over all four parts. Fails if one of them failed. |
 | `frontend` | ESLint, Vitest, type check and production build. |
 | `arm64-build` | The backend image builds and imports on `linux/arm64`, the production CPU. |

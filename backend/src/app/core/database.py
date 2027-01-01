@@ -19,6 +19,9 @@ from app.core.config import Settings
 # emergency stop waiting, for as long as it lives. No code waits for anything
 # but the database while a transaction is open.
 IDLE_IN_TRANSACTION_SECONDS = 60
+# No statement takes this long, a wait for a lock included. If one does, the
+# database is in trouble, and whoever asked is told.
+COMMAND_TIMEOUT_SECONDS = 60
 
 
 def create_engine(settings: Settings) -> AsyncEngine:
@@ -40,11 +43,12 @@ def create_engine(settings: Settings) -> AsyncEngine:
         pool_size=5,
         max_overflow=5,
         connect_args={
+            "command_timeout": COMMAND_TIMEOUT_SECONDS,
             "server_settings": {
                 "idle_in_transaction_session_timeout": (
                     f"{IDLE_IN_TRANSACTION_SECONDS}s"
                 )
-            }
+            },
         },
         # Keep SQL parameter values out of error messages and logs.
         hide_parameters=True,

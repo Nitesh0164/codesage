@@ -1,5 +1,8 @@
 """The worker process: ``python -m app.jobs.worker`` (``uv run poe worker``).
 
+Everything short: webhooks, access syncs, the quota comment. Reviews and the budget
+have a worker of their own (``app.jobs.review_worker``).
+
 It waits on the Redis queue and runs jobs. It is a separate process from the
 API on purpose: a slow or crashing job never delays a webhook answer, and
 either side can be restarted alone.
@@ -15,7 +18,6 @@ The access sync works the same way: which user is due is written in
 PostgreSQL, and a dispatcher job queues the due users once a minute.
 """
 
-import asyncio
 import contextlib
 from datetime import timedelta
 from typing import Any
@@ -30,17 +32,9 @@ from app.github.app_auth import build_github_app_auth
 from app.github.comments import GitHubComments
 from app.github.token_cache import InstallationTokenCache
 from app.jobs.access import ACCESS_SYNC, dispatch_access_syncs, sync_user_access
-from app.jobs.budget import (
-    BUDGET_SETTLER,
-    UNSAVED_ANSWERS,
-    clean_up_reservations,
-    keep_storing,
-    store_before_the_end,
-)
 from app.jobs.queue import (
     ACCESS_DISPATCH_JOB_NAME,
     ACCESS_SYNC_JOB_NAME,
-    BUDGET_CLEAN_UP_JOB_NAME,
     QUOTA_NOTICE_JOB_NAME,
     RECOVERY_JOB_NAME,
     SESSION_PURGE_JOB_NAME,
@@ -58,8 +52,6 @@ from app.jobs.webhooks import (
     recover_webhook_deliveries,
 )
 from app.services.access_sync import build_access_sync
-from app.services.budget import UnsavedAnswers
-from app.services.budget_settle import BudgetSettler
 from app.services.consents import ConsentService
 from app.services.installations import InstallationSyncService
 from app.services.pull_requests import PullRequestIntake
@@ -125,26 +117,12 @@ async def startup(ctx: dict[str, Any]) -> None:
     ctx[SESSIONS] = SessionService(
         session_factory, idle=timedelta(hours=settings.session_idle_hours)
     )
-    # Closing needs no price and no limit: both are in the reservation.
-    # The gate of 4.3 has to get the same ``unsaved``.
-    unsaved = UnsavedAnswers()
-    ctx[UNSAVED_ANSWERS] = unsaved
-    settler = BudgetSettler(session_factory, unsaved=unsaved)
-    ctx[BUDGET_SETTLER] = settler
-    ctx["keep_storing"] = asyncio.create_task(keep_storing(settler))
     # None unless sign-in is configured (client id, client secret and an
     # encryption key). Without it there are no stored tokens to sync with.
     ctx[ACCESS_SYNC] = build_access_sync(settings, session_factory)
 
 
 async def shutdown(ctx: dict[str, Any]) -> None:
-    storing: asyncio.Task[None] | None = ctx.get("keep_storing")
-    if storing is not None:
-        storing.cancel()
-        with contextlib.suppress(asyncio.CancelledError):
-            await storing
-        # arq has cancelled and awaited the running jobs before this.
-        await store_before_the_end(ctx[BUDGET_SETTLER], ctx[UNSAVED_ANSWERS])
     engine = ctx.get("db_engine")
     if engine is not None:
         await engine.dispose()
@@ -197,17 +175,6 @@ def build_worker(settings: Settings, *, burst: bool = False) -> Worker:
                 # Every minute at second 30 (half a minute apart from the
                 # delivery sweep), and once when the worker starts.
                 second=30,
-                run_at_startup=True,
-                timeout=JOB_TIMEOUT_SECONDS,
-                max_tries=MAX_TRIES,
-                keep_result=0,
-            ),
-            cron(
-                clean_up_reservations,
-                name=BUDGET_CLEAN_UP_JOB_NAME,
-                # Every minute at second 45, and once when the worker starts:
-                # what a crash left open is found right after the restart.
-                second=45,
                 run_at_startup=True,
                 timeout=JOB_TIMEOUT_SECONDS,
                 max_tries=MAX_TRIES,

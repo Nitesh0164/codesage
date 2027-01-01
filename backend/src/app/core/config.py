@@ -204,6 +204,13 @@ class Settings(BaseSettings):
     quota_reviews_per_day: Annotated[int, Field(ge=0, le=MAX_REVIEW_QUOTA)] = 10
     quota_reviews_per_month: Annotated[int, Field(ge=0, le=MAX_REVIEW_QUOTA)] = 30
 
+    # --- Size of a pull request --------------------------------------------------
+    # For the files that are reviewed (Python, not generated, no secrets). Above
+    # one of them nothing is reviewed, and the author is told.
+    review_max_files: Annotated[int, Field(ge=1, le=100)] = 20
+    review_max_changed_lines: Annotated[int, Field(ge=1, le=10_000)] = 1_000
+    review_max_diff_bytes: Annotated[int, Field(ge=1, le=1_000_000)] = 100_000
+
     # --- GitHub webhooks -------------------------------------------------------
     # The shared secret GitHub signs every delivery with. Empty = the webhook
     # endpoint answers 503 and accepts nothing.

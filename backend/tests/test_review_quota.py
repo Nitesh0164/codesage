@@ -200,11 +200,18 @@ async def test_a_review_counts_however_it_ended(
     t: TwoTenants, status: ReviewRunStatus
 ) -> None:
     first = await _accept(t, "d-1", day=1)
+    # Written as it ended: a run cannot be moved to every state.
     await t.world.execute(
-        "UPDATE review_runs SET status = :status WHERE id = :id",
+        "INSERT INTO review_runs (repository_id, installation_id, delivery_id, "
+        "pull_request_number, status, event_received_at, created_at, "
+        "authorized_consent_id, authorized_switch_on_number, end_reason) "
+        "SELECT repository_id, installation_id, 'd-0', 8, :status, "
+        "event_received_at, created_at, 1, 1, :reason FROM review_runs WHERE id = :id",
         status=status.value,
+        reason="timed_out" if status.value in ("failed", "not_reviewed") else None,
         id=first.run_id,
     )
+    await t.world.execute("DELETE FROM review_runs WHERE id = :id", id=first.run_id)
     free = {"skipped_no_consent", "skipped_reviews_off", "quota_blocked"}
 
     second = await _accept(t, "d-2", day=1)
@@ -407,7 +414,11 @@ async def test_of_fifty_at_once_exactly_ten_get_in(live: TwoTenants) -> None:
         )
     )
 
-    assert await _stored(live) == {"queued": 10, "quota_blocked": 40}
+    stored = await _stored(live)
+    assert stored.pop("quota_blocked") == 40
+    # All for one pull request, so the later ones took over.
+    assert set(stored) == {"queued", "superseded"}
+    assert sum(stored.values()) == 10
 
 
 async def _holding(live: TwoTenants, session: AsyncSession, delivery: str) -> Accepted:

@@ -56,11 +56,67 @@ jobs:
         working-directory: backend
         run: uv run pre-commit run --all-files --show-diff-on-failure
 
-  backend:
-    name: Backend (lint, types, tests, coverage)
+  # The suite in four parts side by side, each with its own database. Each part
+  # leaves its coverage data for the job below.
+  backend-tests:
+    name: Backend tests (${{ matrix.part }})
     runs-on: ubuntu-24.04
     timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        part: ["1/4", "2/4", "3/4", "4/4"]
     steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version: "0.13.14"
+          enable-cache: true
+          cache-dependency-glob: backend/uv.lock
+      # --locked: fail if uv.lock is out of date instead of silently
+      # resolving different versions than the ones that were tested locally.
+      - name: Install dependencies
+        working-directory: backend
+        run: uv sync --locked
+      # The same throwaway PostgreSQL as on a developer machine, from the
+      # same file (backend/docker-compose.test.yml): tmpfs, dummy password.
+      - name: Start the test database
+        working-directory: backend
+        run: uv run poe test-up
+      - name: Tests of this part
+        working-directory: backend
+        env:
+          CODESAGE_TEST_PART: ${{ matrix.part }}
+          COVERAGE_FILE: coverage-data-${{ strategy.job-index }}
+        # The gate is checked on all parts together.
+        run: uv run pytest --cov --cov-report= --cov-fail-under=0
+      - name: Remove the test database
+        if: always()
+        working-directory: backend
+        run: uv run poe test-down
+      - name: Keep the coverage data
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: coverage-data-${{ strategy.job-index }}
+          path: backend/coverage-data-${{ strategy.job-index }}
+          if-no-files-found: error
+          retention-days: 1
+
+  backend:
+    name: Backend (lint, types, tests, coverage)
+    # Without `always()` a failed part would SKIP this job, and a skipped check
+    # looks like a passed one.
+    if: always()
+    needs: backend-tests
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - name: Every part has passed
+        env:
+          RESULT: ${{ needs.backend-tests.result }}
+        run: test "$RESULT" = success
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
@@ -77,18 +133,18 @@ jobs:
       - name: Lint, format check and mypy
         working-directory: backend
         run: uv run poe lint
-      # The same throwaway PostgreSQL as on a developer machine, from the
-      # same file (backend/docker-compose.test.yml): tmpfs, dummy password.
-      - name: Start the test database
+      - name: Collect the coverage data
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: coverage-data-*
+          path: backend/coverage-data
+          merge-multiple: true
+      - name: Coverage gate over all parts
         working-directory: backend
-        run: uv run poe test-up
-      - name: Tests with coverage gate
-        working-directory: backend
-        run: uv run poe test-cov
-      - name: Remove the test database
-        if: always()
-        working-directory: backend
-        run: uv run poe test-down
+        run: |
+          # By name: given a folder, coverage only takes files called .coverage*.
+          uv run coverage combine coverage-data/coverage-data-*
+          uv run coverage report
 
   frontend:
     name: Frontend (lint, types, tests, build)

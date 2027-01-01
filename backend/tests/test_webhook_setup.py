@@ -26,16 +26,21 @@ from app.jobs.queue import (
     BUDGET_CLEAN_UP_JOB_NAME,
     QUOTA_NOTICE_JOB_NAME,
     RECOVERY_JOB_NAME,
+    REVIEW_JOB_NAME,
+    REVIEW_QUEUE,
+    REVIEW_RECOVERY_JOB_NAME,
     SESSION_PURGE_JOB_NAME,
     WEBHOOK_JOB_NAME,
     deserialize_job,
     redis_settings_from,
     serialize_job,
 )
+from app.jobs.review_worker import build_review_worker
 from app.jobs.worker import MAX_PARALLEL_JOBS, build_worker
 from app.services.installations import InstallationSyncService
 from app.services.pull_requests import PullRequestIntake
 from app.services.review_quota import QuotaDefaults
+from app.services.run_processing import MAX_AT_ONCE, RUN_TIMEOUT, STUCK_AFTER
 from app.services.webhook_processing import build_handlers
 from support.webhooks import WEBHOOK_SECRET
 
@@ -100,7 +105,6 @@ async def test_worker_is_built_from_the_settings(
         QUOTA_NOTICE_JOB_NAME,
         RECOVERY_JOB_NAME,
         ACCESS_DISPATCH_JOB_NAME,
-        BUDGET_CLEAN_UP_JOB_NAME,
         SESSION_PURGE_JOB_NAME,
     ]
     notice = worker.functions[QUOTA_NOTICE_JOB_NAME]
@@ -153,22 +157,46 @@ def test_worker_entry_point_runs_the_worker_and_survives_ctrl_c(
     assert runs == ["run"]
 
 
+def test_reviews_and_the_budget_have_a_worker_of_their_own(
+    make_settings: SettingsFactory,
+) -> None:
+    webhooks = build_worker(make_settings(), burst=True)
+    worker = build_review_worker(make_settings(), burst=True)
+
+    assert list(worker.functions) == [
+        REVIEW_JOB_NAME,
+        REVIEW_RECOVERY_JOB_NAME,
+        BUDGET_CLEAN_UP_JOB_NAME,
+    ]
+    assert not set(worker.functions) & set(webhooks.functions)
+    assert worker.queue_name == REVIEW_QUEUE != webhooks.queue_name
+    # Whatever it is doing, there is room for the two sweeps.
+    assert worker.max_jobs == MAX_AT_ONCE + 2
+    assert worker.job_serializer is serialize_job
+    assert worker.job_deserializer is deserialize_job
+    review = worker.functions[REVIEW_JOB_NAME]
+    # A failed review may have cost money. And it ends itself before this does.
+    assert (review.max_tries, review.keep_result_s) == (1, 0)
+    assert RUN_TIMEOUT.total_seconds() < (review.timeout_s or 0)
+    assert (review.timeout_s or 0) < STUCK_AFTER.total_seconds()
+    # What a crashed worker left open is found right after the restart.
+    for job, second in zip(worker.cron_jobs, (15, 45), strict=True):
+        assert (job.run_at_startup, job.second, job.minute) == (True, second, None)
+        assert (job.unique, job.max_tries) == (True, 1)
+    # arq blocks the job of a killed worker for as long as the longest may take.
+    # Webhooks must not wait for the time of a review.
+    assert webhooks.in_progress_timeout_s < 200
+
+
 def test_worker_sweeps_at_startup_and_then_every_minute(
     make_settings: SettingsFactory,
 ) -> None:
     worker = build_worker(make_settings(), burst=True)
 
-    sweep, dispatch, clean_up, purge = worker.cron_jobs
+    sweep, dispatch, purge = worker.cron_jobs
     assert sweep.name == RECOVERY_JOB_NAME
     assert dispatch.name == ACCESS_DISPATCH_JOB_NAME
     assert purge.name == SESSION_PURGE_JOB_NAME
-    # What a crashed worker left open is found right after the restart.
-    assert clean_up.name == BUDGET_CLEAN_UP_JOB_NAME
-    assert clean_up.run_at_startup is True
-    assert clean_up.second == 45
-    assert (clean_up.minute, clean_up.hour, clean_up.day) == (None,) * 3
-    assert clean_up.unique is True
-    assert clean_up.max_tries == 1
     # Without the run at startup, deliveries left behind by a crash would
     # wait up to a minute after every restart.
     assert sweep.run_at_startup is True
@@ -437,6 +465,7 @@ def test_poe_tasks_for_the_worker_and_the_check_exist() -> None:
     tasks = tomllib.loads(text)["tool"]["poe"]["tasks"]
 
     assert tasks["worker"]["cmd"] == "python -m app.jobs.worker"
+    assert tasks["review-worker"]["cmd"] == "python -m app.jobs.review_worker"
     assert tasks["webhook-check"]["cmd"] == "python -m app.github.webhook_check"
     assert tasks["deliveries"]["cmd"] == "python -m app.cli.deliveries"
 
@@ -519,9 +548,12 @@ def test_webhook_code_never_logs_payload_or_body_values() -> None:
         "services/webhook_processing.py",
         "repositories/webhook_deliveries.py",
         "services/pull_requests.py",
+        "services/pull_reader.py",
         "services/quota_notice.py",
+        "services/run_processing.py",
         "jobs/webhooks.py",
         "jobs/quota_notice.py",
+        "jobs/reviews.py",
         "cli/deliveries.py",
         "api/routes/webhooks.py",
         "api/body.py",
@@ -586,9 +618,12 @@ def test_processing_code_never_logs_an_exception_message() -> None:
         "services/webhooks.py",
         "services/webhook_processing.py",
         "services/pull_requests.py",
+        "services/pull_reader.py",
         "services/quota_notice.py",
+        "services/run_processing.py",
         "jobs/webhooks.py",
         "jobs/quota_notice.py",
+        "jobs/reviews.py",
     ):
         source = (SOURCE_DIR / relative).read_text(encoding="utf-8")
         assert "str(exc)" not in source, relative

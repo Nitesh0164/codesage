@@ -174,6 +174,7 @@ def test_every_data_access_function_takes_a_context() -> None:
         "review_intake.py",
         "review_runs.py",
         "reviews.py",
+        "run_processing.py",
         "sessions.py",
         "usage_ledger.py",
         "user_credentials.py",
@@ -201,8 +202,10 @@ def test_every_data_access_function_takes_a_context() -> None:
     # every call to GitHub or OpenAI.
     assert counted["review_runs.py"] == 5
     # The account and its turn, the known run, the count, the new run; the
-    # place of a comment, its turn, its claim.
-    assert counted["review_intake.py"] == 8
+    # place of a comment, its turn, its claim; ending what is replaced.
+    assert counted["review_intake.py"] == 9
+    # Start, commits, known commits, end; what waits and what is overdue.
+    assert counted["run_processing.py"] == 6
     # Exactly three: the turn of a run, its tokens, and a new entry. None
     # changes or deletes one.
     assert counted["usage_ledger.py"] == 3
@@ -348,6 +351,7 @@ def test_tables_and_their_keys() -> None:
         "consent_text_activations",
         "installations",
         "model_prices",
+        "pull_requests",
         "repo_access",
         "repo_consents",
         "repositories",

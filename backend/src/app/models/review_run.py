@@ -6,7 +6,14 @@ A row says why an event was NOT reviewed, or how far its review has come:
     skipped_reviews_off   there was one, and nobody had switched the
                           reviews on
     quota_blocked         allowed, but the account has no review left
-    queued ... superseded a review (Phase 5)
+    queued, running       a review that is still to come, or under way
+    completed             reviewed
+    not_reviewed          accepted, but then there was nothing to review or it
+                          was not allowed any more (``end_reason``)
+    failed                something went wrong (``end_reason``)
+    superseded            a newer event of the same pull request took over
+
+A run only goes forward: a trigger refuses to reopen one that has ended.
 
 A queued run is no permission: whether it may be processed is asked again before
 every outside call (``app.repositories.review_runs.may_process_run``).
@@ -21,10 +28,10 @@ only shown runs whose installation is the repository's present one
 (``app.repositories.review_runs``).
 
 **What is deliberately not here:** the title of the pull request, its
-branch, its author, its commit, anything of its code. For an event without
-consent CodeSage records THAT it was skipped, and copies nothing out of the
-repository to do so. The number is enough to find the pull request on
-GitHub, for whoever may see it there.
+branch, its author, anything of its code. For an event without consent CodeSage
+records THAT it was skipped, and copies nothing out of the repository to do so;
+the commits are written only once a review has asked GitHub for them. The number
+is enough to find the pull request on GitHub, for whoever may see it there.
 
 **``delivery_id``** is GitHub's id of the webhook delivery. It is unique:
 whatever is delivered twice or tried again is still one run. It is not a
@@ -64,17 +71,64 @@ class ReviewRunStatus(StrEnum):
     SKIPPED_REVIEWS_OFF = "skipped_reviews_off"
     # It may be reviewed, but the account has used up its reviews (4.5).
     QUOTA_BLOCKED = "quota_blocked"
-    # A real review. The steps after ``queued`` come with Phase 5 and 6.
+    # A real review.
     QUEUED = "queued"
     RUNNING = "running"
     COMPLETED = "completed"
     FAILED = "failed"
     # A newer commit of the same pull request came before it was finished.
     SUPERSEDED = "superseded"
+    NOT_REVIEWED = "not_reviewed"
+
+
+class RunEnd(StrEnum):
+    """Why an accepted run ended without a review."""
+
+    # --- not_reviewed: nobody did anything wrong
+    # Consent or the switch ended, or the repository moved.
+    NOT_AUTHORIZED = "not_authorized"
+    # It waited too long. The pull request may be long done.
+    TOO_OLD = "too_old"
+    PULL_REQUEST_CLOSED = "pull_request_closed"
+    # The same commits were reviewed already (reopened, marked as ready, ...).
+    ALREADY_REVIEWED = "already_reviewed"
+    TOO_LARGE = "too_large"
+    # No Python file was changed that may be looked at.
+    NOTHING_TO_REVIEW = "nothing_to_review"
+    # --- failed
+    GITHUB_UNAVAILABLE = "github_unavailable"
+    GITHUB_REFUSED = "github_refused"
+    # Something was pushed each time the list of files was read.
+    KEPT_CHANGING = "kept_changing"
+    TIMED_OUT = "timed_out"
+    INTERNAL_ERROR = "internal_error"
+    # The worker was stopped while it was under way.
+    INTERRUPTED = "interrupted"
+    # There is nobody who reviews (Phase 6).
+    NO_REVIEWER = "no_reviewer"
+
+    @property
+    def status(self) -> ReviewRunStatus:
+        if self in _NOBODYS_FAULT:
+            return ReviewRunStatus.NOT_REVIEWED
+        return ReviewRunStatus.FAILED
+
+
+_NOBODYS_FAULT = frozenset(
+    {
+        RunEnd.NOT_AUTHORIZED,
+        RunEnd.TOO_OLD,
+        RunEnd.PULL_REQUEST_CLOSED,
+        RunEnd.ALREADY_REVIEWED,
+        RunEnd.TOO_LARGE,
+        RunEnd.NOTHING_TO_REVIEW,
+    }
+)
 
 
 # What counts toward the quota of an account: a review that was accepted, however
-# it ended. A failed one may have cost money, and so may a superseded one.
+# it ended (but for one that was never started, ``RunEnd.TOO_OLD``). A failed one may
+# have cost money, and so may a superseded one.
 COUNTED = frozenset(
     {
         ReviewRunStatus.QUEUED,
@@ -82,6 +136,9 @@ COUNTED = frozenset(
         ReviewRunStatus.COMPLETED,
         ReviewRunStatus.FAILED,
         ReviewRunStatus.SUPERSEDED,
+        # Otherwise anybody could make CodeSage read one pull request after the
+        # other, without an end.
+        ReviewRunStatus.NOT_REVIEWED,
     }
 )
 
@@ -92,8 +149,12 @@ class ReviewRun(Base):
         CheckConstraint(
             "status IN ('skipped_no_consent', 'skipped_reviews_off', "
             "'quota_blocked', 'queued', 'running', 'completed', 'failed', "
-            "'superseded')",
+            "'superseded', 'not_reviewed')",
             name="status_known",
+        ),
+        CheckConstraint(
+            "(end_reason IS NOT NULL) = (status IN ('failed', 'not_reviewed'))",
+            name="no_review_has_a_reason",
         ),
         CheckConstraint("pull_request_number > 0", name="pull_request_number_positive"),
         # No review, and no comment about one, without the consent and the
@@ -115,6 +176,17 @@ class ReviewRun(Base):
         # How many reviews an account had today and this month.
         Index(
             "ix_review_runs_installation_id_created_at", "installation_id", "created_at"
+        ),
+        # The other runs of the same pull request.
+        Index(
+            "ix_review_runs_repository_id_pull_request_number",
+            "repository_id",
+            "pull_request_number",
+        ),
+        Index(
+            "ix_review_runs_open",
+            "id",
+            postgresql_where=text("status IN ('queued', 'running')"),
         ),
     )
 
@@ -143,3 +215,11 @@ class ReviewRun(Base):
     # When the comment about a used-up quota was claimed. Set BEFORE it is
     # posted: rather none than two of them.
     notice_claimed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    # The commits that are reviewed, asked from GitHub when the run started.
+    # Written once (trigger).
+    head_sha: Mapped[str | None] = mapped_column(String(64))
+    base_sha: Mapped[str | None] = mapped_column(String(64))
+    started_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    finished_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    # A ``RunEnd``, for failed and not_reviewed.
+    end_reason: Mapped[str | None] = mapped_column(String(32))

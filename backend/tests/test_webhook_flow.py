@@ -579,7 +579,6 @@ async def test_worker_without_a_database_fails_quietly_and_keeps_running(
     assert set(errors) == {
         "webhook_job_error",
         "webhook_recovery_error",
-        "budget_clean_up_error",
     }
     assert set(errors["webhook_job_error"]) >= {"delivery_id", "error_type"}
     assert "Traceback" not in logged

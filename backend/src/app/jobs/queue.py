@@ -20,6 +20,13 @@ ACCESS_SYNC_JOB_NAME = "sync_user_access"
 ACCESS_DISPATCH_JOB_NAME = "dispatch_access_syncs"
 QUOTA_NOTICE_JOB_NAME = "post_quota_notice"
 BUDGET_CLEAN_UP_JOB_NAME = "clean_up_reservations"
+REVIEW_JOB_NAME = "process_review_run"
+REVIEW_RECOVERY_JOB_NAME = "recover_reviews"
+
+# Reviews wait in a queue of their own, for a worker of their own. One takes
+# minutes, and webhooks must not wait for it. (arq also blocks the id of a job
+# whose worker was killed for as long as the LONGEST job may take.)
+REVIEW_QUEUE = "codesage:reviews"
 
 _SOCKET_TIMEOUT_SECONDS = 2.0
 
@@ -81,6 +88,17 @@ class JobQueue:
         decided by the job; twice in the queue is still one comment."""
         job = await self._redis.enqueue_job(
             QUOTA_NOTICE_JOB_NAME, run_id, _job_id=f"quota-notice:{run_id}"
+        )
+        return job is not None
+
+    async def enqueue_review_run(self, run_id: int) -> bool:
+        """Queue one review. A pointer, like a delivery: the worker's sweep queues
+        every waiting run again, once a minute."""
+        job = await self._redis.enqueue_job(
+            REVIEW_JOB_NAME,
+            run_id,
+            _job_id=f"review-run:{run_id}",
+            _queue_name=REVIEW_QUEUE,
         )
         return job is not None
 

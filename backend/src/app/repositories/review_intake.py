@@ -1,8 +1,9 @@
 """Queries for accepting a review, and for the one comment that says "no".
 
 Writing: ``add_run`` records an event that passed the consent gate, as accepted
-or as blocked by the quota. ``claim_notice`` marks a blocked run before the
-comment about it is posted. Nothing else of a run is changed here.
+or as blocked by the quota. ``supersede_older`` ends what it replaces.
+``claim_notice`` marks a blocked run before the comment about it is posted.
+Nothing else of a run is changed here.
 
 Counting: by GitHub's ACCOUNT, over every installation it ever had. An
 uninstalled installation keeps its row and its runs, so installing the App
@@ -31,6 +32,7 @@ from app.models import (
     Repository,
     ReviewRun,
     ReviewRunStatus,
+    RunEnd,
 )
 from app.models.review_run import COUNTED
 from app.repositories.context import SystemContext
@@ -123,6 +125,8 @@ async def count_reviews(
         .where(
             Installation.account_id == github_account_id,
             ReviewRun.status.in_(sorted(COUNTED)),
+            # It was never started: others were in the way.
+            ReviewRun.end_reason.is_distinct_from(RunEnd.TOO_OLD),
             ReviewRun.created_at >= month,
             ReviewRun.created_at < start_of_next_month(now),
         )
@@ -164,6 +168,34 @@ async def add_run(
     session.add(run)
     await session.flush()
     return run.id
+
+
+async def supersede_older(
+    session: AsyncSession, ctx: SystemContext, run_id: int, *, now: datetime
+) -> int:
+    """End the other open runs of the same pull request: this one takes over.
+
+    Every review reads the newest commits, so one is enough. A run under way
+    notices before its next call (``may_process_run``). Needs the turn of the
+    account, so no two runs can end each other. Returns how many were ended.
+    """
+    _require(ctx)
+    this = aliased(ReviewRun)
+    ended = await session.execute(
+        update(ReviewRun)
+        .where(
+            this.id == run_id,
+            ReviewRun.id != this.id,
+            ReviewRun.repository_id == this.repository_id,
+            ReviewRun.installation_id == this.installation_id,
+            ReviewRun.pull_request_number == this.pull_request_number,
+            ReviewRun.status.in_([ReviewRunStatus.QUEUED, ReviewRunStatus.RUNNING]),
+        )
+        .values(status=ReviewRunStatus.SUPERSEDED, finished_at=now)
+        .returning(ReviewRun.id)
+        .execution_options(synchronize_session=False)
+    )
+    return len(ended.all())
 
 
 async def notice_target(

@@ -83,6 +83,7 @@ REQUEST = RequestRecord(
 SOURCE_DIR = Path(__file__).resolve().parents[1] / "src" / "app"
 RUNS = "repositories/review_runs.py"
 RUN_INTAKE = "repositories/review_intake.py"
+RUN_WORK = "repositories/run_processing.py"
 REVIEWS = "repositories/reviews.py"
 
 
@@ -1063,7 +1064,7 @@ def _texts_naming_the_table(tree: ast.Module) -> list[str]:
 def test_a_run_holds_nothing_from_the_repository() -> None:
     columns = {column.name: column for column in ReviewRun.__table__.columns}
 
-    # No title, no branch, no author, no commit, no code.
+    # No title, no branch, no author, no code. The commits are two hashes.
     assert list(columns) == [
         "id",
         "repository_id",
@@ -1076,23 +1077,34 @@ def test_a_run_holds_nothing_from_the_repository() -> None:
         "authorized_consent_id",
         "authorized_switch_on_number",
         "notice_claimed_at",
+        "head_sha",
+        "base_sha",
+        "started_at",
+        "finished_at",
+        "end_reason",
     ]
     assert [name for name, column in columns.items() if column.nullable] == [
         "authorized_consent_id",
         "authorized_switch_on_number",
         "notice_claimed_at",
+        "head_sha",
+        "base_sha",
+        "started_at",
+        "finished_at",
+        "end_reason",
     ]
 
 
-def test_runs_are_read_and_written_in_two_modules() -> None:
-    # The model, its export and TWO data-access modules: the runs a user or a
-    # job asks for, and accepting one (the next test). Whoever builds a query
-    # of its own could forget whose runs they are.
+def test_runs_are_read_and_written_in_three_modules() -> None:
+    # The model, its export and THREE data-access modules: the runs a user or a
+    # job asks for, accepting one, and working through one (the next tests).
+    # Whoever builds a query of its own could forget whose runs they are.
     assert _modules_matching(r"\bReviewRun\b") == [
         "models/__init__.py",
         "models/review_run.py",
         RUN_INTAKE,
         RUNS,
+        RUN_WORK,
     ]
     # The one read without a grant is the manual check's: it looks at what
     # it caused itself. For the system only, and used by nobody else.
@@ -1121,13 +1133,32 @@ def test_runs_are_read_and_written_in_two_modules() -> None:
         if not module.startswith("migrations/")
         and _texts_naming_the_table(ast.parse(_source(module)))
     ] == ["models/review_run.py"]
-    # A run is a record: nothing changes or deletes one.
+    # Whoever asks for a run does not change it.
     source = _source(RUNS)
     for word in ("update(", "delete(", "do_update"):
         assert word not in source.replace("on_conflict_do_nothing", ""), word
 
 
-def test_accepting_a_run_is_for_the_system_and_changes_only_the_claim() -> None:
+def test_working_through_a_run_is_for_one_service_and_deletes_nothing() -> None:
+    source = _source(RUN_WORK)
+    assert "RepoGrant" not in source and "require_grant" not in source
+    assert "delete(" not in source
+    # Every change says from which state: whoever comes second changes nothing.
+    changes = source.split("update(ReviewRun)")[1:]
+    # The other two: a lock, and the row of the pull request.
+    others = source.count(".with_for_update(") + source.count(".on_conflict_do_update(")
+    assert len(changes) == source.count("update(") - others == 4
+    states = ("ReviewRunStatus.QUEUED", "ReviewRunStatus.RUNNING", ".in_(found)")
+    for change in changes:
+        where = change[: change.index(".values(")]
+        assert any(state in where for state in states)
+    assert _modules_matching(r"app\.repositories\.run_processing\b") == [
+        "services/pull_reader.py",
+        "services/run_processing.py",
+    ]
+
+
+def test_accepting_a_run_is_for_the_system_and_changes_only_what_it_says() -> None:
     tree = ast.parse(_source(RUN_INTAKE))
 
     assert [
@@ -1138,6 +1169,7 @@ def test_accepting_a_run_is_for_the_system_and_changes_only_the_claim() -> None:
         ("AsyncFunctionDef", "run_of_delivery"),
         ("AsyncFunctionDef", "count_reviews"),
         ("AsyncFunctionDef", "add_run"),
+        ("AsyncFunctionDef", "supersede_older"),
         ("AsyncFunctionDef", "notice_target"),
         ("AsyncFunctionDef", "claim_notice"),
     ]
@@ -1150,8 +1182,12 @@ def test_accepting_a_run_is_for_the_system_and_changes_only_the_claim() -> None:
         "services/review_quota.py",
         "services/run_follow_up.py",
     ]
-    # One change, of one column of one run. Nothing is deleted.
-    assert source.count("update(ReviewRun)") == source.count("update(") == 1
+    # Two changes: the claim, and ending the open runs that are replaced. Nothing
+    # is deleted.
+    assert source.count("update(ReviewRun)") == source.count("update(") == 2
+    ended = _function(RUN_INTAKE, "supersede_older")
+    for column in ("repository_id", "installation_id", "pull_request_number"):
+        assert f"ReviewRun.{column} == this.{column}" in ended
     claim = _function(RUN_INTAKE, "claim_notice")
     assert ".values(notice_claimed_at=now)" in claim
     assert "ReviewRun.id == target.run_id" in claim
@@ -1280,6 +1316,7 @@ async def test_ninth_migration_adds_and_removes_only_the_table_of_runs(
 
     assert after[0] == {"alembic_version", *APP_TABLES}
     assert before[0] == after[0] - {
+        "pull_requests",
         "review_runs",
         "consent_text_activations",
         *BUDGET_TABLES,
@@ -1298,6 +1335,9 @@ async def test_ninth_migration_adds_and_removes_only_the_table_of_runs(
         "status_known",
         "a_review_was_authorized",
         "origin_is_fixed",
+        # 0014: test_run_processing.py.
+        "pull_requests",
+        "only_go_forward",
         # 0011 and 0012: test_budget_*.py, test_model_prices.py, test_app_settings.py.
         *BUDGET_TABLES,
         *BUDGET_GUARDS,
@@ -1340,9 +1380,15 @@ async def test_ninth_migration_adds_and_removes_only_the_table_of_runs(
             "id",
         ],
         "ix_review_runs_installation_id_created_at": ["installation_id", "created_at"],
+        "ix_review_runs_repository_id_pull_request_number": [
+            "repository_id",
+            "pull_request_number",
+        ],
+        "ix_review_runs_open": ["id"],
     }
     assert {check["name"] for check in checks} == {
         "ck_review_runs_a_review_was_authorized",
+        "ck_review_runs_no_review_has_a_reason",
         "ck_review_runs_status_known",
         "ck_review_runs_pull_request_number_positive",
     }

@@ -29,6 +29,7 @@ a test did not explicitly mock fails, so no test can reach the real GitHub.
 
 import asyncio
 import io
+import os
 from collections.abc import AsyncIterator, Callable, Iterator
 from pathlib import Path
 from typing import Any
@@ -48,7 +49,7 @@ from app.core.logging import configure_logging
 from app.core.redis_client import create_redis
 from app.github.app_key import AppPrivateKey
 from app.main import create_app
-from support import connection_guard
+from support import connection_guard, network_guard
 from support.database import (
     START_COMMAND,
     TEST_DB_HOST,
@@ -64,6 +65,7 @@ from support.database import (
     verify_test_database,
 )
 from support.isolation import World, build_world
+from support.parts import leave_out_other_parts
 from support.redis import (
     TEST_REDIS_HOST,
     TEST_REDIS_PORT,
@@ -79,6 +81,8 @@ from support.redis import (
 # module is imported can connect elsewhere. If the guard cannot be installed,
 # this raises and no test runs at all.
 connection_guard.install()
+# And nothing at all outside this machine: no GitHub, no OpenAI.
+network_guard.install()
 
 # The two required passwords come from TEST_DB_SETTINGS and
 # TEST_REDIS_SETTINGS: the labelled dummy values of the test containers. The
@@ -95,12 +99,20 @@ TEST_DB_CONNECT_TIMEOUT = 5.0
 SettingsFactory = Callable[..., Settings]
 
 
-def pytest_collection_modifyitems(items: list[pytest.Item]) -> None:
+def pytest_collection_modifyitems(
+    config: pytest.Config, items: list[pytest.Item]
+) -> None:
     """Mark tests by the service they need: ``db`` and ``redis``.
 
     ``pytest -m "not db and not redis"`` can then leave them out reliably;
     nobody has to remember to add a marker by hand.
+
+    With ``CODESAGE_TEST_PART=2/4`` only the files of that part are kept: CI
+    runs the parts side by side.
     """
+    part = os.environ.get("CODESAGE_TEST_PART")
+    if part is not None:
+        config.hook.pytest_deselected(items=leave_out_other_parts(items, part))
     mark_database_tests(items)
     mark_redis_tests(items)
 
@@ -151,6 +163,10 @@ def _fail_on_refused_connections() -> Iterator[None]:
             "services. If the refusal is the point of the test, wrap that part "
             "in expecting_refusals() from support.connection_guard."
         )
+    problems += [
+        f"This test tried to reach {host}. Replace whoever is asked there."
+        for host in network_guard.take_unexpected()
+    ]
     lost = _repair_connection_guard()
     if lost:
         problems.append(

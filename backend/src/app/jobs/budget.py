@@ -18,7 +18,7 @@ from app.services.budget_settle import BudgetSettler
 
 log = structlog.get_logger(__name__)
 
-# Keys in the worker's context (see worker.py).
+# Keys in the worker's context (see review_worker.py).
 BUDGET_SETTLER = "budget_settler"
 UNSAVED_ANSWERS = "unsaved_answers"
 
