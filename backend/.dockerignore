@@ -6,6 +6,7 @@
 !pyproject.toml
 !uv.lock
 !README.md
+!alembic.ini
 !src/
 
 # Inside src/: no compiled leftovers from the host.

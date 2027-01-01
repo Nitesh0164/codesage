@@ -4,9 +4,13 @@
 # frontend run on the host (uv and Vite).
 #     docker compose up --detach --wait
 #
-# Production adds the services marked `profiles: ["prod"]`. They are a
-# skeleton until their images exist (Phase 9 and Phase 13).
-#     docker compose --profile prod up --detach
+# Production adds the services marked `profiles: ["prod"]` (docs/deploy.md).
+#     docker compose --profile prod up --detach --build
+#
+# What production cannot do without is refused when the containers START: by the
+# application itself (app.core.config) and by the command of caddy. A `:?` here would
+# not do: Compose checks it for every service of the file, also for those that are not
+# started, and then development would need the values of production.
 #
 # Isolation rules (enforced by backend/tests/test_compose_file.py):
 #   - project name, containers, volumes and networks are all `codesage`-named,
@@ -28,6 +32,81 @@ x-logging: &default-logging
   options:
     max-size: "10m"
     max-file: "3"
+
+# What the application reads, for the services that run it. A name without a
+# value is passed on from .env if it is there; if not, the default in the code counts.
+# A test compares this list with the settings. No value of a secret stands here.
+x-app-environment: &app-environment
+  APP_ENV: production
+  LOG_FORMAT: json
+  LOG_LEVEL:
+  API_HOST: 0.0.0.0
+  API_PORT: "8100"
+  APP_BASE_URL:
+  # Inside of Docker: the name of the service and its own port.
+  POSTGRES_HOST: postgres
+  POSTGRES_PORT: "5432"
+  POSTGRES_USER: "${POSTGRES_USER:-codesage}"
+  POSTGRES_DB: "${POSTGRES_DB:-codesage}"
+  POSTGRES_PASSWORD: "${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}"
+  REDIS_HOST: redis
+  REDIS_PORT: "6379"
+  REDIS_PASSWORD: "${REDIS_PASSWORD:?Set REDIS_PASSWORD in .env}"
+  GITHUB_APP_CLIENT_ID:
+  # Where the file is in the container. Where it is on the machine: `secrets` below.
+  GITHUB_APP_PRIVATE_KEY_PATH: /run/secrets/github_app_key
+  GITHUB_APP_SLUG:
+  GITHUB_APP_CLIENT_SECRET:
+  GITHUB_WEBHOOK_SECRET:
+  WEBHOOK_MAX_BODY_BYTES:
+  TOKEN_ENCRYPTION_KEYS:
+  SESSION_MAX_AGE_HOURS:
+  SESSION_IDLE_HOURS:
+  ACCESS_SYNC_INTERVAL_MINUTES:
+  ACCESS_MAX_AGE_MINUTES:
+  ADMIN_GITHUB_IDS:
+  CONSENT_TEXT_VERSION:
+  CONSENT_CHECK_MAX_REQUESTS:
+  # The key for it is not here: only review-worker gets it.
+  OPENAI_LIVE:
+  LLM_MODEL:
+  LLM_REASONING_EFFORT_REVIEW:
+  LLM_REASONING_EFFORT_TESTS:
+  LLM_MAX_INPUT_TOKENS_PER_CALL:
+  LLM_MAX_OUTPUT_TOKENS_PER_CALL:
+  LLM_MAX_INPUT_TOKENS_PER_RUN:
+  LLM_MAX_OUTPUT_TOKENS_PER_RUN:
+  LLM_AGENT_MAX_STEPS:
+  LANGFUSE_HOST:
+  LANGFUSE_PUBLIC_KEY:
+  LANGFUSE_SECRET_KEY:
+  BUDGET_GLOBAL_DAILY_USD:
+  BUDGET_GLOBAL_MONTHLY_USD:
+  BUDGET_ACCOUNT_MONTHLY_USD:
+  QUOTA_REVIEWS_PER_DAY:
+  QUOTA_REVIEWS_PER_MONTH:
+  REVIEW_MAX_FILES:
+  REVIEW_MAX_CHANGED_LINES:
+  REVIEW_MAX_DIFF_BYTES:
+  REVIEW_GENERATE_TESTS:
+
+# What the four services with the image of the backend have in common. Nothing can be
+# written but /tmp, which is in memory (the linters get their copies there).
+x-app: &app
+  profiles: ["prod"]
+  image: codesage_backend:local
+  build:
+    context: ./backend
+  secrets:
+    - github_app_key
+  read_only: true
+  tmpfs:
+    - /tmp:size=64m,mode=1777,noexec,nosuid,nodev
+  cap_drop:
+    - ALL
+  security_opt:
+    - no-new-privileges:true
+  logging: *default-logging
 
 services:
   # ---------------------------------------------------------------------------
@@ -137,61 +216,127 @@ services:
     logging: *default-logging
 
   # ---------------------------------------------------------------------------
-  # Production only. Skeleton: names, networks and limits are final; images,
-  # commands and environment are completed in Phase 9 and Phase 13.
+  # Production only
   # ---------------------------------------------------------------------------
+
+  # Brings the database up to date and ends. What needs the tables waits for it, and
+  # does not start if it fails.
+  migrate:
+    <<: *app
+    container_name: codesage_migrate
+    restart: "no"
+    command: ["alembic", "--config", "/app/alembic.ini", "upgrade", "head"]
+    # The way to the database and nothing else: no key, no secret of GitHub.
+    environment:
+      LOG_FORMAT: json
+      LOG_LEVEL:
+      POSTGRES_HOST: postgres
+      POSTGRES_PORT: "5432"
+      POSTGRES_USER: "${POSTGRES_USER:-codesage}"
+      POSTGRES_DB: "${POSTGRES_DB:-codesage}"
+      POSTGRES_PASSWORD: "${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}"
+    secrets: []
+    depends_on:
+      postgres:
+        condition: service_healthy
+    networks:
+      - backend
+    deploy:
+      resources:
+        limits:
+          cpus: "0.50"
+          memory: 256M
+
   api:
-    profiles: ["prod"]
-    image: codesage_backend:local
-    build:
-      context: ./backend
+    <<: *app
     container_name: codesage_api
     restart: unless-stopped
+    command: ["python", "-m", "app"]
+    environment:
+      <<: *app-environment
+      # The address of caddy below. Only from there X-Forwarded-For is believed.
+      TRUSTED_PROXY_IP: 172.30.241.2
+      # Nobody can sign in until the owner has set this in .env (docs/deploy.md).
+      PUBLIC_SIGN_IN_ENABLED:
     depends_on:
       postgres:
         condition: service_healthy
       redis:
         condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
+    healthcheck:
+      # Only "the process answers". Whether PostgreSQL and Redis do is in /ready: a
+      # restart of the API would not repair them.
+      test:
+        - CMD
+        - python
+        - -c
+        - "import urllib.request as r; r.urlopen('http://127.0.0.1:8100/api/v1/health', timeout=3)"
+      interval: 15s
+      timeout: 5s
+      retries: 3
+      start_period: 30s
+      start_interval: 2s
     # No published port: only Caddy can reach the API, over `edge`.
     networks:
-      - backend
-      - edge
-    security_opt:
-      - no-new-privileges:true
+      backend: {}
+      edge:
+        # Fixed as well. Otherwise it could be given the address of caddy.
+        ipv4_address: 172.30.241.3
     deploy:
       resources:
         limits:
           cpus: "1.00"
           memory: 512M
-    logging: *default-logging
 
   worker:
-    profiles: ["prod"]
-    image: codesage_backend:local
-    build:
-      context: ./backend
+    <<: *app
     container_name: codesage_worker
     restart: unless-stopped
-    depends_on:
+    command: ["python", "-m", "app.jobs.worker"]
+    environment: *app-environment
+    depends_on: &needs-database-and-redis
       postgres:
         condition: service_healthy
       redis:
         condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
     networks:
       - backend
-    security_opt:
-      - no-new-privileges:true
+    deploy:
+      resources:
+        limits:
+          cpus: "0.50"
+          memory: 512M
+
+  # Reads pull requests, asks the model, writes the reviews.
+  review-worker:
+    <<: *app
+    container_name: codesage_review_worker
+    restart: unless-stopped
+    command: ["python", "-m", "app.jobs.review_worker"]
+    environment:
+      <<: *app-environment
+      # The only container that calls the model. With OPENAI_LIVE=true and without this
+      # it does not start.
+      OPENAI_API_KEY:
+    depends_on: *needs-database-and-redis
+    # Before it ends it stores the answers that it still has in memory. They are paid.
+    stop_grace_period: 30s
+    networks:
+      - backend
     deploy:
       resources:
         limits:
           cpus: "1.00"
           memory: 768M
-    logging: *default-logging
 
   # There is no service for the sandbox worker. It has to start containers, and a
   # container that may talk to Docker is root on the machine without looking like it.
-  # So it is a process of the host (`uv run poe sandbox-worker`), and nothing in this
-  # file ever mounts the Docker socket.
+  # So it is a process of the host (infra/codesage-sandbox-worker.service), and nothing
+  # in this file ever mounts the Docker socket.
 
   egress-proxy:
     profiles: ["prod"]
@@ -205,9 +350,13 @@ services:
     # Deliberately NOT on `backend`: the proxy must never reach the database.
     networks:
       sandbox_egress:
-        # Fixed, because the firewall of the host names it (infra/sandbox-firewall.sh).
+        # Fixed: the firewall of the host (infra/sandbox-firewall.sh) and the sandbox
+        # (app/sandbox/specs.py) name it.
         ipv4_address: 172.30.240.2
       egress_out: {}
+    read_only: true
+    cap_drop:
+      - ALL
     security_opt:
       - no-new-privileges:true
     deploy:
@@ -217,13 +366,42 @@ services:
           memory: 256M
     logging: *default-logging
 
+  # Caddy with the built frontend in it (frontend/Dockerfile, frontend/Caddyfile).
   caddy:
     profiles: ["prod"]
-    image: caddy:2.11.9-alpine
+    image: codesage_caddy:local
+    build:
+      context: ./frontend
     container_name: codesage_caddy
     restart: unless-stopped
+    environment:
+      APP_BASE_URL: "${APP_BASE_URL:-}"
+      WEBHOOK_MAX_BODY_BYTES: "${WEBHOOK_MAX_BODY_BYTES:-1048576}"
+    # Caddy would serve http for an address with http://, and everything for an empty one.
+    command:
+      - sh
+      - -ec
+      - |
+        case "$$APP_BASE_URL" in
+          https://*) domain="$${APP_BASE_URL#https://}" ;;
+          *) domain="" ;;
+        esac
+        case "$$domain" in
+          "" | [.-]* | *[.-] | *[!a-z0-9.-]*)
+            echo "APP_BASE_URL must be https://<domain>, without a port or a path" >&2
+            exit 1 ;;
+        esac
+        exec caddy run --config /etc/caddy/Caddyfile --adapter caddyfile
     depends_on:
-      - api
+      api:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "nc", "-z", "127.0.0.1", "443"]
+      interval: 15s
+      timeout: 5s
+      retries: 3
+      start_period: 15s
+      start_interval: 2s
     # The only service reachable from the internet.
     ports:
       - "80:80"
@@ -233,7 +411,14 @@ services:
       - caddy_config:/config
     # Only `edge`: the public entry point cannot open a database connection.
     networks:
-      - edge
+      edge:
+        # Fixed, because the API believes this address (TRUSTED_PROXY_IP above).
+        ipv4_address: 172.30.241.2
+    read_only: true
+    tmpfs:
+      - /tmp:size=16m,mode=1777,noexec,nosuid,nodev
+    cap_drop:
+      - ALL
     security_opt:
       - no-new-privileges:true
     deploy:
@@ -255,6 +440,13 @@ volumes:
   caddy_config:
     name: codesage_caddy_config
 
+secrets:
+  # The private key of the GitHub App: a file of the machine, outside of the repository,
+  # that group 10001 may read. Mounted read-only. Without the setting there is no such
+  # file, and nothing that needs it starts.
+  github_app_key:
+    file: "${GITHUB_APP_PRIVATE_KEY_PATH:-/GITHUB_APP_PRIVATE_KEY_PATH_is_not_set}"
+
 networks:
   # API, workers, PostgreSQL, Redis.
   backend:
@@ -262,6 +454,9 @@ networks:
   # Caddy <-> API only.
   edge:
     name: codesage_edge
+    ipam:
+      config:
+        - subnet: 172.30.241.0/29
   # Dependency-install containers. `internal: true` = Docker gives this
   # network no route to the outside world. The proxy is the only way out.
   sandbox_egress:

@@ -8,7 +8,7 @@ from typing import Any
 import pytest
 from pydantic import ValidationError
 
-from app.core.config import Environment, Settings, get_settings
+from app.core.config import DatabaseSettings, Environment, Settings, get_settings
 from app.services.review_quota import QuotaDefaults
 from support.database import TEST_DB_SETTINGS
 from support.keys import DUMMY_KEY
@@ -314,11 +314,36 @@ def test_an_empty_openai_key_means_none(
 
 
 @pytest.mark.parametrize("value", [None, "", "  "])
-def test_live_calls_without_a_key_stop_the_start(
+def test_live_calls_without_a_key_are_no_mistake_of_the_settings(
     make_settings: SettingsFactory, value: str | None
 ) -> None:
-    with pytest.raises(ValidationError, match="OPENAI_LIVE=true needs OPENAI_API_KEY"):
-        make_settings(openai_live=True, openai_api_key=value)
+    """The API shows the switch and has no key. Who needs the key does not start:
+    ``test_llm_openai``."""
+    settings = make_settings(openai_live=True, openai_api_key=value)
+    assert settings.openai_live and settings.openai_api_key is None
+
+
+def test_the_migrations_need_the_database_and_nothing_else(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    assert set(DatabaseSettings.model_fields) == {
+        "log_level",
+        "log_format",
+        "postgres_host",
+        "postgres_port",
+        "postgres_user",
+        "postgres_db",
+        "postgres_password",
+    }
+    with pytest.raises(ValidationError, match="postgres_password"):
+        DatabaseSettings()
+    monkeypatch.setenv("POSTGRES_PASSWORD", "short")
+    with pytest.raises(ValidationError, match="at least 32 characters"):
+        DatabaseSettings()
+    monkeypatch.setenv("POSTGRES_PASSWORD", "x" * 32)
+    # What would be refused as a setting of the application is not even looked at.
+    monkeypatch.setenv("APP_ENV", "production")
+    assert DatabaseSettings().postgres_db == "codesage"
 
 
 def test_the_openai_key_is_never_shown(make_settings: SettingsFactory) -> None:

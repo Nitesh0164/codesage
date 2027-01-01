@@ -8,7 +8,8 @@ that fails the build when someone breaks the rule later:
 - a memory and a CPU limit on every service;
 - the network layout that keeps the database away from the internet and
   from the sandbox;
-- passwords that are required and never part of a command line.
+- passwords that are required and never part of a command line;
+- production: what runs, with which settings, and without any right it does not need.
 """
 
 import re
@@ -19,19 +20,26 @@ from typing import Any
 import pytest
 import yaml
 
+from app.core.config import DatabaseSettings, Settings
+from app.sandbox import specs
+
 COMPOSE_FILE = Path(__file__).resolve().parents[2] / "docker-compose.yml"
 
 PREFIX = "codesage_"
 
 DEV_SERVICES = {"postgres", "redis"}
-PROD_SERVICES = {"api", "worker", "egress-proxy", "caddy"}
+# With the image of the backend.
+APP_SERVICES = {"migrate", "api", "worker", "review-worker"}
+PROD_SERVICES = APP_SERVICES | {"egress-proxy", "caddy"}
 
 # Which service may talk on which network. This table IS the network design.
 EXPECTED_NETWORKS = {
     "postgres": {"backend"},
     "redis": {"backend"},
+    "migrate": {"backend"},
     "api": {"backend", "edge"},
     "worker": {"backend"},
+    "review-worker": {"backend"},
     "egress-proxy": {"sandbox_egress", "egress_out"},
     "caddy": {"edge"},
 }
@@ -226,6 +234,13 @@ def test_the_firewall_names_the_addresses_of_this_file() -> None:
     proxy = SERVICES["egress-proxy"]["networks"]["sandbox_egress"]["ipv4_address"]
     assert f"\nSUBNET={pool['subnet']}\n" in script
     assert f"\nPROXY={proxy}\n" in script
+    # The sandbox asks the proxy by this address as well, and so does the check.
+    assert f"http://{proxy}:3128" == specs.PROXY
+    assert NETWORKS["sandbox_egress"]["name"] == specs.NETWORK
+    egress = (COMPOSE_FILE.parent / "infra/check-egress.py").read_text("utf-8")
+    assert f'PROXY = ("{proxy}", 3128)' in egress
+    for inside in ("api", "caddy"):
+        assert SERVICES[inside]["networks"]["edge"]["ipv4_address"] in egress
     assert ip_address(proxy) in ip_network(pool["subnet"])
 
 
@@ -259,6 +274,149 @@ def test_compose_never_expands_variables_into_a_command_line(name: str) -> None:
         # Anything Compose expands here would be visible in `docker ps` and
         # `docker inspect`. Variables must be written as `$$NAME`.
         assert not COMPOSE_INTERPOLATION.search(text), f"{name}: {text!r}"
+
+
+# --- Production ----------------------------------------------------------------
+
+
+@pytest.mark.parametrize("name", sorted(PROD_SERVICES))
+def test_production_services_can_write_nothing_and_have_no_capability(
+    name: str,
+) -> None:
+    service = SERVICES[name]
+    assert service["read_only"] is True
+    assert service["cap_drop"] == ["ALL"]
+    # Only memory is writable, and nothing in it can be started.
+    for mount in service.get("tmpfs", []):
+        path, options = mount.split(":")
+        assert path == "/tmp"  # noqa: S108
+        assert {"noexec", "nosuid", "nodev"} <= set(options.split(","))
+    # Nobody raises that again with a user of its own.
+    assert "user" not in service
+
+
+def test_the_migrations_get_the_way_to_the_database_and_nothing_else() -> None:
+    environment = SERVICES["migrate"]["environment"]
+    assert set(environment) == {key.upper() for key in DatabaseSettings.model_fields}
+    assert (environment["POSTGRES_HOST"], environment["POSTGRES_PORT"]) == (
+        "postgres",
+        "5432",
+    )
+    assert SERVICES["migrate"]["secrets"] == []
+
+
+@pytest.mark.parametrize("name", sorted(APP_SERVICES - {"migrate"}))
+def test_the_application_gets_every_setting(name: str) -> None:
+    """A setting that is forgotten here would silently keep its default."""
+    environment = SERVICES[name]["environment"]
+    only_one = {
+        "api": {"TRUSTED_PROXY_IP", "PUBLIC_SIGN_IN_ENABLED"},
+        # Who calls the model. The others start without it, whatever OPENAI_LIVE says.
+        "review-worker": {"OPENAI_API_KEY"},
+    }
+    expected = {field.upper() for field in Settings.model_fields}
+    special = set().union(*only_one.values())
+    assert special <= expected
+    assert set(environment) == expected - special | only_one.get(name, set())
+    assert environment["APP_ENV"] == "production"
+    assert (environment["POSTGRES_HOST"], environment["POSTGRES_PORT"]) == (
+        "postgres",
+        "5432",
+    )
+    assert (environment["REDIS_HOST"], environment["REDIS_PORT"]) == ("redis", "6379")
+
+
+@pytest.mark.parametrize("name", sorted(APP_SERVICES))
+def test_no_value_of_a_secret_or_a_switch_stands_in_the_file(name: str) -> None:
+    environment = SERVICES[name]["environment"]
+    for key in (
+        "GITHUB_APP_CLIENT_SECRET",
+        "GITHUB_WEBHOOK_SECRET",
+        "TOKEN_ENCRYPTION_KEYS",
+        "OPENAI_API_KEY",
+        "LANGFUSE_SECRET_KEY",
+        # What costs money or opens something: from .env of the owner only.
+        "OPENAI_LIVE",
+        "REVIEW_GENERATE_TESTS",
+        "PUBLIC_SIGN_IN_ENABLED",
+        # Required in production, and the application refuses to start without.
+        "APP_BASE_URL",
+        "GITHUB_APP_CLIENT_ID",
+    ):
+        # No value: passed on from .env, or not set at all.
+        assert environment.get(key) is None, key
+
+
+def test_the_key_of_the_app_is_a_file_that_only_the_application_gets() -> None:
+    (secret,) = COMPOSE["secrets"].items()
+    assert secret == (
+        "github_app_key",
+        {
+            # If it is not set, a path that says so in the error of Docker.
+            "file": "${GITHUB_APP_PRIVATE_KEY_PATH"
+            ":-/GITHUB_APP_PRIVATE_KEY_PATH_is_not_set}"
+        },
+    )
+    for name, service in SERVICES.items():
+        expected = ["github_app_key"] if name in APP_SERVICES - {"migrate"} else []
+        assert service.get("secrets", []) == expected, name
+        if expected:
+            path = service["environment"]["GITHUB_APP_PRIVATE_KEY_PATH"]
+            assert path == "/run/secrets/github_app_key"
+
+
+def test_what_each_service_runs() -> None:
+    commands = {name: SERVICES[name]["command"] for name in APP_SERVICES}
+    assert commands == {
+        "migrate": ["alembic", "--config", "/app/alembic.ini", "upgrade", "head"],
+        "api": ["python", "-m", "app"],
+        "worker": ["python", "-m", "app.jobs.worker"],
+        "review-worker": ["python", "-m", "app.jobs.review_worker"],
+    }
+    # It stores answers that were paid before it ends (LAST_TRY_SECONDS).
+    assert SERVICES["review-worker"]["stop_grace_period"] == "30s"
+
+
+def test_nothing_starts_before_the_migrations_are_done() -> None:
+    assert SERVICES["migrate"]["restart"] == "no"
+    for name in APP_SERVICES - {"migrate"}:
+        needs = SERVICES[name]["depends_on"]
+        assert needs["migrate"] == {"condition": "service_completed_successfully"}
+        for store in ("postgres", "redis"):
+            assert needs[store] == {"condition": "service_healthy"}
+    assert SERVICES["caddy"]["depends_on"] == {"api": {"condition": "service_healthy"}}
+
+
+def test_only_the_address_of_caddy_is_believed() -> None:
+    addresses = {
+        name: SERVICES[name]["networks"]["edge"]["ipv4_address"]
+        for name in ("api", "caddy")
+    }
+    assert SERVICES["api"]["environment"]["TRUSTED_PROXY_IP"] == addresses["caddy"]
+    # Both are fixed, so nobody can be given the one of caddy by chance.
+    assert addresses["api"] != addresses["caddy"]
+    (pool,) = NETWORKS["edge"]["ipam"]["config"]
+    for address in addresses.values():
+        assert ip_address(address) in ip_network(pool["subnet"])
+    (sandbox,) = NETWORKS["sandbox_egress"]["ipam"]["config"]
+    assert not ip_network(pool["subnet"]).overlaps(ip_network(sandbox["subnet"]))
+
+
+def test_caddy_gets_no_secret_and_checks_its_address() -> None:
+    caddy = SERVICES["caddy"]
+    assert set(caddy["environment"]) == {"APP_BASE_URL", "WEBHOOK_MAX_BODY_BYTES"}
+    default = Settings.model_fields["webhook_max_body_bytes"].default
+    assert caddy["environment"]["WEBHOOK_MAX_BODY_BYTES"] == (
+        f"${{WEBHOOK_MAX_BODY_BYTES:-{default}}}"
+    )
+    script = caddy["command"][2]
+    assert script.index("exit 1") < script.index("exec caddy run")
+
+
+def test_development_needs_no_value_of_production() -> None:
+    """Compose checks `:?` in the whole file, also for services it does not start."""
+    required = re.findall(r"\$\{([A-Z_]+):\?", COMPOSE_FILE.read_text("utf-8"))
+    assert set(required) == {"POSTGRES_PASSWORD", "REDIS_PASSWORD"}
 
 
 @pytest.mark.parametrize("name", sorted(DEV_SERVICES))

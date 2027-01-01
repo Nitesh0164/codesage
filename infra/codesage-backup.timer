@@ -1,0 +1,11 @@
+[Unit]
+Description=CodeSage database backup, every night
+
+[Timer]
+OnCalendar=*-*-* 02:30:00
+RandomizedDelaySec=15min
+# Was the machine off at that time, it is done at the next start.
+Persistent=true
+
+[Install]
+WantedBy=timers.target

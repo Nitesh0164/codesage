@@ -14,7 +14,7 @@ import asyncio
 from alembic import context
 from sqlalchemy import Connection
 
-from app.core.config import get_settings
+from app.core.config import DatabaseSettings
 from app.core.database import create_engine
 from app.core.logging import configure_logging
 from app.models import Base
@@ -37,7 +37,8 @@ def run_migrations(connection: Connection) -> None:
 
 
 async def run_with_settings() -> None:
-    settings = get_settings()
+    # Not all settings: in production this process has no other secret.
+    settings = DatabaseSettings()
     # Alembic reports through the standard logging module; this sends its
     # lines through the same redacting logger as everything else.
     configure_logging(settings.log_level, settings.log_format)

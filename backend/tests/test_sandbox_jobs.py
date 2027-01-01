@@ -7,6 +7,7 @@ from typing import Any
 import pytest
 from structlog.testing import capture_logs
 
+from app.core.config import Environment
 from app.jobs import sandbox_worker
 from app.jobs.queue import (
     REVIEW_QUEUE,
@@ -196,6 +197,25 @@ async def test_it_starts_and_stops_without_docker(
     assert ctx["keep_storing"].cancelled()
     if configured:
         assert (tracer.events, provider.events) == (["start", "closed"], ["closed"])
+
+
+@pytest.mark.parametrize(
+    ("app_env", "runtime"), [("production", "runsc"), ("local", "runc")]
+)
+async def test_the_start_says_how_the_tests_will_be_run(
+    make_settings: Any, app_env: str, runtime: str
+) -> None:
+    settings = make_settings().model_copy(update={"app_env": Environment(app_env)})
+    ctx: dict[str, Any] = {"settings": settings, "redis": Redis()}
+    with capture_logs() as logs:
+        await startup(ctx)
+    await shutdown(ctx)
+    assert logs[0] == {
+        "event": "sandbox_worker_started",
+        "log_level": "info",
+        "app_env": app_env,
+        "runtime": runtime,
+    }
 
 
 async def test_a_start_that_failed_can_be_stopped() -> None:

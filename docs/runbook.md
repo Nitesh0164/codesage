@@ -119,3 +119,136 @@ ALTER TABLE budget_periods ENABLE TRIGGER budget_periods_guard;
    `budget_clean_up_failed`.
 4. Lift the emergency stop on the administration page.
 5. Write into `NOTES.md` what the difference was and where it came from.
+
+## Restoring a backup
+
+### What that means
+
+A backup is the database as it was. With it comes back what was ended since then:
+
+- consents that somebody has withdrawn, and approvals for the sandbox that were taken away;
+- sessions of people who signed out, and people who revoked CodeSage at GitHub;
+- the switches as they were. An emergency stop that was pressed later is not in it;
+- an old price of the model, and quotas as they were before an administrator lowered them;
+- less spending than there really was, so the budgets would allow it a second time;
+- code that was deleted after 30 days. The worker deletes it again within an hour.
+
+So nothing is started until `infra/after-restore.sql` has closed all of it. Afterwards
+**every repository needs a new consent, everybody signs in again, nobody new gets in, and
+nothing can be spent before the next month (UTC) begins.** The last one cannot be shortened: PostgreSQL lets
+nobody raise a limit within its month, and this file never tells you to switch that off.
+
+The owner decides this, and does it. If only single rows are wrong, do not restore.
+
+These commands are for the server (`docs/deploy.md`), in `/opt/codesage`. The backup is
+restored under another name and gets the real one only when it is closed. The present
+database is kept until the end.
+
+### 1. Stop everything that writes
+
+`disable`, so that a restart of the machine in between starts nothing:
+
+```sh
+sudo systemctl disable --now codesage-sandbox-worker
+sudo systemctl disable --now codesage-backup.timer
+sudo docker compose --profile prod stop caddy api worker review-worker
+```
+
+Without the sandbox the first service does not exist; then leave it out everywhere below.
+Look at the usage page of the OpenAI dashboard now and write down what this month did cost.
+
+Put the two files aside that are needed later. An older version may not have them:
+
+```sh
+sudo cp infra/after-restore.sql infra/backup-postgres.sh /root/
+```
+
+Only then, if you also go back to an older version of CodeSage, check it out.
+
+### 2. Restore under another name
+
+```sh
+sudo docker exec codesage_postgres createdb -U codesage codesage_restored
+sudo gpg --batch --pinentry-mode loopback --passphrase-file /etc/codesage/backup.key --decrypt /var/backups/codesage/<file> | sudo docker exec -i codesage_postgres pg_restore -U codesage -d codesage_restored --exit-on-error --single-transaction
+```
+
+If this or step 3 fails, nothing has happened to the real database yet: drop
+`codesage_restored`, go back to the version that was running, and continue with step 4.
+
+### 3. Bring it up to date, close everything, and only then change the names
+
+```sh
+sudo docker compose --profile prod run --rm --build -e POSTGRES_DB=codesage_restored migrate
+sudo cat /root/after-restore.sql | sudo docker exec -i codesage_postgres psql -v ON_ERROR_STOP=1 -U codesage -d codesage_restored
+```
+
+The last line has to be `COMMIT`. If there is an error, the file has changed nothing, and
+**the names stay as they are.** (An error about a column that does not exist: this version
+is older than the file. Then do not start it.) It can be run again as often as you like.
+
+Both names in one transaction:
+
+```sh
+sudo docker exec codesage_postgres psql -v ON_ERROR_STOP=1 --single-transaction -U codesage -d postgres -c "ALTER DATABASE codesage RENAME TO codesage_before_restore" -c "ALTER DATABASE codesage_restored RENAME TO codesage"
+```
+
+### 4. Start
+
+Everything is built again, so that no image is of another version than the files:
+
+```sh
+sudo docker compose --profile prod up --detach --build --wait
+sudo docker build --tag codesage_sandbox:local sandbox-image
+(cd backend && sudo env UV_PYTHON_INSTALL_DIR=/opt/codesage-python uv sync --frozen --no-dev)
+sudo systemctl enable --now codesage-sandbox-worker
+sudo systemctl enable --now codesage-backup.timer
+```
+
+The second and the third line are for the sandbox only.
+
+### 5. Open it again, one by one
+
+1. Look at what administrators have changed since the backup, and do it again where it still
+   counts: **quotas that were lowered**, above all.
+
+   ```sh
+   sudo docker exec codesage_postgres psql -U codesage -d codesage_before_restore -c "SELECT occurred_at, action, target_type, target_id, old_value, new_value FROM audit_log WHERE new_value IS NOT NULL ORDER BY id DESC LIMIT 50"
+   ```
+
+2. Compare the month in the books with what you wrote down in step 1. The difference is
+   money that CodeSage does not know of. Write it into `NOTES.md`.
+3. Tell the administrators of the repositories that their consent is needed again. In the
+   table it ended with the reason `repository_removed`: there is no reason of its own for a
+   backup.
+4. Approve repositories for the sandbox again, each after a look.
+5. Open CodeSage for new people on the admin page, if it was open.
+6. **The price, before the emergency stop is lifted.** The one of the backup is in force
+   again, and nothing says so. With a price that is too low every budget allows too much.
+   Show it, compare it with OpenAI's page, and enter it again if anything differs (`--help`
+   explains it):
+
+   ```sh
+   sudo docker compose --profile prod exec api python -m app.cli.model_prices
+   ```
+
+7. **Not before the next month (UTC):** lift the emergency stop and switch AI on. Earlier
+   it does no harm, but every review ends without an answer.
+
+### 6. Keep the old database for 30 days, encrypted
+
+`codesage_before_restore` is the only record of what happened after the backup: who withdrew
+a consent, and what was spent. Make an encrypted copy of it. It has a folder of its own, so
+the nightly backup does not delete it:
+
+```sh
+sudo env BACKUP_KEY_FILE=/etc/codesage/backup.key BACKUP_DIR=/var/backups/codesage-before-restore BACKUP_DATABASE=codesage_before_restore sh /root/backup-postgres.sh
+```
+
+Only if it ends with `backup:` and the name of the file, drop the database:
+
+```sh
+sudo docker exec codesage_postgres dropdb -U codesage codesage_before_restore
+```
+
+**After 30 days delete the folder `/var/backups/codesage-before-restore`.** Write the day
+into your calendar: nothing does it by itself, and the data of people is in it.

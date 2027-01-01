@@ -43,7 +43,7 @@ from fastapi import FastAPI
 from redis.asyncio import Redis
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 
-from app.core.config import Settings, get_settings
+from app.core.config import DatabaseSettings, Settings, get_settings
 from app.core.database import create_engine, create_session_factory
 from app.core.logging import configure_logging
 from app.core.redis_client import create_redis
@@ -181,7 +181,8 @@ def _isolate_settings(
     _fail_on_refused_connections: None, monkeypatch: pytest.MonkeyPatch
 ) -> Iterator[None]:
     # 1. Settings() must not look for a .env file.
-    monkeypatch.setitem(Settings.model_config, "env_file", None)
+    for kind in (Settings, DatabaseSettings):
+        monkeypatch.setitem(kind.model_config, "env_file", None)
     # 2. Settings() must not see variables from the developer's shell.
     for field_name in Settings.model_fields:
         monkeypatch.delenv(field_name.upper(), raising=False)

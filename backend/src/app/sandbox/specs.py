@@ -15,9 +15,12 @@ NAME_PREFIX = "codesage_sandbox_"
 LABEL = "codesage.sandbox"
 RUN_LABEL = "codesage.sandbox.run"
 
-# Made by docker-compose.yml.
+# Made by docker-compose.yml. The proxy by its address (fixed there, a test compares
+# them) and not by its name: the DNS server of Docker, which would know the name, cannot
+# be counted on under gVisor. Nothing in there needs another name: the proxy looks up
+# the two that are allowed.
 NETWORK = "codesage_sandbox_egress"
-PROXY = "http://codesage_egress_proxy:3128"
+PROXY = "http://172.30.240.2:3128"
 
 USER = "10001:10001"
 MEMORY_BYTES = 512 * 1024 * 1024

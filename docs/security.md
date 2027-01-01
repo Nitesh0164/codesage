@@ -192,8 +192,10 @@ Both have 512 MB, one processor and 128 processes at most, a user without rights
 capabilities, a read-only system and none of our secrets. All of this is in
 `app/sandbox/specs.py`. In production the containers need gVisor; without
 it none starts, and no setting changes that (`runtime_for` in the same file). A second
-wall, a firewall rule for the server, is `infra/sandbox-firewall.sh`. Somebody has to run
-it after every restart of the machine.
+wall, firewall rules for the server, is `infra/sandbox-firewall.sh`. A service sets them
+again after every start of Docker (`infra/codesage-firewall.service`), and the worker of the
+sandbox looks for them and does not start without them. One of them keeps all containers, not only those of
+the sandbox, away from the metadata service of a cloud machine.
 
 **What each wall does not protect against** (the full list is in
 `app/sandbox/__init__.py`):
@@ -214,6 +216,28 @@ it after every restart of the machine.
 
 ## Known limits, accepted for now
 
+- **CodeSage talks to PostgreSQL as its superuser**, the one that the image makes
+  (`docker-compose.yml`). The triggers hold against mistakes in the code: a consent that is
+  rewritten, a budget that is passed, a record that is deleted. They do **not** hold against
+  somebody who can send SQL of their own, through a hole in the application or with the
+  password. A superuser can switch every trigger off, change the audit log, and start
+  programs inside of the container of the database. A role with fewer rights for the
+  application, and another one for the migrations, is the way out and is not built yet.
+- **For some seconds after a start of the machine the firewall rules are missing.** Docker
+  starts the containers, and the rules come right after it
+  (`infra/codesage-firewall.service`). In that time a container could ask the metadata
+  service of the machine; its old version is switched off for that reason too
+  (`docs/deploy.md`, step 1). Code of a repository does not run then: the worker of the
+  sandbox starts after the rules.
+- **The other containers can reach what listens on the server itself**, for example SSH. Only
+  the network of the sandbox is kept away from it (`INPUT` in `infra/sandbox-firewall.sh`).
+  The others run our own code and nothing of a repository, and two of their networks have
+  no fixed addresses that a rule could name. PostgreSQL and Redis are published on
+  127.0.0.1 only. Somebody who has taken over one of these containers could try SSH, and
+  that needs a key.
+- **The key for OpenAI** is given only to the two processes that call the model. The
+  migrations get no secret but the password of the database (`docker-compose.yml`). But the
+  other secrets are with all three long-running services, also where one needs fewer.
 - `/api/v1/admin` without a slash at the end answers with a redirect (307). It shows
   that there is an admin area, and nothing of it.
 - A signed-in user without admin rights who sends a changing request without the CSRF

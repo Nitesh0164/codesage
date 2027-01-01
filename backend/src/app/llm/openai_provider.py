@@ -128,11 +128,17 @@ class OpenAIProvider:
 
 
 def build_live_provider(settings: Settings) -> Provider | None:
-    """None unless real calls are switched on and there is a key. Then the client
-    refuses every real call. The switch in the database is asked for every call."""
-    key = settings.openai_api_key
-    if settings.openai_live is not True or key is None:
+    """None unless real calls are switched on. Then the client refuses every real call.
+    The switch in the database is asked for every call.
+
+    Called when a worker starts. If real calls are on and it has no key, it does not
+    start, so it never takes a review that it could not do. This is asked here and not
+    in the settings: the API shows that real calls are on, and has no key."""
+    if settings.openai_live is not True:
         return None
+    key = settings.openai_api_key
+    if key is None:
+        raise ValueError("OPENAI_LIVE=true needs OPENAI_API_KEY, which is not set")
     return OpenAIProvider(key)
 
 

@@ -172,16 +172,14 @@ What protects it:
   for the outcome: no code, state, cookie value, secret or token.
 
 A sign-in that fails ends on `/login?error=<word>`, where the word is one
-of `state_invalid`, `access_denied`, `github_error`, `unavailable`.
+of `state_invalid`, `access_denied`, `github_error`, `unavailable`, `signups_closed`.
 
 Limits for now:
 
-- **Local only.** The sign-in routes, `/api/v1/me` and `/auth/logout`
-  answer 404 in production and for any `APP_BASE_URL` that is not this
-  machine. They are open to anyone who can reach them and each sign-in
-  writes to Redis and PostgreSQL, so they stay local until
-  the deployment names the proxy whose client addresses can be trusted
-  (see "Rate limits").
+- **Closed in production.** The sign-in routes, `/api/v1/me` and `/auth/logout`
+  answer 404 there, and for any `APP_BASE_URL` that is not this machine. Only
+  `PUBLIC_SIGN_IN_ENABLED=true` opens them. It needs production, https and
+  `TRUSTED_PROXY_IP`, otherwise nothing starts. When and how: `docs/deploy.md`, step 9.
 - The stored GitHub tokens are used and renewed by the access sync
   (see "Repository access" below), never by a route.
 - One sign-in at a time per browser: starting a second one replaces the

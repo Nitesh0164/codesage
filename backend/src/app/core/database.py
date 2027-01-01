@@ -12,7 +12,7 @@ from sqlalchemy.ext.asyncio import (
     create_async_engine,
 )
 
-from app.core.config import Settings
+from app.core.config import DatabaseSettings
 
 # A transaction that is open and does nothing for this long is ended by
 # PostgreSQL. Without it, one stuck process could hold a budget row, or keep the
@@ -24,7 +24,7 @@ IDLE_IN_TRANSACTION_SECONDS = 60
 COMMAND_TIMEOUT_SECONDS = 60
 
 
-def create_engine(settings: Settings) -> AsyncEngine:
+def create_engine(settings: DatabaseSettings) -> AsyncEngine:
     # URL.create takes the parts separately, so a password with special
     # characters needs no escaping, and printing the URL shows `***`.
     url = URL.create(

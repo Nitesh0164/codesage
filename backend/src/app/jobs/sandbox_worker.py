@@ -18,6 +18,7 @@ import asyncio
 import contextlib
 from typing import Any
 
+import structlog
 from arq.cron import cron
 from arq.worker import Worker, func
 
@@ -48,11 +49,14 @@ from app.llm.openai_provider import build_live_provider
 from app.llm.tracing import build_tracer
 from app.repositories.budgets import BudgetLimits
 from app.sandbox.docker_engine import connect
+from app.sandbox.specs import runtime_for
 from app.services.budget import UnsavedAnswers
 from app.services.budget_reserve import BudgetGate
 from app.services.budget_settle import BudgetSettler
 from app.services.consents import ConsentService
 from app.services.sandbox_runs import EXECUTION_TIMEOUT, SandboxRuns
+
+log = structlog.stdlib.get_logger(__name__)
 
 LIVE_PROVIDER = "live_provider"
 TRACER = "tracer"
@@ -68,6 +72,16 @@ async def startup(ctx: dict[str, Any]) -> None:
     """Build what the jobs need, once per process. Nothing is connected here, neither
     to Docker."""
     settings: Settings = ctx["settings"]
+    # Nobody would notice otherwise that a server runs the tests without gVisor.
+    log.info(
+        "sandbox_worker_started",
+        app_env=settings.app_env.value,
+        runtime=runtime_for(settings.app_env),
+    )
+    # First: without the key that it needs this ends the start. None as long as real
+    # calls are off. Nothing connects before the first call.
+    live_provider = build_live_provider(settings)
+    ctx[LIVE_PROVIDER] = live_provider
     consent_service = ConsentService(text_version=settings.consent_text_version)
     # One for the whole process: what GitHub tells one client, all of them respect.
     github_limits = RateLimits(ctx["redis"])
@@ -80,9 +94,6 @@ async def startup(ctx: dict[str, Any]) -> None:
     ctx[UNSAVED_ANSWERS] = unsaved
     settler = BudgetSettler(session_factory, unsaved=unsaved)
     ctx[BUDGET_SETTLER] = settler
-    # None as long as real calls are off. Nothing connects before the first call.
-    live_provider = build_live_provider(settings)
-    ctx[LIVE_PROVIDER] = live_provider
     tracer = build_tracer(settings)
     ctx[TRACER] = tracer
     if tracer is not None:

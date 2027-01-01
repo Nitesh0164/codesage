@@ -1,4 +1,4 @@
-"""Development entry point: ``python -m app`` (or ``uv run poe dev``).
+"""Entry point of the API: ``python -m app`` (or ``uv run poe dev``).
 
 Starts uvicorn with the host and port from the settings, so the port is
 defined in exactly one place.
@@ -51,8 +51,8 @@ def main() -> None:
         # Watch only our package, not the whole repository.
         reload_dirs=[str(Path(__file__).resolve().parent)] if reload else None,
         # Uvicorn would believe an X-Forwarded-For header from 127.0.0.1, and a
-        # caller could choose the address it is counted under (rate limits).
-        # Phase 13 puts Caddy in front and has to name it here.
+        # caller could choose the address it is counted under. Which proxy is
+        # believed is decided in one place only (app.api.rate_limits).
         proxy_headers=False,
         # No uvicorn access log: it prints the query string of every request.
         access_log=False,

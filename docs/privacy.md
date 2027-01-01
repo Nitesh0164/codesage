@@ -109,9 +109,13 @@ of the last sign-in step is stored: no user, no token, no session
 authorized, until you remove it there.
 
 "No end" means: today nothing deletes it by itself. The worker deletes once an hour, so 30
-days can be an hour more (`app/jobs/retention.py`), and longer if it does not run. A copy
-of the database that somebody made before (`docs/runbook.md`) is not touched by any of
-this.
+days can be an hour more (`app/jobs/retention.py`), and longer if it does not run.
+
+**Backups keep everything longer.** Nothing is deleted inside of a copy of the database. The
+server makes one every night, encrypted, and keeps 14 (`infra/backup-postgres.sh`). So code
+that was deleted after 30 days is in the backups for up to 14 more days, and longer in a
+copy that somebody took away by hand. If a backup is ever restored, all consents end and
+have to be given again, and an encrypted copy of the database before is kept for 30 days (`infra/after-restore.sql`, `docs/runbook.md`).
 
 While a review runs, its code is in memory (`app/services/pull_reader.py`). ruff and
 bandit get a copy in a temporary folder that is deleted afterwards

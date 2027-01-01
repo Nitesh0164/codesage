@@ -7600,3 +7600,185 @@ browser -> Vite (later Caddy) -> API -> services -> PostgreSQL
 - why the browser holds no token, and what CSRF is
 - what happens between a click on "Withdraw consent" and the new page
 - why hiding a button is not security
+
+## 2027-01-02 - Phase 12: hardening
+
+### Built
+
+- 12.1 and 12.3 came with Phase 9, 12.2 with Phase 7. New here: the security review and its
+  ten findings, all about the way onto a server
+
+### Files
+
+- `infra/after-restore.sql`, `docs/runbook.md`: a restored backup opens nothing again
+- `app/llm/openai_provider.py`, `app/jobs/*_worker.py`: who has the OpenAI key
+
+### How it works
+
+```text
+restore -> everything stopped -> after-restore.sql (one transaction, triggers on)
+        -> no consent, no session, no approval, AI off, no money left for this month
+```
+
+### Key concepts
+
+- **A backup is a time machine for rights.** It brings back every consent that was withdrawn
+  since. So restoring is not only a question of data.
+- **Least privilege:** each process gets the secrets it needs. The API, which the internet
+  talks to, does not have the OpenAI key.
+
+### Decisions
+
+- **After a restore nothing can be spent before the next month.** *Rejected:* trusting the
+  emergency stop alone. The books are too low after a restore, and nobody knows by how much.
+- **The review was done by somebody who did not write the code.** The writer had tested all
+  of it, and had tested what he had thought of.
+
+### Commands (PowerShell)
+
+```powershell
+cd backend
+uv run pytest tests/test_after_restore.py tests/test_machine_scripts.py --no-cov
+```
+
+### Interview Q&A
+
+**1. What was the worst finding?**
+The sandbox would have run without gVisor in production. The settings file said "local", and
+the test of the wall named gVisor itself, so it would have been green. Now the worker says at
+its start what it uses, and a real container is inspected.
+
+**2. Why does restoring a backup revoke consent?**
+It cannot be known who withdrew it since. Sending code without consent is worse than asking
+again.
+
+**3. What is still weak?**
+The application is the owner of its database. Who takes over the API can switch off triggers.
+It is written down as a known limit in `docs/security.md`.
+
+### Gotchas
+
+- In systemd a value from `EnvironmentFile` wins over `Environment=`.
+- Oracle's name server has the same address as its metadata service, 169.254.169.254. Only
+  port 80 may be blocked.
+
+### Test results
+
+See Phase 13: both are one change.
+
+## 2027-01-02 - Phase 12 recap
+
+**Technologies and why:** nothing new. PostgreSQL triggers, systemd and iptables are used
+against our own mistakes.
+
+**Architecture after this phase:** unchanged. Only the two workers that call the model have
+the key for it.
+
+**Security notes:** the findings and what became of them are above. Known limits are in
+`docs/security.md`.
+
+**Cost notes:** a lost or restored database cannot lead to spending twice.
+
+**What I should be able to explain in an interview**
+
+- why a test can be green and prove nothing
+- what "fail closed" means, with the restore as the example
+
+## 2027-01-02 - Phase 13 (13.1, 13.2, 13.4): ready to be deployed
+
+### Built
+
+- Images, the `prod` profile, Caddy, backups, systemd units, and the guide `docs/deploy.md`
+- **Nothing is deployed.** 13.3 and 13.5 need the server, and a server needs the owner
+
+### Files
+
+- `frontend/Dockerfile`, `frontend/Caddyfile`: pages and API at one address, with HTTPS
+- `docker-compose.yml`: migrate first, then API, two workers, egress proxy and Caddy
+- `infra/`: firewall, backup, restore, and the units for systemd
+
+### How it works
+
+```text
+internet -> Caddy (443) -> API (no open port) -> PostgreSQL, Redis (no open port)
+                                 queue -> worker, review worker
+host: sandbox worker -> Docker with gVisor
+```
+
+### Key concepts
+
+- **Trusted proxy:** behind Caddy every caller seems to be Caddy. So Caddy names the caller in
+  a header, and the API believes that header only from Caddy's address.
+- **Content-Security-Policy:** the page may only load what comes from our own address.
+- **Digest:** the exact version of a base image. A name like `3.11` can change its content.
+
+### Decisions
+
+- **Sign-in is opened by a switch of its own.** *Rejected:* opening it as soon as a domain is
+  set. Then a half-finished server would already let people in.
+- **The sandbox worker is not in Compose.** It would need the Docker socket, which is root.
+- **Backups are encrypted, or are not made.** Plain text has to be asked for by name.
+
+### Commands (PowerShell)
+
+```powershell
+docker compose --profile prod config --quiet     # prints nothing if all is well
+docker build --tag codesage_caddy:try frontend
+```
+
+The commands for the server are in `docs/deploy.md`.
+
+### Interview Q&A
+
+**1. Why can a caller not fake their address?**
+Caddy overwrites the header, and the API takes it only from Caddy.
+
+**2. How does a new version get its database changes?**
+One container runs the migrations and ends. The others start only if it ended well.
+
+**3. What is different on ARM?**
+The images have to be built for it. CI builds both for `linux/arm64`, and starts none.
+
+### Gotchas
+
+- Compose checks `${NAME:?}` for the whole file, also for services that are not started. Used
+  for production it broke the start of the development database.
+- A trial of Caddy without its address check asked the real Let's Encrypt for made-up names.
+
+### Not verified
+
+- gVisor, ARM64 at work (CI only builds and looks), a real domain and certificate, `iptables`
+  and systemd on a server, sign-in and webhooks from the internet, the runbook as a whole
+
+### Test results
+
+- Full suite: 9,160 passed, 31 skipped, coverage 99.43 %. Mutations: 9 of 9 caught
+- The real network of the sandbox (Docker Desktop, runc): `infra/check-egress.py` ends with 0.
+  Two addresses of PyPI can be reached through the proxy, and nothing else
+- 28 of 28 tests with real Docker passed again, and the sandbox worker finds all it needs
+- The `prod` profile ran on a development machine: migrations, limits, headers, backup and
+  restore of a backup, with throwaway data
+
+## 2027-01-02 - Phase 13 recap
+
+**Technologies and why**
+
+| Technology | Why | How it works here |
+|---|---|---|
+| Caddy | HTTPS without work | gets certificates itself, serves pages, passes on the API |
+| Compose profiles | one file for both worlds | `prod` only adds services |
+| systemd | starts things after a reboot | sandbox worker, firewall, backup |
+| gpg | backups nobody else can read | the dump goes through a pipe, never onto the disk |
+
+**Architecture after this phase:** see "How it works".
+
+**Security notes:** closed after the installation: sign-in, AI and sandbox. Each is opened by
+the owner in a step of its own.
+
+**Cost notes:** planned for free services only. Nothing was ordered.
+
+**What I should be able to explain in an interview**
+
+- the way of a request from the internet to the database
+- why there are three switches, and who may use them
+- what happens on this server after a power cut

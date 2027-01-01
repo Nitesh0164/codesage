@@ -9,6 +9,7 @@ import io
 from collections.abc import Callable
 from datetime import timedelta
 from pathlib import Path
+from typing import Any
 
 import pytest
 from pydantic import ValidationError
@@ -270,6 +271,83 @@ def test_production_is_never_local_whatever_its_address(
 
     assert production.base_url_is_loopback is True
     assert production.sign_in_allowed_here is False
+
+
+def _production(key: Path, **changes: Any) -> dict[str, Any]:
+    return {
+        "app_env": "production",
+        "github_app_client_id": CLIENT_ID,
+        "github_app_private_key_path": key,
+        "github_webhook_secret": "w" * 32,
+        "token_encryption_keys": DUMMY_KEY,
+        "app_base_url": "https://codesage.example",
+        **changes,
+    }
+
+
+def test_naming_a_proxy_opens_no_sign_in(
+    make_settings: SettingsFactory, app_key_file: Path
+) -> None:
+    assert make_settings().public_sign_in_enabled is False
+    behind = make_settings(**_production(app_key_file, trusted_proxy_ip="172.30.241.2"))
+    assert behind.sign_in_allowed_here is False
+    # And nothing changes where there is no production.
+    for address, allowed in (
+        ("http://127.0.0.1:5174", True),
+        ("https://codesage.example", False),
+    ):
+        here = make_settings(app_base_url=address, trusted_proxy_ip="172.30.241.2")
+        assert here.sign_in_allowed_here is allowed
+
+
+def test_only_its_own_switch_opens_sign_in_in_production(
+    make_settings: SettingsFactory, app_key_file: Path
+) -> None:
+    opened = _production(
+        app_key_file, trusted_proxy_ip="172.30.241.2", public_sign_in_enabled=True
+    )
+    assert make_settings(**opened).sign_in_allowed_here is True
+    # Without one of the others nothing starts.
+    for missing in (
+        {"trusted_proxy_ip": None},
+        {"trusted_proxy_ip": ""},
+        {"app_env": "local"},
+        {"app_env": "test"},
+    ):
+        with pytest.raises(ValidationError, match="PUBLIC_SIGN_IN_ENABLED=true needs"):
+            make_settings(**{**opened, **missing})
+    with pytest.raises(ValidationError, match="must use https"):
+        make_settings(**{**opened, "app_base_url": "http://127.0.0.1"})
+
+
+def test_nothing_in_the_repository_opens_sign_in() -> None:
+    for name in (
+        ".env.example",
+        "docker-compose.yml",
+        "backend/docker-compose.test.yml",
+        "backend/Dockerfile",
+        ".github/workflows/ci.yml",
+    ):
+        text = (REPO_ROOT / name).read_text(encoding="utf-8")
+        for line in text.splitlines():
+            if "PUBLIC_SIGN_IN_ENABLED" in line and not line.lstrip().startswith("#"):
+                assert line.strip() in (
+                    "PUBLIC_SIGN_IN_ENABLED=false",
+                    "PUBLIC_SIGN_IN_ENABLED:",
+                ), name
+
+
+@pytest.mark.parametrize(
+    "value",
+    ["caddy", "172.30.241.0/29", "1.2.3.4,5.6.7.8", "*", "224.0.0.1", "::", "1"],
+)
+def test_the_proxy_is_one_address(make_settings: SettingsFactory, value: str) -> None:
+    with pytest.raises(ValidationError, match="trusted_proxy_ip"):
+        make_settings(trusted_proxy_ip=value)
+
+
+def test_no_proxy_is_none(make_settings: SettingsFactory) -> None:
+    assert make_settings(trusted_proxy_ip=" ").trusted_proxy_ip is None
 
 
 def test_both_routes_pass_the_gate_and_set_httponly() -> None:
