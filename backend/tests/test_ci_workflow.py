@@ -261,8 +261,12 @@ def test_arm64_job_builds_on_arm64_without_publishing() -> None:
 
     assert job["runs-on"] == "ubuntu-24.04-arm"
     assert "docker buildx build --platform linux/arm64" in script
-    assert "aarch64" in script
+    assert script.count("aarch64") == 2
     assert "--push" not in script
+    # Both images that are built for production.
+    assert "--tag codesage_backend:ci backend" in script
+    assert "--tag codesage_caddy:ci frontend" in script
+    assert "--read-only --cap-drop ALL" in script
 
 
 # --- The coverage gate ---------------------------------------------------------

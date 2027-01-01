@@ -78,6 +78,10 @@ MAX_PARALLEL_JOBS = MAX_AT_ONCE + 2
 async def startup(ctx: dict[str, Any]) -> None:
     """Build what the jobs need, once per process. See ``worker.startup``."""
     settings: Settings = ctx["settings"]
+    # First: without the key that it needs this ends the start. None as long as real
+    # calls are off. Nothing connects before the first call.
+    live_provider = build_live_provider(settings)
+    ctx[LIVE_PROVIDER] = live_provider
     consent_service = ConsentService(text_version=settings.consent_text_version)
     # One for the whole process: what GitHub tells one client, all of them respect.
     github_limits = RateLimits(ctx["redis"])
@@ -91,9 +95,6 @@ async def startup(ctx: dict[str, Any]) -> None:
     ctx[UNSAVED_ANSWERS] = unsaved
     settler = BudgetSettler(session_factory, unsaved=unsaved)
     ctx[BUDGET_SETTLER] = settler
-    # None as long as real calls are off. Nothing connects before the first call.
-    live_provider = build_live_provider(settings)
-    ctx[LIVE_PROVIDER] = live_provider
     # None as long as Langfuse is not set up.
     tracer = build_tracer(settings)
     ctx[TRACER] = tracer

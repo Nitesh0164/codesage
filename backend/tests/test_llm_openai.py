@@ -10,6 +10,7 @@ import json
 import logging
 import socket
 from collections.abc import Callable, Iterator
+from types import ModuleType
 from typing import Any
 
 import httpx2
@@ -18,6 +19,7 @@ from pydantic import SecretStr
 
 from app.core.logging import configure_logging
 from app.core.no_contact import prove_no_contact
+from app.jobs import review_worker, sandbox_worker
 from app.llm.client import CALL_TIMEOUT
 from app.llm.openai_provider import (
     BASE_URL,
@@ -592,8 +594,29 @@ def test_only_both_settings_give_a_live_provider(
     assert isinstance(build_live_provider(both), OpenAIProvider)
     # Past the validation, and with a key the SDK would pick up by itself.
     monkeypatch.setenv("OPENAI_API_KEY", API_KEY)
-    without = both.model_copy(update={"openai_api_key": None})
-    assert build_live_provider(without) is None
+    for without in (
+        both.model_copy(update={"openai_api_key": None}),
+        make_settings(openai_live=True, openai_api_key=""),
+    ):
+        with pytest.raises(ValueError, match="OPENAI_LIVE=true needs OPENAI_API_KEY"):
+            build_live_provider(without)
+
+
+@pytest.mark.parametrize("module", [review_worker, sandbox_worker])
+async def test_a_worker_without_the_key_it_needs_does_not_start(
+    module: ModuleType, make_settings: SettingsFactory, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Before it has anything else, so before it can take a run."""
+
+    def too_far(*_: object, **__: object) -> None:
+        raise AssertionError("the start went on")
+
+    monkeypatch.setattr(module, "create_engine", too_far)
+    monkeypatch.setattr(module, "RateLimits", too_far)
+    ctx = {"settings": make_settings(openai_live=True), "redis": None}
+    with pytest.raises(ValueError, match="OPENAI_LIVE=true needs OPENAI_API_KEY"):
+        await module.startup(ctx)
+    await module.shutdown(ctx)
 
 
 async def test_it_can_be_closed() -> None:

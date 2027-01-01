@@ -82,7 +82,7 @@ def get_login_service(request: Request) -> GitHubLoginService:
     """The sign-in service, where sign-in is allowed and configured."""
     settings = cast(Settings, request.app.state.settings)
     if not settings.sign_in_allowed_here:
-        # Local-only until the deployment (``sign_in_allowed_here``). Elsewhere the
+        # Local-only until the owner opens it (``sign_in_allowed_here``). Elsewhere the
         # routes answer exactly like a path that does not exist.
         raise NotFoundError()
     service = cast(

@@ -1,0 +1,17 @@
+# The rules of infra/sandbox-firewall.sh after every start of Docker. Also without the
+# sandbox: one of them keeps every container away from the metadata of the machine.
+
+[Unit]
+Description=CodeSage firewall rules for containers
+Requires=docker.service
+After=docker.service
+PartOf=docker.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/bin/sh /opt/codesage/infra/sandbox-firewall.sh
+ExecStart=/bin/sh /opt/codesage/infra/sandbox-firewall.sh --check
+
+[Install]
+WantedBy=multi-user.target docker.service

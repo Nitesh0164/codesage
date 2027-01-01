@@ -1,0 +1,64 @@
+# The worker that runs generated tests in the sandbox. A process of the machine and not a
+# container: it starts containers, and whoever may do that is root on the machine.
+# docs/deploy.md says how to install it. It is the LAST step, and only after the sandbox
+# was checked under gVisor on this machine.
+
+[Unit]
+Description=CodeSage sandbox worker
+Documentation=https://docs.docker.com/engine/security/#docker-daemon-attack-surface
+# The firewall service sets the rules, after every start of Docker.
+Requires=docker.service codesage-firewall.service
+After=docker.service codesage-firewall.service network-online.target
+Wants=network-online.target
+# PostgreSQL and Redis are containers. Until they answer it ends and is started again.
+StartLimitIntervalSec=0
+
+[Service]
+Type=exec
+User=codesage-sandbox
+Group=codesage-sandbox
+# `docker`: see above. `codesage-key`: reads the private key of the GitHub App.
+SupplementaryGroups=docker codesage-key
+
+# Only looks (`+` = as root). If a rule is missing or something stands before it, nothing
+# is run: `systemctl restart codesage-firewall` sets them again.
+ExecStartPre=+/bin/sh /opt/codesage/infra/sandbox-firewall.sh --check
+# APP_ENV decides that gVisor is used. It stands here because EnvironmentFile would win
+# over a line with Environment=, and the .env could say something else.
+ExecStart=/usr/bin/env APP_ENV=production /opt/codesage/backend/.venv/bin/python -m app.jobs.sandbox_worker
+
+# The same file as Compose reads. systemd opens it as root, the user itself cannot.
+EnvironmentFile=/opt/codesage/.env
+Environment=PYTHONUNBUFFERED=1
+# Both are about the API only, and the second is refused without the first.
+UnsetEnvironment=PUBLIC_SIGN_IN_ENABLED TRUSTED_PROXY_IP
+
+# The copies of the code that is tested. Docker mounts them, so they must be at the same
+# place for Docker as for this process: that is why there is NO PrivateTmp here.
+StateDirectory=codesage-sandbox
+StateDirectoryMode=0755
+WorkingDirectory=/var/lib/codesage-sandbox
+Environment=TMPDIR=/var/lib/codesage-sandbox
+
+Restart=always
+RestartSec=10
+# It ends the container that runs and writes down what it knows.
+TimeoutStopSec=60
+
+# For the process itself. They do not hold what it asks Docker to do.
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+LockPersonality=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+UMask=0077
+MemoryMax=512M
+
+[Install]
+WantedBy=multi-user.target

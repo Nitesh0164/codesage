@@ -1,0 +1,121 @@
+# The only program of CodeSage that the internet can reach.
+#
+#   /api, /auth, /webhooks/github   to the API
+#   everything else                 the built frontend, which is files
+#
+# From the environment (docker-compose.yml):
+#   APP_BASE_URL             https://<domain>. Caddy gets the certificate by itself and
+#                            sends http to https.
+#   WEBHOOK_MAX_BODY_BYTES   the same limit as in the API
+#
+# Checked by backend/tests/test_caddyfile.py and by `caddy validate` in the image build.
+{
+	# Nobody changes this while it runs, so there is nothing that listens for it.
+	admin off
+	persist_config off
+
+	# There is no access log: an address can hold the code of a sign-in. Caddy also puts
+	# the request into the line of an ERROR, and that is why it is taken out here.
+	log {
+		output stderr
+		format filter {
+			wrap json
+			fields {
+				request delete
+			}
+		}
+	}
+
+	servers {
+		# HTTP/3 would need a port (UDP) that is not open.
+		protocols h1 h2
+		# A request names the host that its certificate was asked for, or it gets a 421.
+		strict_sni_host on
+		max_header_size 16KB
+		timeouts {
+			read_header 10s
+			read_body 30s
+			idle 2m
+		}
+	}
+}
+
+(headers) {
+	header {
+		# A browser that was here once uses https for a year, whatever a link says.
+		Strict-Transport-Security "max-age=31536000"
+		X-Content-Type-Options "nosniff"
+		X-Frame-Options "DENY"
+		Referrer-Policy "no-referrer"
+		Cross-Origin-Opener-Policy "same-origin"
+		Cross-Origin-Resource-Policy "same-origin"
+		Permissions-Policy "camera=(), geolocation=(), microphone=(), payment=()"
+		-Server
+		-Via
+	}
+}
+
+(api) {
+	header Content-Security-Policy "default-src 'none'; frame-ancestors 'none'"
+	reverse_proxy api:8100 {
+		# Who is calling is what Caddy has seen, and not what the caller has written.
+		# The API believes exactly this one header, and only from here.
+		header_up X-Forwarded-For {remote_host}
+		header_up -Forwarded
+		header_up -X-Real-IP
+		transport http {
+			dial_timeout 5s
+			response_header_timeout 60s
+		}
+	}
+}
+
+{$APP_BASE_URL} {
+	import headers
+
+	# Pull request events. They are larger than anything else.
+	handle /webhooks/github {
+		request_body {
+			max_size {$WEBHOOK_MAX_BODY_BYTES:1048576}
+		}
+		import api
+	}
+
+	@api path /api /api/* /auth /auth/* /webhooks /webhooks/*
+	handle @api {
+		# The API itself stops at 64 KiB and says so in its own form.
+		request_body {
+			max_size 128KiB
+		}
+		import api
+	}
+
+	handle {
+		# Scripts and styles are files of ours and nothing else: no inline script, no
+		# inline style element, no other server. A width that React sets is not a style
+		# in the page and is allowed.
+		header Content-Security-Policy "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self'; font-src 'self'; connect-src 'self'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'"
+
+		root /srv
+		encode zstd gzip
+
+		# The name of such a file changes with its content.
+		handle /assets/* {
+			header Cache-Control "public, max-age=31536000, immutable"
+			file_server
+		}
+		# Every other address is a page of the frontend, which finds out which one.
+		handle {
+			header Cache-Control "no-cache"
+			try_files {path} /index.html
+			file_server
+		}
+	}
+
+	# An answer of Caddy itself (502, 413): without a page, and never kept.
+	handle_errors {
+		import headers
+		header Cache-Control "no-store"
+		respond {err.status_code}
+	}
+}

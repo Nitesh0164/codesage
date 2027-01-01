@@ -1,0 +1,11 @@
+# Allowlist, as in backend/.dockerignore: what is not named here stays out.
+*
+
+!package.json
+!package-lock.json
+!index.html
+!vite.config.ts
+!tsconfig.json
+!tsconfig.node.json
+!Caddyfile
+!src/

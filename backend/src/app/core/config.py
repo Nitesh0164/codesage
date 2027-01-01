@@ -89,7 +89,10 @@ TokenLimit = Annotated[int, Field(gt=0)]
 UsdAmount = Annotated[Decimal, Field(gt=0)]
 
 
-class Settings(BaseSettings):
+class DatabaseSettings(BaseSettings):
+    """What is needed to reach PostgreSQL, and nothing else. All that the migrations
+    get: they have no use for the key of the App or any other secret."""
+
     model_config = SettingsConfigDict(
         # Looked up relative to the working directory. `uv run poe dev` runs
         # in the repository root, where .env lives. In production there is no
@@ -105,12 +108,8 @@ class Settings(BaseSettings):
         frozen=True,
     )
 
-    # --- Application ---------------------------------------------------------
-    app_env: Environment = Environment.LOCAL
     log_level: LogLevel = "INFO"
     log_format: LogFormat = "console"
-    api_host: str = "127.0.0.1"
-    api_port: Port = 8100
 
     # --- PostgreSQL ----------------------------------------------------------
     postgres_host: str = "127.0.0.1"
@@ -118,6 +117,21 @@ class Settings(BaseSettings):
     postgres_user: str = "codesage"
     postgres_db: str = "codesage"
     postgres_password: SecretStr
+
+    @field_validator("postgres_password", "redis_password", check_fields=False)
+    @classmethod
+    def _password_is_long_enough(cls, value: SecretStr) -> SecretStr:
+        if len(value.get_secret_value()) < MIN_PASSWORD_LENGTH:
+            # The message names the rule, never the value.
+            raise ValueError(f"must be at least {MIN_PASSWORD_LENGTH} characters")
+        return value
+
+
+class Settings(DatabaseSettings):
+    # --- Application ---------------------------------------------------------
+    app_env: Environment = Environment.LOCAL
+    api_host: str = "127.0.0.1"
+    api_port: Port = 8100
 
     # --- Redis ---------------------------------------------------------------
     redis_host: str = "127.0.0.1"
@@ -128,6 +142,8 @@ class Settings(BaseSettings):
     # False = no request can reach OpenAI. Only the project owner changes it.
     openai_live: bool = False
     # Only the owner puts one in. Alone it does nothing: see openai_live.
+    # Only the two workers that call the model have it. That it is missing where it is
+    # needed is found when they start (app.llm.openai_provider.build_live_provider).
     openai_api_key: SecretStr | None = None
     llm_model: str = "gpt-6-luna"
     llm_reasoning_effort_review: ReasoningEffort = "low"
@@ -170,6 +186,14 @@ class Settings(BaseSettings):
     # The callback URL and every redirect after sign-in are built from it,
     # never from a request header.
     app_base_url: str = "http://127.0.0.1:5174"
+    # The address of the one proxy in front of the API (production: Caddy). Only what
+    # comes from there is believed when it says who the caller is, see
+    # ``app.api.rate_limits``. Empty = no proxy, and that header is never read.
+    trusted_proxy_ip: str | None = None
+    # Sign-in exists on this machine only. This opens it in production, and only the
+    # owner does that, after the checks in docs/deploy.md. It does nothing anywhere
+    # else, and without the proxy above CodeSage does not start with it.
+    public_sign_in_enabled: bool = False
 
     # --- Stored user tokens and login sessions ---------------------------------
     # One or more Fernet keys, separated by commas. The FIRST encrypts the
@@ -247,6 +271,7 @@ class Settings(BaseSettings):
         "github_app_client_id",
         "github_app_private_key_path",
         "github_app_slug",
+        "trusted_proxy_ip",
         "github_app_client_secret",
         "github_webhook_secret",
         "token_encryption_keys",
@@ -275,6 +300,20 @@ class Settings(BaseSettings):
         ):
             raise ValueError("may only contain letters, digits and single hyphens")
         return value
+
+    @field_validator("trusted_proxy_ip")
+    @classmethod
+    def _proxy_is_one_address(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        try:
+            address = ipaddress.ip_address(value.strip())
+        except ValueError:
+            # A name or a network could be somebody else tomorrow.
+            raise ValueError("must be one IP address") from None
+        if address.is_unspecified or address.is_multicast:
+            raise ValueError("must be the address of one machine")
+        return str(address)
 
     @field_validator("github_app_private_key_path")
     @classmethod
@@ -391,14 +430,6 @@ class Settings(BaseSettings):
             raise ValueError(f"must be at least {MIN_WEBHOOK_SECRET_LENGTH} characters")
         return value
 
-    @field_validator("postgres_password", "redis_password")
-    @classmethod
-    def _password_is_long_enough(cls, value: SecretStr) -> SecretStr:
-        if len(value.get_secret_value()) < MIN_PASSWORD_LENGTH:
-            # The message names the rule, never the value.
-            raise ValueError(f"must be at least {MIN_PASSWORD_LENGTH} characters")
-        return value
-
     @field_validator("llm_model")
     @classmethod
     def _model_is_allowed(cls, value: str) -> str:
@@ -413,12 +444,6 @@ class Settings(BaseSettings):
     def _a_day_has_no_more_reviews_than_its_month(self) -> Self:
         if self.quota_reviews_per_day > self.quota_reviews_per_month:
             raise ValueError("quota_reviews_per_day is more than a month has")
-        return self
-
-    @model_validator(mode="after")
-    def _live_calls_need_a_key(self) -> Self:
-        if self.openai_live and self.openai_api_key is None:
-            raise ValueError("OPENAI_LIVE=true needs OPENAI_API_KEY, which is not set")
         return self
 
     @model_validator(mode="after")
@@ -477,6 +502,15 @@ class Settings(BaseSettings):
             raise ValueError("APP_BASE_URL must use https in production")
         if in_production and self.token_encryption_keys is None:
             raise ValueError("TOKEN_ENCRYPTION_KEYS is required in production")
+        if self.public_sign_in_enabled and not (
+            in_production
+            and self.trusted_proxy_ip is not None
+            and self.app_base_url.startswith("https://")
+        ):
+            raise ValueError(
+                "PUBLIC_SIGN_IN_ENABLED=true needs APP_ENV=production, "
+                "TRUSTED_PROXY_IP and an APP_BASE_URL with https"
+            )
         if self.session_idle_hours > self.session_max_age_hours:
             raise ValueError("SESSION_IDLE_HOURS must not exceed SESSION_MAX_AGE_HOURS")
         if self.access_max_age_minutes < 2 * self.access_sync_interval_minutes:
@@ -526,15 +560,20 @@ class Settings(BaseSettings):
 
     @property
     def sign_in_allowed_here(self) -> bool:
-        """Sign-in is local-only until the deployment (Phase 13.4).
+        """Sign-in is local-only until the owner opens it.
 
-        The sign-in routes are open to anyone who can reach them. They are
-        rate limited by address, and behind a proxy every address is the
-        proxy's until it is named as trusted. Until then they exist only
-        where "anyone" means the developer: not in production, and only
-        when the browser address is this machine.
+        The sign-in routes are open to anyone who can reach them, so they
+        exist only where "anyone" means the developer: not in production,
+        and only when the browser address is this machine.
+
+        In production they exist if ``PUBLIC_SIGN_IN_ENABLED`` says so, a
+        switch of its own: nothing else opens them by the way. It is refused
+        without a trusted proxy (they are rate limited by address, and every
+        address would be the proxy's) and without https.
         """
-        return self.app_env is not Environment.PRODUCTION and self.base_url_is_loopback
+        if self.app_env is Environment.PRODUCTION:
+            return self.public_sign_in_enabled
+        return self.base_url_is_loopback
 
     @property
     def oauth_callback_url(self) -> str:

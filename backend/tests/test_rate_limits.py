@@ -382,6 +382,91 @@ def test_the_address(peer: str | None, expected: str) -> None:
     assert client_address(Request(scope)) == expected
 
 
+PROXY = "172.30.241.2"
+
+
+def _scope(peer: str | None, *forwarded: str) -> Request:
+    return Request(
+        {
+            "type": "http",
+            "headers": [(b"x-forwarded-for", one.encode()) for one in forwarded],
+            "client": None if peer is None else (peer, 1),
+        }
+    )
+
+
+@pytest.mark.parametrize(
+    ("forwarded", "expected"),
+    [
+        (["203.0.113.9"], "203.0.113.9"),
+        # Whatever a caller wrote before it, in one line or in several.
+        (["1.1.1.1, 203.0.113.9"], "203.0.113.9"),
+        (["1.1.1.1,2.2.2.2 , 203.0.113.9 "], "203.0.113.9"),
+        (["1.1.1.1", "203.0.113.9"], "203.0.113.9"),
+        (["2001:db8:1:2::9"], "2001:db8:1:2::/64"),
+        (["1.1.1.1, ::ffff:203.0.113.9"], "203.0.113.9"),
+        # Never the address of the proxy, and never an earlier value.
+        ([], "unknown"),
+        ([""], "unknown"),
+        (["1.1.1.1,"], "unknown"),
+        (["1.1.1.1, somebody"], "unknown"),
+        (["203.0.113.9:443"], "unknown"),
+        (["203.0.113.0/24"], "unknown"),
+    ],
+)
+@pytest.mark.parametrize("peer", [PROXY, f"::ffff:{PROXY}"])
+def test_the_proxy_says_who_it_is(
+    peer: str, forwarded: list[str], expected: str
+) -> None:
+    assert client_address(_scope(peer, *forwarded), PROXY) == expected
+
+
+@pytest.mark.parametrize("peer", ["172.30.241.3", "127.0.0.1", "203.0.113.50"])
+def test_nobody_else_can_say_it(peer: str) -> None:
+    assert client_address(_scope(peer, "1.1.1.1"), PROXY) == peer
+    # Without a proxy not even its address is special.
+    assert client_address(_scope(PROXY, "1.1.1.1")) == PROXY
+    assert client_address(_scope(None, "1.1.1.1"), PROXY) == "unknown"
+
+
+def test_a_proxy_with_ipv6() -> None:
+    proxy = "fd00::2"
+    assert client_address(_scope(proxy, "203.0.113.9"), proxy) == "203.0.113.9"
+    # Its neighbour is in the same /64, and somebody else.
+    assert client_address(_scope("fd00::3", "1.1.1.1"), proxy) == "fd00::/64"
+
+
+async def test_behind_the_proxy_everybody_has_their_own_count(
+    make_settings: SettingsFactory,
+    monkeypatch: pytest.MonkeyPatch,
+    frozen: None,
+) -> None:
+    monkeypatch.setattr(
+        rate_limits, "ANONYMOUS", replace(ANONYMOUS, rate=RateLimitItemPerMinute(2))
+    )
+
+    async def asked(app: FastAPI, peer: str, forwarded: str) -> list[int]:
+        async with _client(app, peer) as http:
+            headers = {"X-Forwarded-For": forwarded}
+            return await _statuses(http, 3, "/api/v1/repos", headers=headers)
+
+    app = create_app(make_settings(trusted_proxy_ip=PROXY))
+    app.state.session_service = MemorySessions()
+    for caller in ("203.0.113.1", "203.0.113.2"):
+        assert await asked(app, PROXY, caller) == [401, 401, 429]
+    # Forged on the way to the proxy: still the same caller.
+    assert await asked(app, PROXY, "9.9.9.9, 203.0.113.1") == [429] * 3
+    # Past the proxy: one caller, whatever they write.
+    assert await asked(app, "172.30.241.9", "8.8.8.1") == [401, 401, 429]
+    assert await asked(app, "172.30.241.9", "8.8.8.2") == [429] * 3
+
+    # Not configured: as before, all of them together.
+    plain = create_app(make_settings())
+    plain.state.session_service = MemorySessions()
+    assert await asked(plain, PROXY, "203.0.113.1") == [401, 401, 429]
+    assert await asked(plain, PROXY, "203.0.113.2") == [429] * 3
+
+
 # --- Signing in ----------
 
 

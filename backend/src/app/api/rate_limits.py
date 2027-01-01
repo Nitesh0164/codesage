@@ -42,7 +42,7 @@ import math
 import time
 from collections.abc import Mapping
 from dataclasses import dataclass
-from ipaddress import IPv6Address, IPv6Network, ip_address
+from ipaddress import IPv4Address, IPv6Address, IPv6Network, ip_address
 from typing import Annotated, ClassVar, cast
 
 import structlog
@@ -56,6 +56,7 @@ from redis.exceptions import RedisError
 
 from app.api.deps import get_admin_service, get_login_service, get_optional_user
 from app.auth.csrf import SAFE_METHODS
+from app.core.config import Settings
 from app.core.errors import AppError, ServiceUnavailableError
 from app.services.admin import AdminService
 from app.services.login import GitHubLoginService
@@ -208,31 +209,43 @@ class RateLimiter:
             raise ServiceUnavailableError(retry_after_seconds=math.ceil(PAUSE_SECONDS))
 
 
-def client_address(request: Request) -> str:
+def client_address(request: Request, trusted_proxy: str | None = None) -> str:
     """Who is at the other end of the connection. THE one place for that.
 
     ``X-Forwarded-For`` is not read: anybody can send one, and would be a new
-    caller with every request. When the proxy comes (Phase 13) everybody has the
-    proxy's address; then, and only for a connection that comes from it, the
-    address it puts there has to be taken, here or by the server.
+    caller with every request. The one exception is a connection that comes from
+    ``trusted_proxy`` itself (Caddy). There only the LAST value counts: a proxy
+    writes at the end, what stands before it came from the caller. Ours throws
+    that away in any case (``frontend/Caddyfile``).
     """
     host = request.client.host if request.client is not None else ""
-    try:
-        address = ip_address(host)
-    except ValueError:
-        # No TCP connection. All of them together.
+    address = _parsed(host)
+    if trusted_proxy is not None and address == ip_address(trusted_proxy):
+        values = request.headers.getlist("x-forwarded-for")
+        address = _parsed(values[-1].rpartition(",")[2].strip() if values else "")
+    if address is None:
+        # No TCP connection, or a proxy that does not say. All of them together.
         return "unknown"
     if isinstance(address, IPv6Address):
-        if address.ipv4_mapped is not None:
-            return str(address.ipv4_mapped)
         # A single customer has at least a /64, and with it more addresses than
         # anybody can count.
         return str(IPv6Network((int(address), 64), strict=False))
     return str(address)
 
 
+def _parsed(text: str) -> IPv4Address | IPv6Address | None:
+    try:
+        address = ip_address(text)
+    except ValueError:
+        return None
+    if isinstance(address, IPv6Address) and address.ipv4_mapped is not None:
+        return address.ipv4_mapped
+    return address
+
+
 def _by_address(request: Request) -> str:
-    return f"address:{client_address(request)}"
+    settings = cast(Settings, request.app.state.settings)
+    return f"address:{client_address(request, settings.trusted_proxy_ip)}"
 
 
 def get_rate_limiter(request: Request) -> RateLimiter:

@@ -93,7 +93,8 @@ def test_pip_downloads_wheels_from_one_place_through_the_proxy() -> None:
     assert "--isolated" in command
     assert command[command.index("--index-url") + 1] == "https://pypi.org/simple"
     proxy = command[command.index("--proxy") + 1]
-    assert proxy == "http://codesage_egress_proxy:3128"
+    # An address and no name. test_compose_file compares it with the one of the proxy.
+    assert proxy == "http://172.30.240.2:3128"
 
 
 def test_the_test_container() -> None:

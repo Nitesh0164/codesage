@@ -16,10 +16,10 @@ green. Never: force-push, bypassing CI, deleting branches, paid API calls, live
 AI, real secrets, DocuMind, public deployment, destructive database changes.
 Those still need the owner.
 
-Checkpoint: Phases 5 to 11 are built, tested with simulated answers only. Open and the
+Checkpoint: Phases 5 to 12 and the files of 13 are built, tested with simulated answers only. Open and the
 owner's: 4.6 (billing, price, both switches) and the real test transfer of 5.1
 (webhook delivery, App permissions "Contents: Read-only" and "Pull requests: Read
-and write" and "Checks: Read and write"). Next: Phase 12.
+and write" and "Checks: Read and write"). Next: Phase 14.
 
 ## Phase 0 — Scaffold (feat/scaffold)
 0.1 Pre-flight + monorepo skeleton
@@ -258,6 +258,7 @@ Done 2027-01-02, looked at in a browser with invented data.
      audit log.
 
 ## Phase 12 — Hardening (feat/hardening)
+Done 2027-01-02, with a security review. Its findings are in NOTES.md.
 12.1 Job retries, timeouts, stuck-run reaper, re-run button. How to repair
      budget books that are out of balance (only possible by hand, with the
      triggers off; the clean-up reports such rows as failed every minute).
@@ -268,6 +269,8 @@ Done 2027-01-02, looked at in a browser with invented data.
      were created (S6); security review; coverage >= 80%.
 
 ## Phase 13 — Deploy (feat/ship)
+Done 2027-01-02: 13.1, 13.2 and the code of 13.4. Open, and the owner's: 13.3, 13.5,
+the public App. The steps are in docs/deploy.md.
 13.1 Production Dockerfiles (multi-stage, non-root), compose prod profile.
 13.2 GitHub Actions: backend, frontend, arm64 buildx check.
 13.3 Oracle A1 VM (never the DocuMind host): Docker, gVisor, OS firewall

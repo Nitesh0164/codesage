@@ -212,9 +212,30 @@ def test_dockerignore_is_an_allowlist() -> None:
     ]
     allowed = {line[1:] for line in lines if line.startswith("!")}
 
-    # Everything is ignored first; only these four enter the build context.
+    # Everything is ignored first; only these five enter the build context.
     assert lines[0] == "*"
-    assert allowed == {"pyproject.toml", "uv.lock", "README.md", "src/"}
+    assert allowed == {"pyproject.toml", "uv.lock", "README.md", "alembic.ini", "src/"}
+
+
+def test_the_frontend_image_gets_an_allowlist_too() -> None:
+    lines = [
+        line.strip()
+        for line in (REPO_ROOT / "frontend" / ".dockerignore")
+        .read_text(encoding="utf-8")
+        .splitlines()
+        if line.strip() and not line.startswith("#")
+    ]
+    assert lines[0] == "*"
+    assert set(lines[1:]) == {
+        "!package.json",
+        "!package-lock.json",
+        "!index.html",
+        "!vite.config.ts",
+        "!tsconfig.json",
+        "!tsconfig.node.json",
+        "!Caddyfile",
+        "!src/",
+    }
 
 
 def test_dockerfile_is_pinned_non_root_and_carries_no_secret() -> None:
@@ -224,8 +245,9 @@ def test_dockerfile_is_pinned_non_root_and_carries_no_secret() -> None:
 
     assert external
     for image in external:
-        # An exact x.y.z version, never `latest` or a floating minor tag.
-        assert re.search(r":\d+\.\d+\.\d+", image), image
+        # An exact x.y.z version, never `latest` or a floating minor tag, and the
+        # digest: nobody can put something else behind it.
+        assert re.search(r":\d+\.\d+\.\d+[a-z0-9-]*@sha256:[0-9a-f]{64}$", image)
     assert "USER 10001:10001" in dockerfile
     assert "--no-dev" in dockerfile
     assert "--locked" in dockerfile

@@ -1,0 +1,17 @@
+# One backup of the database. Started by codesage-backup.timer.
+
+[Unit]
+Description=CodeSage database backup
+Requires=docker.service
+After=docker.service
+
+[Service]
+Type=oneshot
+ExecStart=/bin/sh /opt/codesage/infra/backup-postgres.sh
+# Names the file with the passphrase. Without it the script stops and says so.
+EnvironmentFile=-/etc/codesage/backup.env
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectHome=yes
+ProtectSystem=strict
+ReadWritePaths=/var/backups
