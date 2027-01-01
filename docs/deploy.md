@@ -362,7 +362,7 @@ Tried on a development machine (Docker Desktop, amd64), with throwaway values:
 - the systemd units with `systemd-analyze verify`, in an earlier version and without
   `codesage-firewall.service`. None was started.
 
-**Not tried:** ARM64 (CI builds both images there once this is pushed), a real
+**Not tried:** ARM64 beyond CI (which builds both images there and looks if they start), a real
 certificate and a real domain, callers from the internet and the address Caddy sees for
 them, GitHub's webhooks and sign-in at a public address, the rights of the key file on
 Linux, the systemd units at work, the firewall rules with the real `iptables`, the metadata

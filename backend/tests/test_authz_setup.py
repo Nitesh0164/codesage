@@ -995,7 +995,7 @@ def test_the_recorded_route_always_carries_the_api_prefix() -> None:
 
 
 def test_documentation_mentions_the_new_routes_and_the_setting() -> None:
-    readme = (REPO_ROOT / "README.md").read_text(encoding="utf-8")
+    text = (REPO_ROOT / "docs" / "development.md").read_text(encoding="utf-8")
 
     for expected in (
         "ADMIN_GITHUB_IDS",
@@ -1004,4 +1004,4 @@ def test_documentation_mentions_the_new_routes_and_the_setting() -> None:
         "0005",
         "audit_log",
     ):
-        assert expected in readme, expected
+        assert expected in text, expected

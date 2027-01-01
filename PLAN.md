@@ -16,10 +16,11 @@ green. Never: force-push, bypassing CI, deleting branches, paid API calls, live
 AI, real secrets, DocuMind, public deployment, destructive database changes.
 Those still need the owner.
 
-Checkpoint: Phases 5 to 12 and the files of 13 are built, tested with simulated answers only. Open and the
+Checkpoint: Phases 5 to 12, the files of 13 and the documents of 14 are built, tested with simulated answers only. Open and the
 owner's: 4.6 (billing, price, both switches) and the real test transfer of 5.1
 (webhook delivery, App permissions "Contents: Read-only" and "Pull requests: Read
-and write" and "Checks: Read and write"). Next: Phase 14.
+and write" and "Checks: Read and write"). Next: the steps of the
+owner, at the end of NOTES.md.
 
 ## Phase 0 — Scaffold (feat/scaffold)
 0.1 Pre-flight + monorepo skeleton
@@ -284,6 +285,7 @@ the public App. The steps are in docs/deploy.md.
      enable the sandbox for approved demo repos only.
 
 ## Phase 14 — Docs + demo (docs/readme)
+Done 2027-01-02: 14.1. Open: 14.2, the owner's.
 14.1 README (pitch, GIF, architecture, eval tables, security, privacy and
      consent, demo vs SaaS, limits), docs/security.md, docs/privacy.md,
      docs/runbook.md.

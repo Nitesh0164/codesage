@@ -7782,3 +7782,91 @@ the owner in a step of its own.
 - the way of a request from the internet to the database
 - why there are three switches, and who may use them
 - what happens on this server after a power cut
+
+## 2027-01-02 - Phase 14 (14.1): the documents
+
+### Built
+
+- A README that can be read in three minutes. All details moved to `docs/development.md`
+- Open: the demo video (14.2), which needs a running demo and the owner
+
+### Files
+
+- `README.md`, `docs/development.md`, `docs/images/review.png`
+
+### How it works
+
+Each document has one reader: the README somebody who decides whether to look closer,
+`development.md` somebody who works on it, `deploy.md` and `runbook.md` the owner,
+`security.md` and `privacy.md` somebody who has doubts.
+
+### Key concepts
+
+- **A claim needs a proof.** Numbers come from `evals/results/`. What was tested with
+  simulated answers says so.
+
+### Decisions
+
+- **The picture shows invented data, and says so.** *Rejected:* no picture until there is a
+  real review. A reader would not see what the project is.
+
+### Commands (PowerShell)
+
+```powershell
+code README.md     # then Ctrl+Shift+V for the preview
+```
+
+### Interview Q&A (the whole project)
+
+**1. What was the hardest part?**
+Money. A limit that is asked before a call and written down after it does not hold if two
+calls run at once. So the highest price is set aside first, in one transaction.
+
+**2. What would you do differently?**
+Write down what each switch does on the day it is made. The one for new accounts was made in Phase 4 and did
+nothing until Phase 11.
+
+**3. What is missing for real users?**
+Measurements with the model, a database role with fewer rights, deletion of accounts, and a
+second server.
+
+### Gotchas
+
+- Moving a text breaks what reads it: one test looked into the README for the admin routes.
+
+### Test results
+
+- No code of the application was changed. The tests that read the documents pass, and the
+  full suite runs in CI. Every link between the documents leads somewhere
+
+## 2027-01-02 - Phase 14 recap, and where the project stands
+
+**Technologies and why:** Markdown, and Mermaid for the picture of the architecture, because
+GitHub shows both without a tool.
+
+**Architecture after this phase:** the picture is in the README.
+
+**Security notes:** the known limits are public, in `docs/security.md`.
+
+**Cost notes:** no paid call to OpenAI was ever made.
+
+**What only the owner can do**
+
+1. GitHub App: permissions "Contents: Read-only", "Pull requests: Read and write",
+   "Checks: Read and write", and the event "Repository"
+2. OpenAI: credit, auto-recharge off, the key, the price, and both switches. Then the
+   evaluation with the model
+3. The server and the domain: `docs/deploy.md`
+4. The video, and private vulnerability reporting in the settings of the repository
+
+**Decisions that are open**
+
+- A pull request with the kept tests: needs write access to the code of users
+- Deleting an account with all its data: there is no way yet
+- Everybody who can read a repository sees its findings and what its reviews cost
+
+**What I should be able to explain in an interview**
+
+- the way of a pull request through the whole system, and where it can stop
+- what happens to a repository's code, from the consent to the deletion
+- three things that were wrong, how they were found, and what changed
