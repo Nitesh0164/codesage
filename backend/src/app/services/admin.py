@@ -161,12 +161,21 @@ class AdminService:
         return admin
 
     async def audit_entries(
-        self, admin: AdminContext, *, limit: int, before_id: int | None = None
+        self,
+        admin: AdminContext,
+        *,
+        limit: int,
+        before_id: int | None = None,
+        changes_only: bool = False,
     ) -> AuditPage:
         """The newest audit entries first."""
         async with self._sessions() as session, session.begin():
             found = await audit_log.list_entries(
-                session, admin, limit=rows_to_fetch(limit), before_id=before_id
+                session,
+                admin,
+                limit=rows_to_fetch(limit),
+                before_id=before_id,
+                changes_only=changes_only,
             )
         page, has_more = split_page(found, limit)
         return AuditPage(entries=page, next_before=page[-1].id if has_more else None)

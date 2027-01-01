@@ -23,7 +23,7 @@ nor what the limits are (``app.services.review_quota``). Nothing here commits.
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 
-from sqlalchemy import exists, func, select, update
+from sqlalchemy import Select, exists, func, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import aliased
 
@@ -110,28 +110,9 @@ async def count_reviews(
 ) -> ReviewCount:
     """What counts in the UTC day and the UTC month of ``now``."""
     _require(ctx)
-    day = start_of_day(now)
-    month = day.replace(day=1)
-    found = await session.execute(
-        select(
-            func.count().filter(
-                ReviewRun.created_at >= day,
-                ReviewRun.created_at < day + timedelta(days=1),
-            ),
-            func.count(),
-        )
-        .select_from(ReviewRun)
-        .join(Installation, Installation.id == ReviewRun.installation_id)
-        .where(
-            Installation.account_id == github_account_id,
-            ReviewRun.status.in_(sorted(COUNTED)),
-            # It was never started: others were in the way.
-            ReviewRun.end_reason.is_distinct_from(RunEnd.TOO_OLD),
-            ReviewRun.created_at >= month,
-            ReviewRun.created_at < start_of_next_month(now),
-        )
-    )
-    today, this_month = found.one()
+    today, this_month = (
+        await session.execute(accepted_reviews(github_account_id, now))
+    ).one()
     return ReviewCount(today=today, this_month=this_month)
 
 
@@ -297,6 +278,31 @@ async def claim_notice(
         .execution_options(synchronize_session=False)
     )
     return claimed.scalar_one_or_none() is not None
+
+
+def accepted_reviews(github_account_id: int, now: datetime) -> Select[int, int]:
+    """THE rule for what counts, as a question: today, and this month. What a user is
+    shown (``own_usage``) is then what the quota really does."""
+    day = start_of_day(now)
+    return (
+        select(
+            func.count().filter(
+                ReviewRun.created_at >= day,
+                ReviewRun.created_at < day + timedelta(days=1),
+            ),
+            func.count(),
+        )
+        .select_from(ReviewRun)
+        .join(Installation, Installation.id == ReviewRun.installation_id)
+        .where(
+            Installation.account_id == github_account_id,
+            ReviewRun.status.in_(sorted(COUNTED)),
+            # It was never started: others were in the way.
+            ReviewRun.end_reason.is_distinct_from(RunEnd.TOO_OLD),
+            ReviewRun.created_at >= day.replace(day=1),
+            ReviewRun.created_at < start_of_next_month(now),
+        )
+    )
 
 
 def start_of_day(now: datetime) -> datetime:

@@ -44,6 +44,7 @@ from app.github.webhook_payloads import (
     InstallationEvent,
     InstallationRepositoriesEvent,
     RepositoryData,
+    RepositoryEvent,
     SenderEvent,
 )
 from app.models import Installation
@@ -59,6 +60,7 @@ from app.repositories.installations import (
     remove_all_repositories,
 )
 from app.services.revocation import end_github_access
+from app.services.visibility import record_private, record_public
 
 log = structlog.get_logger(__name__)
 
@@ -69,6 +71,7 @@ INSTALLATION_ACTIONS = frozenset(
 )
 REPOSITORY_ACTIONS = frozenset({"added", "removed"})
 AUTHORIZATION_ACTIONS = frozenset({"revoked"})
+VISIBILITY_ACTIONS = frozenset({"publicized", "privatized"})
 
 # After these, a token issued earlier is dead at GitHub (uninstalled,
 # suspended) or was issued with permissions that have changed.
@@ -276,6 +279,61 @@ class InstallationSyncService:
             access_removed,
             consents_ended,
             approvals_ended,
+        )
+        return result
+
+    async def on_repository(
+        self, session: AsyncSession, envelope: WebhookEnvelope, payload: dict[str, Any]
+    ) -> SyncResult:
+        """Everybody may read a repository now, or not any more.
+
+        Public: its tests never run again, and the approval for that ends. Private:
+        only that is stored, an administrator has to approve it again.
+
+        This event can get lost or be late. So it is not what keeps the code of a
+        public repository out of the sandbox: GitHub is asked before every run.
+        """
+        if envelope.action not in VISIBILITY_ACTIONS:
+            return _ignored(envelope)
+        event = _validate(RepositoryEvent, payload, envelope)
+        if event is None:
+            return SyncResult.INVALID_PAYLOAD
+        is_private = envelope.action == "privatized"
+        if event.repository.private is not is_private:
+            # The action says one thing and the repository another.
+            log.warning(
+                "webhook_payload_contradicts_itself",
+                delivery_id=envelope.delivery_id,
+                github_event=envelope.event,
+                action=envelope.action,
+            )
+            return SyncResult.INVALID_PAYLOAD
+        clock = EventClock(event.repository.updated_at, envelope.received_at)
+        if is_private:
+            changed = await record_private(
+                session,
+                WEBHOOK,
+                github_installation_id=event.installation.id,
+                github_repository_id=event.repository.id,
+                clock=clock,
+            )
+        else:
+            changed = await record_public(
+                session,
+                WEBHOOK,
+                github_installation_id=event.installation.id,
+                github_repository_id=event.repository.id,
+                clock=clock,
+                reference=envelope.delivery_id,
+                now=self._clock(),
+            )
+        result = SyncResult.APPLIED if changed else SyncResult.STALE
+        log.info(
+            "repository_visibility",
+            delivery_id=envelope.delivery_id,
+            action=envelope.action,
+            installation_id=envelope.installation_id,
+            result=result.value,
         )
         return result
 

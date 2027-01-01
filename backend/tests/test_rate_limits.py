@@ -97,7 +97,16 @@ def limited_app(
 ) -> FastAPI:
     """The real app with tiny limits."""
     for number, name in enumerate(
-        ("SIGN_IN", "SIGN_IN_CALLBACK", "READ", "WRITE", "ANONYMOUS", "ADMIN"), start=2
+        (
+            "SIGN_IN",
+            "SIGN_IN_CALLBACK",
+            "READ",
+            "WRITE",
+            "ANONYMOUS",
+            "ADMIN",
+            "ADMIN_STOP",
+        ),
+        start=2,
     ):
         small = replace(getattr(rate_limits, name), rate=RateLimitItemPerMinute(number))
         monkeypatch.setattr(rate_limits, name, small)
@@ -120,6 +129,7 @@ def limited_app(
 
 
 SMALL_READ, SMALL_WRITE, SMALL_ANONYMOUS, SMALL_ADMIN = 4, 5, 6, 7
+SMALL_STOP = 8
 
 
 @pytest.fixture
@@ -202,7 +212,7 @@ def test_every_route_has_one_limit_or_is_exempt(make_settings: SettingsFactory) 
 
 def test_the_numbers() -> None:
     limits = [SIGN_IN, SIGN_IN_CALLBACK, READ, WRITE, ANONYMOUS, WEBHOOK]
-    limits.append(rate_limits.ADMIN)
+    limits += [rate_limits.ADMIN, rate_limits.ADMIN_STOP]
     assert {limit.name: limit.rate.amount for limit in limits} == {
         "sign_in": 10,
         "sign_in_callback": 20,
@@ -211,6 +221,7 @@ def test_the_numbers() -> None:
         "anonymous": 120,
         "webhook": 3000,
         "admin": 120,
+        "admin_stop": 30,
     }
     assert {limit.rate.get_expiry() for limit in limits} == {60}
     assert {limit.name for limit in limits if limit.when_down_refuse} == {
@@ -435,6 +446,50 @@ async def test_only_an_administrator_ever_sees_the_limit_of_the_admin_routes(
     assert codes == [*[503] * SMALL_ADMIN, 429, 429]
     # What is over the limit writes nothing.
     assert len(recorded) == SMALL_ADMIN
+
+
+async def test_the_emergency_stop_is_counted_apart(
+    limited_app: FastAPI, http: httpx.AsyncClient, sessions: MemorySessions
+) -> None:
+    done: list[str] = []
+
+    class Counting(AdminService):
+        async def authorize(self, *args: Any, **kwargs: Any) -> Any:
+            done.append(kwargs["action"])
+            raise ServiceUnavailableError("recorded")
+
+    limited_app.state.admin_service = Counting(
+        None,  # type: ignore[arg-type]
+        admin_github_ids=frozenset({GITHUB_USER_ID}),
+    )
+    token = sessions.add()
+    headers = {
+        **_cookie(token),
+        "X-CSRF-Token": csrf_token_for(token),
+        "Origin": BASE_URL,
+    }
+    stop = "/api/v1/admin/emergency-stop"
+
+    async def press(path: str) -> int:
+        return (await http.post(path, headers=headers)).status_code
+
+    # Everything else is used up, by reading and by lifting the stop.
+    await _statuses(http, SMALL_ADMIN, "/api/v1/admin/audit-log", headers=headers)
+    assert await press(f"{stop}/lift") == 429
+    done.clear()
+
+    assert [await press(stop) for _ in range(SMALL_STOP + 1)] == [
+        *[503] * SMALL_STOP,
+        429,
+    ]
+    assert done == ["admin.emergency_stop.set"] * SMALL_STOP
+
+    # For whoever is no administrator it is not there, as often as they ask.
+    limited_app.state.admin_service = AdminService(
+        None,  # type: ignore[arg-type]
+        admin_github_ids=frozenset(),
+    )
+    assert {await press(stop) for _ in range(SMALL_STOP + 2)} == {404}
 
 
 # --- Webhooks ----------

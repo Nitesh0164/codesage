@@ -11,6 +11,8 @@ know about the session:
 - whether the user is an administrator (``is_admin``). This only tells the
   frontend whether to show the admin menu; it grants nothing. Every admin
   route makes its own check,
+- the public name of the GitHub App (``github_app_slug``), for the link that
+  installs it. ``null`` if it is not configured,
 - the CSRF token it must send back as ``X-CSRF-Token`` with every request
   that changes something.
 
@@ -26,7 +28,7 @@ a copy.
 from datetime import datetime
 from typing import Annotated
 
-from fastapi import APIRouter, Depends, Response
+from fastapi import APIRouter, Depends, Request, Response
 from pydantic import BaseModel
 
 from app.api.deps import get_admin_service, get_current_user
@@ -55,10 +57,12 @@ class MeResponse(BaseModel):
     csrf_token: str
     access_synced_at: datetime | None
     is_admin: bool
+    github_app_slug: str | None
 
 
 @router.get("/me", response_model=MeResponse)
 async def me(
+    request: Request,
     response: Response,
     user: Annotated[SignedInUser, Depends(get_current_user)],
     admins: Annotated[AdminService, Depends(get_admin_service)],
@@ -77,4 +81,5 @@ async def me(
         csrf_token=user.csrf_token,
         access_synced_at=user.access_synced_at,
         is_admin=admins.is_admin(user),
+        github_app_slug=request.app.state.settings.github_app_slug,
     )

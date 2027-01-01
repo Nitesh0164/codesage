@@ -92,6 +92,33 @@ def test_malformed_client_id_is_rejected(
         )
 
 
+@pytest.mark.parametrize("slug", ["codesage", "Code-Sage-2", "x" * 100])
+def test_the_name_of_the_app_in_its_address(
+    make_settings: SettingsFactory, slug: str
+) -> None:
+    # Alone: the link does not need the key.
+    assert make_settings(github_app_slug=slug).github_app_slug == slug
+
+
+@pytest.mark.parametrize(
+    "slug",
+    ["a/b", "../x", "a b", "a?b", "a#b", "a.b", "-a", "a-", "a--b", "a\n", "x" * 101],
+)
+def test_what_could_change_the_address_is_rejected(
+    make_settings: SettingsFactory, slug: str
+) -> None:
+    with pytest.raises(ValidationError, match="may only contain letters"):
+        make_settings(github_app_slug=slug)
+
+
+def test_no_name_is_no_link(
+    make_settings: SettingsFactory, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    assert make_settings().github_app_slug is None
+    monkeypatch.setenv("GITHUB_APP_SLUG", " ")
+    assert make_settings().github_app_slug is None
+
+
 def test_production_requires_the_github_app(make_settings: SettingsFactory) -> None:
     with pytest.raises(ValidationError, match="required in production"):
         make_settings(app_env="production")
@@ -111,6 +138,8 @@ def test_no_setting_can_hold_the_key_itself() -> None:
         "github_app_client_id",
         "github_app_client_secret",
         "github_app_private_key_path",
+        # The name in the address of its page. Public.
+        "github_app_slug",
         "github_webhook_secret",
     }
     assert not [name for name in Settings.model_fields if "private_key" in name][1:]

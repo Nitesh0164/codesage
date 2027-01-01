@@ -100,6 +100,7 @@ def build_handlers(
         "installation_repositories": sync.on_installation_repositories,
         "github_app_authorization": sync.on_authorization,
         "pull_request": pull_requests.on_pull_request,
+        "repository": sync.on_repository,
     }
 
 

@@ -1,13 +1,13 @@
 """``app_settings``: the switches as they are right now, and pulling the stop.
 
 ``pull_emergency_stop`` is the only change code can make: towards the safe
-side. Lifting a stop and every other switch is for a person (the
-administrator pages of a later phase).
+side. Lifting a stop and every other switch is for a person
+(``app.repositories.admin_changes``).
 """
 
 from dataclasses import dataclass
 
-from sqlalchemy import select, update
+from sqlalchemy import func, select, text, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models import AppSettings
@@ -63,12 +63,17 @@ async def read_switches(session: AsyncSession, ctx: SystemContext) -> Switches:
 
 
 async def pull_emergency_stop(
-    session: AsyncSession, ctx: SystemContext, reason: str
+    session: AsyncSession, ctx: SystemContext, reason: str, *, only_if_off: bool = False
 ) -> bool:
     """From the commit on nothing is reserved or dispatched any more.
 
-    False if it was on already: it keeps its time and reason. The database
-    fills in the time.
+    Also if a stop is on already, this is a NEW one, with its own time and reason:
+    whoever lifts the one that was shown has not seen this (the same rule as for an
+    overrun, migration ``0017``).
+
+    ``only_if_off``: for something that is tried again and again. It would give the stop
+    a new time every half minute, and hide a reason that is worth more. Then a stop that
+    is on stays as it is, and the answer is False.
     """
     _require(ctx)
     # Locked first. Somebody may be lifting an earlier stop right now: an
@@ -79,7 +84,7 @@ async def pull_emergency_stop(
         .where(AppSettings.id == THE_ROW)
         .with_for_update()
     )
-    if is_on is not False:
+    if is_on is None or (is_on and only_if_off):
         return False
     await session.execute(
         update(AppSettings)
@@ -87,6 +92,11 @@ async def pull_emergency_stop(
         # Cut to the length of the column: a stop must not fail over its text.
         .values(
             ai_emergency_stop=True,
+            # Later than the other one, also if the clock was put back.
+            ai_emergency_stopped_at=func.greatest(
+                func.clock_timestamp(),
+                AppSettings.ai_emergency_stopped_at + text("interval '1 microsecond'"),
+            ),
             ai_emergency_stop_reason=reason[:MAX_STOP_REASON_LENGTH],
         )
     )

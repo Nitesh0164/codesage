@@ -142,12 +142,13 @@ def test_malformed_event_names_are_refused(value: str | None) -> None:
     assert valid_event_name(value) is None
 
 
-def test_only_four_events_are_queued() -> None:
+def test_only_five_events_are_queued() -> None:
     assert {
         "installation",
         "installation_repositories",
         "github_app_authorization",
         "pull_request",
+        "repository",
     } == HANDLED_EVENTS
     assert "ping" not in HANDLED_EVENTS
 

@@ -153,7 +153,7 @@ async def test_sixth_migration_adds_and_removes_only_the_consent_table(
         # Without what this migration and the later ones add.
         later = {"repo_consents", "review_runs", "consent_text_activations"}
         later |= {"pull_requests", "findings", "tool_calls", *BUDGET_TABLES}
-        later |= {"generated_tests"}
+        later |= {"generated_tests", "sandbox_executions"}
         assert tables == {"alembic_version", *APP_TABLES} - later
         # Nothing is left behind: its trigger and function are gone too.
         assert triggers == ["audit_log_append_only"]
@@ -295,6 +295,7 @@ async def test_seventh_migration_changes_only_the_list_of_reasons(
             "findings",
             "tool_calls",
             "generated_tests",
+            "sandbox_executions",
             "pull_requests",
             "review_runs",
             "consent_text_activations",

@@ -176,6 +176,8 @@ async def test_sign_in_me_sign_out(
         "csrf_token",
         "access_synced_at",
         "is_admin",
+        # The public name of the App, for the link to install it.
+        "github_app_slug",
     }
 
     # 5. Sign out without the CSRF token: refused, still signed in.

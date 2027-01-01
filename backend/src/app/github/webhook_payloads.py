@@ -52,6 +52,17 @@ class RepositoryData(BaseModel):
     private: StrictBool
 
 
+class VisibilityData(BaseModel):
+    """A repository in an event about itself: may everybody read it?"""
+
+    model_config = _CONFIG
+
+    id: GitHubId
+    private: StrictBool
+    # GitHub's own time of the repository. It puts two of these events in order.
+    updated_at: AwareDatetime
+
+
 class SenderData(BaseModel):
     model_config = _CONFIG
 
@@ -98,6 +109,15 @@ class InstallationRepositoriesEvent(BaseModel):
     installation: InstallationData
     repositories_added: tuple[RepositoryData, ...] = ()
     repositories_removed: tuple[RepositoryData, ...] = ()
+
+
+class RepositoryEvent(BaseModel):
+    """`repository`: publicized, privatized, ... The installation is only named."""
+
+    model_config = _CONFIG
+
+    installation: ReferenceData
+    repository: VisibilityData
 
 
 class SenderEvent(BaseModel):

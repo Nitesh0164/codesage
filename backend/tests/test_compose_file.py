@@ -12,6 +12,7 @@ that fails the build when someone breaks the rule later:
 """
 
 import re
+from ipaddress import ip_address, ip_network
 from pathlib import Path
 from typing import Any
 
@@ -23,7 +24,7 @@ COMPOSE_FILE = Path(__file__).resolve().parents[2] / "docker-compose.yml"
 PREFIX = "codesage_"
 
 DEV_SERVICES = {"postgres", "redis"}
-PROD_SERVICES = {"api", "worker", "sandbox-worker", "egress-proxy", "caddy"}
+PROD_SERVICES = {"api", "worker", "egress-proxy", "caddy"}
 
 # Which service may talk on which network. This table IS the network design.
 EXPECTED_NETWORKS = {
@@ -31,7 +32,6 @@ EXPECTED_NETWORKS = {
     "redis": {"backend"},
     "api": {"backend", "edge"},
     "worker": {"backend"},
-    "sandbox-worker": {"backend"},
     "egress-proxy": {"sandbox_egress", "egress_out"},
     "caddy": {"edge"},
 }
@@ -211,6 +211,26 @@ def test_only_the_sandbox_network_is_internal() -> None:
     internal = {key for key, network in NETWORKS.items() if network.get("internal")}
 
     assert internal == {"sandbox_egress"}
+
+
+def test_the_host_has_no_address_in_the_sandbox_network() -> None:
+    """``internal`` alone would leave it one, and with it a way to its services."""
+    options = NETWORKS["sandbox_egress"]["driver_opts"]
+    assert options == {"com.docker.network.bridge.gateway_mode_ipv4": "isolated"}
+    assert not NETWORKS["sandbox_egress"].get("enable_ipv6", False)
+
+
+def test_the_firewall_names_the_addresses_of_this_file() -> None:
+    script = (COMPOSE_FILE.parent / "infra/sandbox-firewall.sh").read_text("utf-8")
+    (pool,) = NETWORKS["sandbox_egress"]["ipam"]["config"]
+    proxy = SERVICES["egress-proxy"]["networks"]["sandbox_egress"]["ipv4_address"]
+    assert f"\nSUBNET={pool['subnet']}\n" in script
+    assert f"\nPROXY={proxy}\n" in script
+    assert ip_address(proxy) in ip_network(pool["subnet"])
+
+
+def test_nothing_in_the_file_gets_the_docker_socket() -> None:
+    assert "docker.sock" not in COMPOSE_FILE.read_text(encoding="utf-8")
 
 
 # --- Secrets -----------------------------------------------------------------

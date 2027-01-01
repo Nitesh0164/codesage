@@ -67,6 +67,8 @@ MAX_ADMIN_GITHUB_IDS = 20
 MAX_DATABASE_ID = 2**63 - 1
 _GITHUB_ID = re.compile(r"[1-9][0-9]{0,18}")
 
+# As in the address of its page: https://github.com/apps/<slug>.
+_GITHUB_APP_SLUG = re.compile(r"[A-Za-z0-9]+(?:-[A-Za-z0-9]+)*")
 _GITHUB_CLIENT_ID = re.compile(r"[A-Za-z0-9._-]{1,64}")
 
 
@@ -156,6 +158,9 @@ class Settings(BaseSettings):
     # path of its file is, and that file must live outside the repository.
     github_app_client_id: str | None = None
     github_app_private_key_path: Path | None = None
+    # The public name of the App in its address. Only for the link that installs it;
+    # without it the frontend shows no link.
+    github_app_slug: str | None = None
 
     # --- Sign in with GitHub ---------------------------------------------------
     # The App's client secret proves to GitHub that a sign-in request comes
@@ -241,6 +246,7 @@ class Settings(BaseSettings):
         "langfuse_secret_key",
         "github_app_client_id",
         "github_app_private_key_path",
+        "github_app_slug",
         "github_app_client_secret",
         "github_webhook_secret",
         "token_encryption_keys",
@@ -259,6 +265,15 @@ class Settings(BaseSettings):
     def _client_id_looks_valid(cls, value: str | None) -> str | None:
         if value is not None and not _GITHUB_CLIENT_ID.fullmatch(value):
             raise ValueError("may only contain letters, digits, dots and dashes")
+        return value
+
+    @field_validator("github_app_slug")
+    @classmethod
+    def _slug_looks_valid(cls, value: str | None) -> str | None:
+        if value is not None and (
+            len(value) > 100 or not _GITHUB_APP_SLUG.fullmatch(value)
+        ):
+            raise ValueError("may only contain letters, digits and single hyphens")
         return value
 
     @field_validator("github_app_private_key_path")

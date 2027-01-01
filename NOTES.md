@@ -7359,3 +7359,133 @@ they are read. **Cost notes:** none. The real runs go through the same three bud
 - precision, recall, and why both are needed
 - why a small sample needs an interval
 - why invented numbers cannot get into the README
+
+## 2027-01-01 - Phase 9 (9.1 to 9.6): the sandbox, and the rest of the server
+
+### Built
+
+- Generated tests can run in a sandbox. **Switched off, and no repository is approved.**
+- The admin API (server side of 11.4): switches, budgets, quotas, approvals, emergency stop
+- Asking for a review again (12.1), own usage (11.4), deletion of skipped runs after 90 days
+  (S6, 12.3)
+- Not built: the follow-up pull request with kept tests (part of 9.5)
+
+### Files
+
+- `sandbox-image/`, `egress-proxy/`: the two images. `infra/sandbox-firewall.sh`: for the VM
+- `app/sandbox/`: what runs how. `specs.py` has every flag of both containers
+- `app/services/sandbox_runs.py`, `app/jobs/sandbox_worker.py`: who may run, and when
+- `app/services/admin_actions.py`, `app/services/rerun.py`, `app/repositories/skipped_runs.py`
+- `app/services/visibility.py`: what follows when a repository becomes public
+- `docs/security.md`, `docs/privacy.md`, `docs/runbook.md`
+- Migrations `0017` (old and new value in the audit log), `0018` (`sandbox_executions`) and
+  `0019` (when we last heard whether a repository is private)
+
+### How it works
+
+```text
+container 1: package list -> proxy -> PyPI        no code of the repository
+container 2: code + tests + packages -> pytest    no network at all
+result: kept | regression_candidate (with evidence) | discarded
+```
+
+No container ever has both the code and a way out. Each is read-only, has no rights, 512 MB
+and one processor, and is removed afterwards.
+
+### Key concepts
+
+- **Internal network:** Docker gives it no route to the outside. This machine still had an
+  address in it, and with that all its services could be reached. `isolated` removes it.
+- **Egress:** traffic that goes out. Only two names are allowed, on one port.
+- **gVisor:** a second kernel between the container and the real one. Production only.
+- **Regression candidate:** a claim by code of a stranger. Good enough for a hint to a
+  person, and for nothing that happens by itself.
+
+### Decisions
+
+- **The sandbox worker is a process of the host.** *Rejected:* a container with the Docker
+  socket. It would be root on the machine without looking like it.
+- **What the sandbox lacks is no regression.** A missing file or package discards the test.
+  A real regression of that kind is missed, but a false alarm costs more trust.
+- **Limits can only be lowered in the admin API.** Raising one is a change of the settings.
+- **A run is used up when it starts.** After a crash it is `interrupted`, never tried again.
+- **"I do not know" is a no.** If GitHub does not clearly say "private", nothing runs, and
+  the run is used up. Otherwise it would stay first in line and block all others.
+
+### Commands (PowerShell)
+
+```powershell
+docker build --tag codesage_sandbox:local sandbox-image
+docker build --tag codesage_egress_proxy:local egress-proxy
+$env:CODESAGE_SANDBOX_TESTS = "1"
+cd backend
+uv run pytest tests/test_sandbox_docker.py --no-cov     # about 4 minutes
+Remove-Item Env:CODESAGE_SANDBOX_TESTS
+```
+
+### Interview Q&A
+
+**1. How do you run code of a stranger safely?**
+Split the work, so that the code never has a network. Then take away everything else: rights,
+disk, memory, time. And assume that one wall fails: that is why there is gVisor as well.
+
+**2. Why is an allowlist proxy needed if the network is internal?**
+The packages have to come from somewhere. The proxy is the one door, and it opens for two
+names only. It also refuses addresses, so 169.254.169.254 (cloud metadata) is out of reach.
+
+**3. What can the sandbox not promise?**
+That the result is true. The code under test runs next to pytest and could write its own
+report. So nothing is ever committed because of it.
+
+### Gotchas
+
+- A review by a second agent found the worst one: a repository that becomes public would
+  have gone on being executed, because only our own copy of "private" was asked. Now GitHub
+  is asked before a run is taken and again before the code starts.
+- An overrun during an emergency stop was hidden behind the older reason of the stop.
+- `bytes(400_000_000)` uses no memory until something is written to it. Our test of the
+  memory limit passed nothing and proved nothing until it wrote real data.
+
+### Not verified
+
+- gVisor, the firewall script and ARM64: these need the production machine
+- Real reads from GitHub for a sandbox run
+
+### Test results
+
+- Full suite: 9,001 passed, 31 skipped, coverage 99.42 %. In the first run 3 tests failed: two
+  lists did not know new names (corrected), and the test Redis did not answer in time on a
+  busy machine (that part was repeated as a whole)
+- 28 of 28 tests with real Docker (runc), by hand: they are 28 of the 31 skipped ones
+- Mutations: 82 of 82 caught. One was first tried with the wrong test, and was repeated
+- Development database at `0019`, no difference to the models. API and all three workers start
+
+## 2027-01-01 - Phase 9 recap
+
+**Technologies and why**
+
+| Technology | Why | How it works here |
+|---|---|---|
+| Docker SDK | start containers from Python | one file uses it, everything else is data |
+| Squid | a proxy with rules by name | two names, port 443, nothing stored |
+| JUnit XML | pytest's report for machines | parsed as if it came from an enemy |
+| gVisor | a wall behind the wall | required in production, without a fallback |
+
+**Architecture after this phase**
+
+```text
+review worker -> generated_tests -> sandbox worker (host) -> Docker -> sandbox_executions
+administrator -> admin API -> approval, switches, limits -> audit log
+```
+
+**Security notes:** approval, consent, both switches and "still private" are asked again
+before every container. A "no" stops a container that is running.
+
+**Cost notes:** Docker and PyPI are free. One repair of a test is one paid call, within the
+limits of its run.
+
+**What I should be able to explain in an interview**
+
+- the two containers, and why there are two
+- why the host could be reached from an "internal" network
+- what happens if consent is withdrawn while a test is running

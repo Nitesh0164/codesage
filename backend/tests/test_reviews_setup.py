@@ -119,6 +119,7 @@ async def test_eighth_migration_adds_and_removes_only_its_column_and_two_trigger
         "findings",
         "tool_calls",
         "generated_tests",
+        "sandbox_executions",
         "pull_requests",
         "review_runs",
         "consent_text_activations",
@@ -143,6 +144,9 @@ async def test_eighth_migration_adds_and_removes_only_its_column_and_two_trigger
         "reviews_disabled_at",
         "reviews_switch_on_number",
         "agreements_void_until",
+        # 0019.
+        "visibility_github_at",
+        "visibility_received_at",
     }
     # Nothing is left behind by the way down, nothing is lost by it.
     assert set(before[1]) <= set(after[1]) and set(before[2]) <= set(after[2])
@@ -261,6 +265,8 @@ def test_every_answer_that_shows_the_switch_shows_the_gates_answer() -> None:
     )
     assert _modules_mentioning("reviews_allowed(") == [
         "repositories/admin.py",
+        # Before a sandbox approval.
+        "repositories/admin_changes.py",
         # Before a comment about a blocked run.
         "repositories/review_intake.py",
         "repositories/review_runs.py",
@@ -273,7 +279,7 @@ def test_the_services_are_told_the_current_text_once_at_startup() -> None:
     main = _source("main.py")
 
     assert "current_text = app.state.consent_service.current_version" in main
-    assert main.count("text_version=current_text") == 2
+    assert main.count("text_version=current_text") == 3
     # A service built without it shows every switch as off.
     for relative, cls in (
         ("services/repositories.py", "RepositoryService"),

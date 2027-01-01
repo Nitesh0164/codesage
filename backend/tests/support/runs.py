@@ -15,8 +15,10 @@ from app.github.pulls import (
     PullChanged,
     PullFileEntry,
     PullState,
+    RepositoryState,
     TooLarge,
     TooManyFiles,
+    Visibility,
 )
 from app.github.tokens import InstallationToken, TokenScope
 from app.repositories.budget_reserve import database_now
@@ -105,6 +107,7 @@ class StubGitHub:
         self.listings: list[TooManyFiles | PullChanged] = []
         self.texts: dict[str, str | NotText | TooLarge | Missing] = {}
         self.refs: set[str] = set()
+        self.seen_as: list[Visibility | Exception] = [Visibility.PRIVATE]
 
     def add(self, path: str, content: str) -> None:
         self.entries.append(added(path, content))
@@ -120,6 +123,17 @@ class StubGitHub:
         if not await still_allowed():
             raise PermissionEndedError
         await self.called(name)
+
+    async def get_visibility(
+        self, _token: Any, *, still_allowed: Hook, **_: Any
+    ) -> RepositoryState:
+        """The next answer; the last one stays."""
+        await self._ask("visibility", still_allowed)
+        seen = self.seen_as
+        one = seen.pop(0) if len(seen) > 1 else seen[0]
+        if isinstance(one, Exception):
+            raise one
+        return RepositoryState(one, NOW)
 
     async def get_pull(
         self, _token: Any, *, still_allowed: Hook, **_: Any

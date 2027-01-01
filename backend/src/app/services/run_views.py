@@ -20,8 +20,14 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from app.auth.permissions import Permission
 from app.core.clock import Clock, utc_now
 from app.core.errors import NotFoundError
-from app.models import ReviewRun, StoredFinding, ToolCallRecord
-from app.repositories import findings, review_runs, usage_ledger
+from app.models import (
+    ReviewRun,
+    SandboxExecution,
+    StoredFinding,
+    StoredTest,
+    ToolCallRecord,
+)
+from app.repositories import findings, generated_tests, review_runs, usage_ledger
 from app.repositories.context import RepoGrant
 from app.repositories.usage_ledger import CallUsage
 from app.services.paging import rows_to_fetch, split_page
@@ -44,6 +50,15 @@ class RunUsage:
     total_usd: Decimal
     # False: a call is still under way, so this is not everything yet.
     total_is_final: bool
+
+
+@dataclass(frozen=True)
+class TestOfRun:
+    """What the model wrote for one function, and how the sandbox ran it."""
+
+    test: StoredTest
+    # None, one, or two: the second is of the repaired test.
+    attempts: list[SandboxExecution]
 
 
 class RunViewService:
@@ -92,6 +107,18 @@ class RunViewService:
         async with self._granted(user, repository_id) as (session, grant):
             await _run(session, grant, run_id)
             return await findings.list_tool_calls(session, grant, run_id)
+
+    async def tests(
+        self, user: SignedInUser, repository_id: int, run_id: int
+    ) -> list[TestOfRun]:
+        async with self._granted(user, repository_id) as (session, grant):
+            await _run(session, grant, run_id)
+            tests = await generated_tests.list_tests(session, grant, run_id)
+            attempts = await generated_tests.list_attempts(session, grant, run_id)
+        return [
+            TestOfRun(one, [run for run in attempts if run.generated_test_id == one.id])
+            for one in tests
+        ]
 
     async def usage(
         self, user: SignedInUser, repository_id: int, run_id: int

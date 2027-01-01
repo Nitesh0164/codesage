@@ -9,8 +9,13 @@ Who may write:
   ``AdminContext``.
 - ``add_repository_entry``: an administrator of ONE repository, proven by
   a ``RepoGrant`` that carries ``admin``, for something that was done to
-  that repository outside the usual rules (so far one thing: consent
-  withdrawn while GitHub could not confirm the permission).
+  that repository outside the usual rules (consent withdrawn while GitHub
+  could not confirm the permission). One action needs only ``write``: a
+  review that somebody asked for again. Whoever may push can cause one anyway.
+
+
+What CodeSage does by itself is written in ``system_audit``. This module answers
+people, and nothing in here can be called by the system.
 
 The actor of a new row is taken from the context or the grant, not from an
 argument: a caller cannot record somebody else as the actor, and a
@@ -21,6 +26,7 @@ Reading needs an ``AdminContext``.
 
 from dataclasses import dataclass
 from datetime import datetime
+from types import MappingProxyType
 
 from sqlalchemy import insert, select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -36,6 +42,10 @@ from app.repositories.context import (
 
 # What a repository entry points at.
 REPOSITORY_TARGET = "repository"
+
+RERUN_ACTION = "repository.review.rerun"
+# What the grant has to carry. Every action that is not named here: admin.
+_NEEDED = MappingProxyType({RERUN_ACTION: Permission.WRITE})
 
 MAX_PAGE_SIZE = 100
 # One more than a page: the extra row answers "is there a next page?".
@@ -54,6 +64,8 @@ class AuditEntry:
     target_type: str | None
     target_id: int | None
     request_id: str
+    old_value: str | None
+    new_value: str | None
 
 
 async def add_entry(
@@ -67,6 +79,8 @@ async def add_entry(
     now: datetime,
     target_type: str | None = None,
     target_id: int | None = None,
+    old_value: str | None = None,
+    new_value: str | None = None,
 ) -> int:
     """Record that this administrator did ``action``. Returns the row's id."""
     require_admin(ctx)
@@ -82,6 +96,8 @@ async def add_entry(
             target_type=target_type,
             target_id=target_id,
             request_id=request_id,
+            old_value=old_value,
+            new_value=new_value,
         )
         .returning(AuditLog.id)
     )
@@ -105,8 +121,9 @@ async def add_repository_entry(
     are stored or neither is.
     """
     grant = require_grant(session, ctx)
-    if not allows(grant.permission, Permission.ADMIN):
-        raise TypeError("a repository entry needs a grant with admin")
+    needed = _NEEDED.get(action, Permission.ADMIN)
+    if not allows(grant.permission, needed):
+        raise TypeError(f"a repository entry needs a grant with {needed.value}")
     result = await session.execute(
         insert(AuditLog)
         .values(
@@ -134,8 +151,12 @@ async def list_entries(
     *,
     limit: int,
     before_id: int | None = None,
+    changes_only: bool = False,
 ) -> list[AuditEntry]:
-    """The newest entries first. ``before_id`` continues an earlier page."""
+    """The newest entries first. ``before_id`` continues an earlier page.
+
+    ``changes_only``: those with values, so without what was only asked for.
+    """
     require_admin(ctx)
     if type(limit) is not int or not 1 <= limit <= MAX_ROWS:
         raise ValueError("limit is out of range")
@@ -150,9 +171,13 @@ async def list_entries(
         AuditLog.target_type,
         AuditLog.target_id,
         AuditLog.request_id,
+        AuditLog.old_value,
+        AuditLog.new_value,
     )
     if before_id is not None:
         statement = statement.where(AuditLog.id < before_id)
+    if changes_only:
+        statement = statement.where(AuditLog.new_value.is_not(None))
     rows = await session.execute(statement.order_by(AuditLog.id.desc()).limit(limit))
     return [
         AuditEntry(
@@ -166,6 +191,8 @@ async def list_entries(
             target_type=row.target_type,
             target_id=row.target_id,
             request_id=row.request_id,
+            old_value=row.old_value,
+            new_value=row.new_value,
         )
         for row in rows
     ]

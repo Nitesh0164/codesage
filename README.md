@@ -401,7 +401,9 @@ they exist only where sign-in is allowed (this machine).
 | `GET /api/v1/repos/{repo_id}/runs` | whoever can read the repository | its reviews, newest first; `?limit=` and `?before=` |
 | `GET .../runs/{run_id}`, and `/findings`, `/tool-calls`, `/usage` under it | the same | one review, what it found, what the model looked at, what it did cost |
 | `GET /api/v1/admin/repositories` | an administrator | every repository of every account |
-| `GET /api/v1/admin/audit-log` | an administrator | what administrators did, newest first; `?before=` |
+| `GET /api/v1/admin/audit-log` | an administrator | what administrators did, newest first; `?before=`, `?changes_only=true` |
+| more under `/api/v1/admin/` | an administrator | settings, budgets, reservations, accounts, users; switches, lower limits, quotas, sandbox approvals, emergency stop |
+| `GET /api/v1/usage` | a signed-in user | quota and spending of the own account |
 
 **One rule for users: `require_repo_access(user, repo_id, min_permission)`.**
 It answers 404 for all of these, with the same text: no such repository,
@@ -818,8 +820,8 @@ Per minute and caller, counted in Redis in a sliding window
 - Only the address of the connection counts. `X-Forwarded-For` is ignored
   everywhere, so nobody can choose their own.
 
-**Size of a request.** More than 64 KiB is refused with 413 before it is read; only the
-webhook takes up to 25 MB, GitHub's own limit.
+**Size of a request.** More than 64 KiB is refused with 413 before it is read. The webhook
+has a limit of its own (1 MiB by default, see below).
 
 **GitHub's limits.** An answer 429, or a 403 that GitHub marks as a limit, stops all
 requests of that kind in every process until the time GitHub gives, at most one hour
@@ -944,9 +946,9 @@ Limits to know:
 - Deliveries that are waiting while migration `0010` runs have no snapshot:
   they are skipped, not reviewed. Stop the API and the worker before that
   migration: an older worker does not look at the snapshot.
-- Rows in `review_runs` are kept without a time limit, also after the App is
-  uninstalled. Delivery records are deleted after 30 days, runs are not:
-  there is no clean-up job for them yet.
+- Rows of events that were skipped are deleted after 90 days. All other rows in
+  `review_runs` are kept without a time limit, also after the App is uninstalled.
+  Delivery records are deleted after 30 days.
 
 #### How a review run is worked through
 
@@ -1021,6 +1023,42 @@ more paid calls, within the limits of the run. Tested with simulated answers onl
 - What passes is stored, otherwise the reason. **Nothing is run, published or committed.**
   The code is deleted after 30 days.
 - Whatever goes wrong here, the review stays finished.
+
+#### The sandbox (development)
+
+Runs generated tests, and only for a repository that is **private**, approved by an
+administrator, and has a consent that counts. Both switches are off by default.
+
+| Container | Has | Does not have |
+|---|---|---|
+| 1. packages | a list, and a proxy to `pypi.org` and `files.pythonhosted.org` | any code of the repository |
+| 2. tests | code, tests, packages | any network |
+
+Both: read-only, no rights, 512 MB, one processor, a time limit, removed afterwards.
+
+```powershell
+docker build --tag codesage_sandbox:local sandbox-image
+docker build --tag codesage_egress_proxy:local egress-proxy
+docker compose up --detach egress-proxy
+Set-Location backend
+uv run poe sandbox-worker      # a process of this machine, never a container
+```
+
+- A test ends as `kept`, `regression_candidate` or `discarded`. That is a hint for a
+  person: the code under test could write its own report. Nothing is ever committed.
+- GitHub is asked before every run whether the repository is still private. Subscribe the
+  GitHub App to the event **Repository** as well: it ends the approval at once.
+- On a developer machine the containers share the kernel (runc). Production needs gVisor
+  and does not start without it. What the sandbox does not protect against is written in
+  `backend/src/app/sandbox/__init__.py`.
+
+Tried with real Docker on 2027-01-01 (runc): 28 of 28 tests. Not tried: gVisor, ARM64, and
+a repository on GitHub.
+
+#### Asking for a review again
+
+`POST /api/v1/repos/{repo_id}/runs/{run_id}/rerun`, for people with write access. It is a new
+run that uses the quota; consent, switches and budgets are asked again.
 
 #### How a delivery is processed
 

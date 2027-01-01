@@ -36,8 +36,10 @@ from app.services.consents import (
 from app.services.health import CheckFn
 from app.services.login import GitHubLoginService
 from app.services.repositories import RepositoryService
+from app.services.rerun import RerunService
 from app.services.run_views import RunViewService
 from app.services.sessions import SessionService, SignedInUser
+from app.services.usage_views import UsageViewService
 from app.services.webhook_deliveries import DeliveryIntake
 from app.services.webhooks import WebhookService
 
@@ -195,6 +197,14 @@ def get_repository_service(request: Request) -> RepositoryService:
 
 def get_run_view_service(request: Request) -> RunViewService:
     return cast(RunViewService, request.app.state.run_view_service)
+
+
+def get_rerun_service(request: Request) -> RerunService:
+    return cast(RerunService, request.app.state.rerun_service)
+
+
+def get_usage_view_service(request: Request) -> UsageViewService:
+    return cast(UsageViewService, request.app.state.usage_view_service)
 
 
 def get_admin_service(request: Request) -> AdminService:

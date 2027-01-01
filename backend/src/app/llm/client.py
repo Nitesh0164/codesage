@@ -35,6 +35,7 @@ from collections.abc import Callable, Iterator
 from dataclasses import dataclass
 from datetime import timedelta
 from decimal import Decimal
+from enum import Enum
 from typing import cast
 
 import httpcore
@@ -65,7 +66,7 @@ from app.models import LlmOutcome, LlmTask
 from app.models.usage_ledger import LlmProvider
 from app.repositories.app_settings import read_switches
 from app.repositories.context import SystemContext
-from app.repositories.review_runs import may_process_run
+from app.repositories.review_runs import may_process_run, may_run_tests
 from app.repositories.usage_ledger import (
     RunTokens,
     add_entry,
@@ -114,6 +115,18 @@ _LOST = (
 )
 
 
+class RunStage(Enum):
+    """Which question is asked before a call. One of two fixed ones: nobody brings a
+    question of their own."""
+
+    # A review under way.
+    REVIEW = "review"
+    # Its tests, after it is completed. For the worker of the sandbox only. Only a run
+    # with a generated test may ask. That what it asks for is a repair of that test, and
+    # one only, is up to ``app.services.sandbox_runs``: this client cannot tell.
+    SANDBOX = "sandbox"
+
+
 @dataclass(frozen=True)
 class _Sent:
     """What came of the one request. Exactly one of the two is None.
@@ -142,6 +155,7 @@ class LlmClient:
         timer: Callable[[], float] = time.monotonic,
         fake_provider: FakeProvider | None = None,
         tracer: Tracer | None = None,
+        stage: RunStage = RunStage.REVIEW,
     ) -> None:
         """``gate`` and ``settler`` have to share their ``UnsavedAnswers``.
 
@@ -163,6 +177,7 @@ class LlmClient:
         self._fake = fake_provider or FakeProvider()
         self._fake_runs = _FakeRuns()
         self._tracer = tracer
+        self._stage = stage
         # While the tokens of a run are counted, one connection waits for
         # another one. One such pair at a time: many of them could take every
         # connection of the pool and then wait for each other.
@@ -218,7 +233,13 @@ class LlmClient:
         return self._settings.openai_live is True and switches.ai_enabled is True
 
     async def _may_process(self, session: AsyncSession, request: LlmRequest) -> bool:
-        return await may_process_run(
+        ask = may_process_run
+        if self._stage is not RunStage.REVIEW:
+            if request.task is not LlmTask.TESTS:
+                # A finished run is reviewed by nobody.
+                return False
+            ask = may_run_tests
+        return await ask(
             session,
             LLM,
             run_id=request.review_run_id,

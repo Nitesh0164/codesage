@@ -26,7 +26,7 @@ from app.core.config import MAX_ADMIN_GITHUB_IDS, Settings
 from app.main import create_app
 from app.models.audit_log import ACTION_PATTERN
 from app.repositories import admin as admin_queries
-from app.repositories import audit_log, tenant
+from app.repositories import admin_changes, admin_reads, audit_log, tenant
 from app.repositories.context import (
     SystemContext,
     UserContext,
@@ -315,10 +315,12 @@ def test_the_access_check_has_one_caller() -> None:
     users = [
         relative for relative, _ in _files() if _calls(relative, "require_repo_access")
     ]
-    # Giving or withdrawing consent, reading a repository, and its runs.
+    # Giving or withdrawing consent, reading a repository, its runs, and asking for a
+    # review again.
     assert users == [
         "services/consents.py",
         "services/repositories.py",
+        "services/rerun.py",
         "services/run_views.py",
     ]
 
@@ -390,10 +392,13 @@ def test_a_system_context_is_a_named_constant_of_a_service() -> None:
         "services/publisher.py",
         "services/pull_requests.py",
         "services/quota_notice.py",
+        "services/rerun.py",
         "services/retention.py",
         "services/reviewer.py",
         "services/run_follow_up.py",
         "services/run_processing.py",
+        # Acts for the run of a job, like the one above.
+        "services/sandbox_runs.py",
         "services/sessions.py",
         "services/synthetic.py",
         "services/test_writing.py",
@@ -413,17 +418,25 @@ USER_FACING = [
     "api/routes/health.py",
     "api/routes/me.py",
     "api/routes/repos.py",
+    "api/routes/rerun.py",
     "api/routes/runs.py",
+    "api/routes/usage.py",
     "api/routes/webhooks.py",
     "repositories/admin.py",
+    "repositories/admin_changes.py",
+    "repositories/admin_reads.py",
     "repositories/audit_log.py",
+    "repositories/own_usage.py",
     "repositories/tenant.py",
     "services/admin.py",
+    "services/admin_actions.py",
+    "services/admin_views.py",
     "services/consents.py",
     "services/paging.py",
     "services/repo_authz.py",
     "services/repositories.py",
     "services/run_views.py",
+    "services/usage_views.py",
 ]
 
 
@@ -522,7 +535,13 @@ async def test_a_user_context_is_not_a_grant() -> None:
 
 @pytest.mark.parametrize(
     "function",
-    [audit_log.add_entry, audit_log.list_entries, *_public(admin_queries)],
+    [
+        audit_log.add_entry,
+        audit_log.list_entries,
+        *_public(admin_queries),
+        *_public(admin_reads),
+        *_public(admin_changes),
+    ],
     ids=lambda f: f.__name__,
 )
 @pytest.mark.parametrize("ctx", [*WRONG, UserContext(7)])
@@ -679,8 +698,23 @@ def test_no_admin_route_lives_outside_the_admin_router(
         assert "Depends(get_admin)" not in source, path.name
     served = create_app(make_settings(app_env="local")).openapi()["paths"]
     assert sorted(path for path in served if "admin" in path) == [
+        "/api/v1/admin/accounts",
+        "/api/v1/admin/accounts/{account_id}/budget",
+        "/api/v1/admin/accounts/{account_id}/quota",
         "/api/v1/admin/audit-log",
+        "/api/v1/admin/budget",
+        "/api/v1/admin/budget/day",
+        "/api/v1/admin/budget/month",
+        "/api/v1/admin/emergency-stop",
+        "/api/v1/admin/emergency-stop/lift",
         "/api/v1/admin/repositories",
+        "/api/v1/admin/repositories/{repository_id}/sandbox-approval",
+        "/api/v1/admin/reservations",
+        "/api/v1/admin/sandbox-approvals",
+        "/api/v1/admin/settings",
+        "/api/v1/admin/switches/ai",
+        "/api/v1/admin/switches/sandbox",
+        "/api/v1/admin/users",
     ]
 
 
@@ -691,6 +725,21 @@ def test_every_admin_route_has_a_fixed_action_name() -> None:
     assert names == [
         "admin.audit_log.read",
         "admin.repositories.read",
+        "admin.settings.read",
+        "admin.budget.read",
+        "admin.reservations.read",
+        "admin.accounts.read",
+        "admin.sandbox_approvals.read",
+        "admin.users.read",
+        "admin.ai_switch.set",
+        "admin.sandbox_switch.set",
+        "admin.emergency_stop.set",
+        "admin.emergency_stop.lift",
+        "admin.day_limit.set",
+        "admin.month_limit.set",
+        "admin.account_limit.set",
+        "admin.quota.set",
+        "admin.sandbox_approval.set",
         "admin.unknown_address.request",
     ]
     assert len(set(names)) == len(names)
@@ -707,9 +756,11 @@ def test_the_catch_all_is_the_last_admin_route_and_hidden() -> None:
     assert last.path == "/admin/{rest:path}"
     assert last.include_in_schema is False
     assert last.methods == {"GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS"}
-    # Everything above it only reads, for now.
+    # Above it: what its name says. ``read`` reads, everything else is a change, with
+    # a method that needs the CSRF header.
     for route in named:
-        assert route.methods == {"GET"}, route.path
+        reads = route.name.endswith(".read")
+        assert route.methods in ([{"GET"}] if reads else [{"PUT"}, {"POST"}]), route
         assert route.include_in_schema is True
 
 
@@ -757,8 +808,12 @@ def test_me_tells_who_is_an_admin_without_recording_or_granting() -> None:
 ADMIN_CODE = [
     "api/routes/admin.py",
     "repositories/admin.py",
+    "repositories/admin_changes.py",
+    "repositories/admin_reads.py",
     "repositories/audit_log.py",
     "services/admin.py",
+    "services/admin_actions.py",
+    "services/admin_views.py",
 ]
 
 

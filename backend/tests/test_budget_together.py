@@ -368,6 +368,44 @@ async def test_an_answer_that_can_never_be_stored_stops_everybody(
     assert await world.statuses() == ["dispatched"]
 
 
+_STOP = (
+    "SELECT ai_emergency_stop, ai_emergency_stop_reason, ai_emergency_stopped_at "
+    "FROM app_settings"
+)
+
+
+@pytest.mark.parametrize("on_before", [False, True])
+async def test_trying_to_store_it_again_does_not_touch_a_stop(
+    world: World, on_before: bool
+) -> None:
+    """It is tried every half minute. A stop that always gets a new time could never be
+    lifted, and the reason that was there first may be worth more."""
+    worker, _ = await _kept(world, SMALL)
+    async with world.factory() as session, session.begin():
+        await session.execute(text("SET LOCAL session_replication_role = replica"))
+        await session.execute(
+            text("UPDATE budget_periods SET reserved_usd = reserved_usd + 0.1")
+        )
+    if on_before:
+        await world.execute(
+            "UPDATE app_settings SET ai_emergency_stop = true, "
+            "ai_emergency_stop_reason = 'an overrun'"
+        )
+    else:
+        await worker.settler.store_unsaved()
+    before = await world.rows(_STOP)
+    assert before[0].ai_emergency_stop is True
+
+    with capture_logs() as lines:
+        await worker.settler.store_unsaved()
+        await worker.settler.store_unsaved()
+
+    assert await world.rows(_STOP) == before
+    # The stop says nothing about it, so the error log has to, every time.
+    again = [line for line in lines if line["event"] == "budget_answer_still_unsaved"]
+    assert [line["log_level"] for line in again] == ["error", "error"]
+
+
 async def test_a_failure_of_another_job_stops_a_dispatch_under_way(
     world: World,
 ) -> None:

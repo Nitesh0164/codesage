@@ -30,6 +30,7 @@ HANDLED_EVENTS = frozenset(
         "installation_repositories",
         "github_app_authorization",
         "pull_request",
+        "repository",
     }
 )
 

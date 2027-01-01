@@ -15,6 +15,7 @@ Neither may see anything of the other.
 
 from dataclasses import dataclass, field
 from datetime import timedelta
+from decimal import Decimal
 from typing import Any
 
 import httpx
@@ -30,8 +31,11 @@ from app.services.admin_check import LiveAdminVerifier
 from app.services.consents import ConsentService, RepositoryConsentService
 from app.services.repo_authz import RepoAuthorizer
 from app.services.repositories import RepositoryService
+from app.services.rerun import RerunService
+from app.services.review_quota import QuotaDefaults
 from app.services.run_views import RunViewService
 from app.services.sessions import SignedInUser
+from app.services.usage_views import UsageViewService
 from support.access import (
     MAX_AGE,
     StubGitHub,
@@ -52,6 +56,7 @@ from support.installations import (
     TransactionalSync,
 )
 from support.oauth import BASE_URL
+from support.webhooks import FakeJobQueue
 
 ALICE_GITHUB_ID = 31337
 BOB_GITHUB_ID = 42424
@@ -257,6 +262,22 @@ def build_api(app: FastAPI, world: Tenants, *admin_github_ids: int) -> Api:
     app.state.repository_service = world.repositories()
     app.state.run_view_service = RunViewService(
         world.factory, max_age=MAX_AGE, clock=world.clock
+    )
+    jobs = FakeJobQueue()
+    app.state.job_queue = jobs
+    app.state.rerun_service = RerunService(
+        world.factory,
+        max_age=MAX_AGE,
+        text_version="v1",
+        quota=QuotaDefaults(50, 50),
+        enqueue=jobs.enqueue_review_run,
+        clock=world.clock,
+    )
+    app.state.usage_view_service = UsageViewService(
+        world.factory,
+        quota=QuotaDefaults(10, 30),
+        account_month_usd=Decimal("0.5"),
+        clock=world.clock,
     )
     app.state.admin_service = world.admins(*admin_github_ids)
     app.state.consent_service = ConsentService(text_version=LATEST_VERSION)

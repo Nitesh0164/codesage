@@ -1,7 +1,8 @@
 """Reading a pull request, as the App: what it is, its files, one file's text.
 
 The credential is an installation token for ONE repository that can only read
-(``pull_scope``). Any other token is refused before anything is sent.
+(``pull_scope``; for ``get_visibility`` ``visibility_scope``, which reads no code). Any
+other token is refused before anything is sent.
 
 The repository is named by GitHub's id, in the path ``/repositories/{id}``: a name
 may be old, or belong to somebody else by now.
@@ -32,12 +33,15 @@ import re
 import unicodedata
 from collections.abc import AsyncIterator, Awaitable, Callable
 from dataclasses import dataclass, field
+from datetime import datetime
+from enum import StrEnum
 from typing import Annotated, Any, Literal, TypeVar
 
 from githubkit import GitHub
 from githubkit.exception import GitHubException, RequestTimeout
 from pydantic import (
     AfterValidator,
+    AwareDatetime,
     BaseModel,
     ConfigDict,
     Field,
@@ -100,12 +104,31 @@ def pull_scope(github_repository_id: int) -> TokenScope:
     )
 
 
+def visibility_scope(github_repository_id: int) -> TokenScope:
+    """What a repository is, and nothing that is in it."""
+    return TokenScope.of([github_repository_id], {"metadata": "read"})
+
+
 # Asked before EVERY request, not only once per method: a list of files is up to 31
 # requests, and a consent can end between two of them. No: ``PermissionEndedError``.
 StillAllowed = Callable[[], Awaitable[bool]]
 
 
 # --- What the caller gets -------------------------------------------------------------
+
+
+class Visibility(StrEnum):
+    PRIVATE = "private"
+    # Of a company: everybody in it may read it, whoever that is.
+    INTERNAL = "internal"
+    PUBLIC = "public"
+
+
+@dataclass(frozen=True)
+class RepositoryState:
+    visibility: Visibility
+    # GitHub's own time of the repository.
+    updated_at: datetime
 
 
 @dataclass(frozen=True)
@@ -170,6 +193,16 @@ class _Repository(BaseModel):
     model_config = _CONFIG
 
     id: _GitHubId
+
+
+class _WholeRepository(BaseModel):
+    model_config = _CONFIG
+
+    id: _GitHubId
+    # Both have to be there, and to say the same.
+    private: StrictBool
+    visibility: Visibility
+    updated_at: AwareDatetime
 
 
 class _Base(BaseModel):
@@ -253,6 +286,25 @@ class GitHubPulls:
         self._limits = limits or RateLimits()
         self._timeout = timeout_seconds
         self._answer_timeout = answer_timeout_seconds
+
+    async def get_visibility(
+        self,
+        token: InstallationToken,
+        *,
+        github_repository_id: int,
+        still_allowed: StillAllowed,
+    ) -> RepositoryState:
+        """Who may read this repository, at this moment. What is not perfectly clear
+        is an error, so that nobody takes it for "private"."""
+        if token.scope != visibility_scope(github_repository_id):
+            raise ValueError("the token is not limited to this question")
+        async with self._reader(token, still_allowed) as github:
+            answer = await github.json(f"/repositories/{github_repository_id}")
+        found = _checked(_WholeRepository, answer)
+        is_public = found.visibility is Visibility.PUBLIC
+        if found.id != github_repository_id or found.private is is_public:
+            raise GitHubUnavailableError("unexpected answer")
+        return RepositoryState(found.visibility, found.updated_at)
 
     async def get_pull(
         self,

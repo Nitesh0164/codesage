@@ -21,7 +21,7 @@ from app.github.pulls import GitHubPulls
 from app.github.rate_limit import RateLimits
 from app.github.reviews import GitHubReviews
 from app.github.user_api import GitHubUserClient, RequestBudget
-from app.jobs import review_worker, worker
+from app.jobs import review_worker, sandbox_worker, worker
 from app.main import create_app
 from app.services.test_writing import AiTestWriter
 from support.github import API, CLIENT_ID, DUMMY_TOKEN
@@ -104,6 +104,10 @@ PROCESSES: dict[str, tuple[Callable[[Settings], Any], set[type]]] = {
     "review_worker": (
         lambda settings: _worker(review_worker, settings),
         {GitHubAppClient, GitHubPulls, GitHubReviews},
+    ),
+    "sandbox_worker": (
+        lambda settings: _worker(sandbox_worker, settings),
+        {GitHubAppClient, GitHubPulls},
     ),
 }
 

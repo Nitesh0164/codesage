@@ -18,7 +18,18 @@ from app.api.error_handlers import register_error_handlers
 from app.api.middleware import RequestContextMiddleware
 from app.api.paths import API_V1_PREFIX
 from app.api.rate_limits import RateLimiter
-from app.api.routes import admin, auth, consent, health, me, repos, runs, webhooks
+from app.api.routes import (
+    admin,
+    auth,
+    consent,
+    health,
+    me,
+    repos,
+    rerun,
+    runs,
+    usage,
+    webhooks,
+)
 from app.core.body_limit import BodyLimitMiddleware
 from app.core.config import Settings, get_settings
 from app.core.database import create_engine, create_session_factory
@@ -32,8 +43,11 @@ from app.services.admin import AdminService
 from app.services.admin_check import build_live_admin_verifier
 from app.services.consents import ConsentService, RepositoryConsentService
 from app.services.repositories import RepositoryService
+from app.services.rerun import RerunService
+from app.services.review_quota import QuotaDefaults
 from app.services.run_views import RunViewService
 from app.services.sessions import SessionService
+from app.services.usage_views import UsageViewService
 
 log = structlog.get_logger(__name__)
 
@@ -76,6 +90,23 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     app.state.run_view_service = RunViewService(
         app.state.session_factory,
         max_age=timedelta(minutes=settings.access_max_age_minutes),
+    )
+    # The same defaults as the worker and the budget count with.
+    quota = QuotaDefaults(
+        reviews_per_day=settings.quota_reviews_per_day,
+        reviews_per_month=settings.quota_reviews_per_month,
+    )
+    app.state.rerun_service = RerunService(
+        app.state.session_factory,
+        max_age=timedelta(minutes=settings.access_max_age_minutes),
+        text_version=current_text,
+        quota=quota,
+        enqueue=app.state.job_queue.enqueue_review_run,
+    )
+    app.state.usage_view_service = UsageViewService(
+        app.state.session_factory,
+        quota=quota,
+        account_month_usd=settings.budget_account_monthly_usd,
     )
     # Who is an administrator is decided here, once, from the settings.
     app.state.admin_service = AdminService(
@@ -156,6 +187,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app.include_router(me.router, prefix=API_V1_PREFIX)
     app.include_router(repos.router, prefix=API_V1_PREFIX)
     app.include_router(runs.router, prefix=API_V1_PREFIX)
+    app.include_router(rerun.router, prefix=API_V1_PREFIX)
+    app.include_router(usage.router, prefix=API_V1_PREFIX)
     app.include_router(consent.router, prefix=API_V1_PREFIX)
     app.include_router(admin.router, prefix=API_V1_PREFIX)
     # No version prefix: this URL is registered at GitHub and must not move.

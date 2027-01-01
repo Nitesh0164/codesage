@@ -22,6 +22,12 @@ from app.models.repo_access import PERMISSION_LEVELS, RepoAccess
 from app.models.repo_consent import REVOKE_REASONS, RepoConsent
 from app.models.repository import Repository
 from app.models.review_run import ReviewRun, ReviewRunStatus, RunEnd
+from app.models.sandbox_execution import (
+    SandboxExecution,
+    SandboxLimit,
+    SandboxOutcome,
+    SandboxReason,
+)
 from app.models.tool_call import ToolCallRecord, ToolName, ToolOutcome
 from app.models.usage_ledger import LlmOutcome, LlmProvider, LlmTask, UsageEntry
 from app.models.user import User
@@ -57,6 +63,10 @@ __all__ = [
     "ReviewRun",
     "ReviewRunStatus",
     "RunEnd",
+    "SandboxExecution",
+    "SandboxLimit",
+    "SandboxOutcome",
+    "SandboxReason",
     "StoredFinding",
     "StoredTest",
     "ToolCallRecord",

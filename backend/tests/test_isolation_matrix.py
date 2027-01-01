@@ -14,12 +14,15 @@ What must hold everywhere:
 """
 
 import json
+from dataclasses import replace
 from typing import Any
 
 import httpx
 import pytest
+from limits import RateLimitItemPerMinute
 from sqlalchemy import text
 
+from app.api import rate_limits
 from app.auth.permissions import Permission
 from app.core.errors import NotFoundError
 from support.consent import ACCEPT_V1
@@ -198,7 +201,10 @@ async def test_a_repository_route_answers_only_who_holds_the_permission(
             role = Permission.parse(held.get(repo))
             allowed = role is not None and role.rank >= rule.min_permission.rank
             what = f"{actor} {rule.method} {repo}"
-            expected = 200 if allowed else 404
+            # Their runs still wait, so nobody can have one repeated. But only who may
+            # ask is told so.
+            reached = 409 if rule.path.endswith("/rerun") else 200
+            expected = reached if allowed else 404
             if actor == VISITOR:
                 expected = 401
             if answer.status_code != expected:
@@ -243,10 +249,13 @@ async def _runs(world: World) -> dict[str, list[int]]:
 
 @pytest.mark.parametrize("rule", [r for r in ROUTES if "{run_id}" in r.path], ids=str)
 async def test_a_run_answers_only_under_its_own_repository(
-    world: World, rule: Rule
+    world: World, rule: Rule, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Every run under the address of every repository, also of those the asker may
     see: knowing the id of a run is worth nothing."""
+    # More requests in a minute than one person may send (see test_rate_limits.py).
+    many = replace(rate_limits.WRITE, rate=RateLimitItemPerMinute(1_000_000))
+    monkeypatch.setattr(rate_limits, "WRITE", many)
     await world.pull_requests_everywhere()
     # A2 changes hands. What was recorded before is nobody's any more.
     await world.move("A2", "globex")
@@ -258,14 +267,24 @@ async def test_a_run_answers_only_under_its_own_repository(
     problems: list[str] = []
     for actor in PEOPLE:
         nothing = await world.call(actor, "GET", NO_SUCH_ADDRESS)
+        proof = _csrf(world, actor) if rule.changes else None
         for repo in REPOS:
             mine = world.model.visible_runs(actor, repo) or []
+            role = Permission.parse(world.model.visible(actor).get(repo))
+            assert rule.min_permission is not None
+            if role is None or role.rank < rule.min_permission.rank:
+                mine = []
             for run_id, name in names.items():
                 answer = await world.call(
-                    actor, "GET", _address(world, rule, repo, run_id)
+                    actor,
+                    rule.method,
+                    _address(world, rule, repo, run_id),
+                    headers=proof,
                 )
                 what = f"{actor}, {name} under {repo}"
-                expected = 200 if name in mine else 404
+                # The run still waits: it cannot be repeated, but it was found.
+                found = 409 if rule.path.endswith("/rerun") else 200
+                expected = found if name in mine else 404
                 if answer.status_code != expected:
                     problems.append(f"{what}: {answer.status_code}, not {expected}")
                 problems += [f"{what}: shows {x}" for x in world.leaks(actor, answer)]
@@ -469,11 +488,22 @@ async def test_an_admin_route_exists_for_administrators_only(
         if actor == "dana":
             # The administrator: a real route answers, any other address
             # under /admin is 404. Either way the request is on record.
-            assert answer.status_code == (200 if named else 404), actor
+            # A change without a body is refused, but only after the check. The stop
+            # needs no body.
+            no_body = rule.changes and not path.endswith("/emergency-stop")
+            there = 422 if no_body else 200
+            assert answer.status_code == (there if named else 404), actor
+            # The stop is a change that needs no body, so it has a second entry:
+            # what it changed.
+            entries = 2 if path.endswith("/emergency-stop") else 1
             assert [(method, who) for _, method, who in recorded] == [
                 (rule.method, PEOPLE["dana"].github_user_id)
-            ]
-            assert world.leaks(actor, answer, as_admin=True) == []
+            ] * entries
+            leaks = world.leaks(actor, answer, as_admin=True)
+            if path.endswith("/admin/users"):
+                # The one list that is about people: their login, nothing else.
+                leaks = [one for one in leaks if not one.endswith("'s login")]
+            assert leaks == []
         else:
             assert answer.status_code == 404, actor
             assert recorded == [], actor
@@ -652,6 +682,8 @@ def _every_address(world: World) -> list[str]:
     found: list[str] = []
     for path in dict.fromkeys(rule.path for rule in ROUTES):
         if "{repo_id}" in path:
+            # No repository has a run here.
+            path = path.replace("{run_id}", "1")
             found += [
                 path.replace("{repo_id}", str(world.repo_ids[repo])) for repo in REPOS
             ]
@@ -688,6 +720,10 @@ async def test_no_changing_request_changes_anything_for_anybody(
     before = await world.snapshot(*TENANT_TABLES)
     audit_before = await _audit(world)
     problems: list[str] = []
+    proven = proof == "own CSRF token"
+    admin_changes = {
+        (r.method, r.path) for r in ROUTES if r.kind is Kind.ADMIN and r.changes
+    }
     for path in _every_address(world):
         for method in _CHANGING:
             for actor in ACTORS:
@@ -715,6 +751,10 @@ async def test_no_changing_request_changes_anything_for_anybody(
                     # The repository's own administrator: "nothing to
                     # withdraw" is a plain answer.
                     allowed.add(200)
+                if (method, path) in admin_changes and actor == "dana" and proven:
+                    # The administrator. The wishes are no switch, no amount and no
+                    # quota either; the emergency stop reads no body.
+                    allowed = {200 if path.endswith("/emergency-stop") else 422}
                 if answer.status_code not in allowed:
                     problems.append(f"{actor} {method} {path}: {answer.status_code}")
                 problems += [

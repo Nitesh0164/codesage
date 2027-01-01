@@ -16,10 +16,18 @@ from sqlalchemy import text
 from app.api.routes.runs import Usage
 from app.core.config import Settings
 from app.main import create_app
-from app.models import ToolName, ToolOutcome
+from app.models import NoTestReason, ToolName, ToolOutcome
+from app.models.sandbox_execution import SandboxOutcome, SandboxReason
 from app.repositories import findings as store
 from app.repositories.findings import NewFinding, NewToolCall
+from app.repositories.generated_tests import NewTest, add_tests, purge_test_code
 from app.repositories.run_processing import start_run
+from app.repositories.sandbox_executions import (
+    Attempt,
+    finish_attempts,
+    purge_sandbox_texts,
+    take_tests,
+)
 from app.review.findings import Category, Finding, Severity, Source
 from app.services.sessions import SignedInUser
 from support.access import MAX_AGE
@@ -43,7 +51,7 @@ SettingsFactory = Callable[..., Settings]
 NOT_FOUND = {"error": {"code": "not_found", "message": "Resource not found."}}
 LONG_AGO = datetime(2020, 1, 1, tzinfo=UTC)
 NOW = datetime(2026, 12, 1, 12, 30, tzinfo=UTC)
-PARTS = ("", "/findings", "/tool-calls", "/usage")
+PARTS = ("", "/findings", "/tool-calls", "/usage", "/tests")
 
 FOUND = NewFinding(
     Finding(
@@ -64,6 +72,9 @@ FOUND = NewFinding(
 LOOKED = NewToolCall(
     1, ToolName.READ_FILE, ToolOutcome.OK, 12, "src/app.py", (1, 60), "b" * 64
 )
+
+WRITTEN = NewTest("src/app.py", "Shop.buy", 3, 1, code="def test_buy(): ...")
+NOT_WRITTEN = NewTest("src/app.py", "sell", 9, 0, reason=NoTestReason.NO_ROOM)
 
 
 @pytest.fixture
@@ -102,6 +113,7 @@ async def reviewed(s: RunScene, *, number: int = 7) -> int:
         assert await start_run(session, TEST, run_id, accepted_since=LONG_AGO, now=NOW)
         await store.add_findings(session, TEST, run_id, [FOUND])
         await store.add_tool_call(session, TEST, run_id, LOOKED)
+        await add_tests(session, TEST, run_id, [WRITTEN, NOT_WRITTEN])
     return run_id
 
 
@@ -229,6 +241,10 @@ async def test_a_finding_without_its_code_says_since_when(
 async def test_a_run_without_anything(api: Api, s: RunScene) -> None:
     run_id = await s.run()
     assert await told(api, s.t.alice, url(s, run_id, "/findings")) == {"findings": []}
+    assert await told(api, s.t.alice, url(s, run_id, "/tests")) == {
+        "tests": [],
+        "writing_enabled": False,
+    }
     calls = await told(api, s.t.alice, url(s, run_id, "/tool-calls"))
     assert calls == {"tool_calls": []}
     assert await told(api, s.t.alice, url(s, run_id, "/usage")) == {
@@ -236,6 +252,142 @@ async def test_a_run_without_anything(api: Api, s: RunScene) -> None:
         "total_usd": "0",
         "total_is_final": True,
     }
+
+
+# --- The tests the model wrote ------------------------------------------------------
+
+
+async def _tests(api: Api, s: RunScene, run_id: int) -> list[Any]:
+    answer = await told(api, s.t.alice, url(s, run_id, "/tests"))
+    return list(answer["tests"])
+
+
+async def _run_twice(s: RunScene, run_id: int) -> None:
+    """It failed, was repaired, and failed again."""
+    async with s.t.world.factory() as session, session.begin():
+        [taken] = await take_tests(session, TEST, run_id)
+        ends = [
+            Attempt(
+                taken.id,
+                1,
+                SandboxOutcome.REPAIRED,
+                SandboxReason.TEST_BROKEN,
+                duration_ms=1_200,
+                install_ms=3_000,
+                output="E   NameError",
+            ),
+            Attempt(
+                taken.id,
+                2,
+                SandboxOutcome.REGRESSION_CANDIDATE,
+                SandboxReason.EXPECTATION_NOT_MET,
+                duration_ms=900,
+                output="E   assert 1 == 2",
+                code="def test_buy(): assert buy() == 2",
+            ),
+        ]
+        assert await finish_attempts(session, TEST, run_id, ends)
+
+
+async def test_tests_and_why_there_is_none(api: Api, s: RunScene) -> None:
+    run_id = await reviewed(s)
+
+    first, second = await _tests(api, s, run_id)
+
+    assert first.pop("id") < second.pop("id")
+    # The hash is ours and not in it.
+    assert first == {
+        "path": "src/app.py",
+        "name": "Shop.buy",
+        "line": 3,
+        "status": "generated",
+        "reason": None,
+        "code": "def test_buy(): ...",
+        "code_purged_at": None,
+        "attempts": [],
+    }
+    assert second == {
+        "path": "src/app.py",
+        "name": "sell",
+        "line": 9,
+        "status": "not_generated",
+        "reason": "no_room",
+        "code": None,
+        "code_purged_at": None,
+        "attempts": [],
+    }
+
+
+async def test_every_attempt_with_what_pytest_said(api: Api, s: RunScene) -> None:
+    run_id = await reviewed(s)
+    # Another run has its own.
+    other = await reviewed(s, number=8)
+    await _run_twice(s, run_id)
+
+    written, none = await _tests(api, s, run_id)
+
+    assert none["attempts"] == []
+    first, second = written["attempts"]
+    for one in (first, second):
+        assert one.pop("created_at") and one.pop("finished_at")
+    assert first == {
+        "attempt": 1,
+        "outcome": "repaired",
+        "reason": "test_broken",
+        "limit_hit": None,
+        "duration_ms": 1_200,
+        "install_ms": 3_000,
+        "output": "E   NameError",
+        "code": None,
+        "purged_at": None,
+    }
+    assert second == {
+        "attempt": 2,
+        "outcome": "regression_candidate",
+        "reason": "expectation_not_met",
+        "limit_hit": None,
+        "duration_ms": 900,
+        "install_ms": None,
+        "output": "E   assert 1 == 2",
+        "code": "def test_buy(): assert buy() == 2",
+        "purged_at": None,
+    }
+    assert [one["attempts"] for one in await _tests(api, s, other)] == [[], []]
+
+
+async def test_deleted_code_of_tests_says_since_when(api: Api, s: RunScene) -> None:
+    run_id = await reviewed(s)
+    await _run_twice(s, run_id)
+    later = datetime(2100, 1, 1, tzinfo=UTC)
+    async with s.t.world.factory() as session, session.begin():
+        assert await purge_test_code(session, TEST, before=later) == 1
+        assert await purge_sandbox_texts(session, TEST, before=later) == 2
+
+    written, _ = await _tests(api, s, run_id)
+
+    assert (written["code"], written["status"]) == (None, "generated")
+    assert written["code_purged_at"] is not None
+    for one in written["attempts"]:
+        assert (one["output"], one["code"]) == (None, None)
+        assert one["purged_at"] is not None
+
+
+async def test_whether_tests_are_written_now(
+    make_settings: SettingsFactory, s: RunScene
+) -> None:
+    run_id = await s.run()
+    api = build_api(create_app(make_settings(review_generate_tests=True)), s.t.world)
+    answer = await told(api, s.t.alice, url(s, run_id, "/tests"))
+    assert answer == {"tests": [], "writing_enabled": True}
+
+
+async def test_me_tells_the_name_of_the_app(
+    make_settings: SettingsFactory, s: RunScene
+) -> None:
+    for slug in (None, "a-name"):
+        app = create_app(make_settings(github_app_slug=slug))
+        me = await told(build_api(app, s.t.world), s.t.alice, "/api/v1/me")
+        assert me["github_app_slug"] == slug
 
 
 # --- What it did cost --------------------------------------------------------------

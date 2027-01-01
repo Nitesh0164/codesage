@@ -228,6 +228,7 @@ async def test_sign_in_then_the_worker_syncs_and_me_shows_when(
         "csrf_token",
         "access_synced_at",
         "is_admin",
+        "github_app_slug",
     }
     # GitHub was asked with the user's own token, once per listing.
     assert installations.call_count == 1

@@ -16,10 +16,10 @@ green. Never: force-push, bypassing CI, deleting branches, paid API calls, live
 AI, real secrets, DocuMind, public deployment, destructive database changes.
 Those still need the owner.
 
-Checkpoint: Phases 5 to 8 and 10 are built, tested with simulated answers only. Open and the
+Checkpoint: Phases 5 to 10 are built, tested with simulated answers only. Open and the
 owner's: 4.6 (billing, price, both switches) and the real test transfer of 5.1
 (webhook delivery, App permissions "Contents: Read-only" and "Pull requests: Read
-and write" and "Checks: Read and write"). Next: Phase 9.
+and write" and "Checks: Read and write"). Next: Phase 11.
 
 ## Phase 0 — Scaffold (feat/scaffold)
 0.1 Pre-flight + monorepo skeleton
@@ -219,6 +219,9 @@ Gate: S1, S2, S3 and the event-time part of S4 are done and verified.
 
 ## Phase 9 — Sandbox (feat/sandbox)
 Gate: S5 is done and verified before 9.1.
+Done 2027-01-01 with runc: 9.1 to 9.4, 9.6 and 9.5 without the follow-up PR.
+Open: that PR (needs write access to the code of users: the owner decides), gVisor and
+ARM64 (production machine). Brought forward: server side of 11.3 and 11.4, 12.1, S6.
 9.1 sandbox-image (ARM64 + x86); sandbox worker on its own queue.
 9.2 Egress proxy: Squid container with allowlist pypi.org and
     files.pythonhosted.org:443 only; internal network
