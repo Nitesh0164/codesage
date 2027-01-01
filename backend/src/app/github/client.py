@@ -10,12 +10,7 @@ from datetime import datetime
 from typing import Any
 
 from githubkit import GitHub
-from githubkit.exception import (
-    GitHubException,
-    RateLimitExceeded,
-    RequestFailed,
-    RequestTimeout,
-)
+from githubkit.exception import GitHubException, RequestTimeout
 from pydantic import BaseModel, ConfigDict, SecretStr, ValidationError
 
 from app import __version__
@@ -26,6 +21,7 @@ from app.github.errors import (
     InstallationAccessDeniedError,
     InstallationNotFoundError,
 )
+from app.github.rate_limit import APP, RateLimits, Refused, refused_by, stop_at_errors
 from app.github.tokens import InstallationToken, TokenScope
 
 # A constant, not a setting, on purpose: every request carries a credential,
@@ -76,34 +72,32 @@ def _bearer(app_jwt: str) -> dict[str, str]:
     return {"Authorization": f"Bearer {app_jwt}"}
 
 
-def _translate(exc: GitHubException, installation_id: int | None) -> GitHubAppError:
-    """Map a githubkit exception to one of ours, keeping only safe facts."""
-    if isinstance(exc, RequestTimeout):
-        return GitHubUnavailableError("timeout")
-    if isinstance(exc, RateLimitExceeded):
-        return GitHubUnavailableError(
-            "rate limited", retry_after_seconds=int(exc.retry_after.total_seconds())
+def _translate(refused: Refused, installation_id: int | None) -> GitHubAppError:
+    """Map an answer that is an error to one of ours."""
+    unavailable = refused.unavailable()
+    if unavailable is not None:
+        return unavailable
+    status = refused.status
+    if status == 401:
+        return GitHubAppAuthenticationError(
+            "GitHub rejected the App JWT (HTTP 401). Check the client id, "
+            "the private key and the server clock."
         )
-    if isinstance(exc, RequestFailed):
-        status = exc.response.status_code
-        if status == 401:
-            return GitHubAppAuthenticationError(
-                "GitHub rejected the App JWT (HTTP 401). Check the client id, "
-                "the private key and the server clock."
-            )
-        if installation_id is not None and status == 404:
-            return InstallationNotFoundError(installation_id)
-        if installation_id is not None and status in (403, 422):
-            return InstallationAccessDeniedError(installation_id, status)
-        if status >= 500:
-            return GitHubUnavailableError(f"HTTP {status}")
-        return GitHubAppError(f"Unexpected answer from GitHub (HTTP {status}).")
-    # Connection refused, DNS failure, TLS error, ...
-    return GitHubUnavailableError("network error")
+    if installation_id is not None and status == 404:
+        return InstallationNotFoundError(installation_id)
+    if installation_id is not None and status in (403, 422):
+        return InstallationAccessDeniedError(installation_id, status)
+    return GitHubAppError(f"Unexpected answer from GitHub (HTTP {status}).")
 
 
 class GitHubAppClient:
-    def __init__(self, timeout_seconds: float = REQUEST_TIMEOUT_SECONDS) -> None:
+    def __init__(
+        self,
+        timeout_seconds: float = REQUEST_TIMEOUT_SECONDS,
+        *,
+        limits: RateLimits | None = None,
+    ) -> None:
+        self._limits = limits or RateLimits()
         self._github = GitHub(
             base_url=GITHUB_API_URL,
             timeout=timeout_seconds,
@@ -112,8 +106,9 @@ class GitHubAppClient:
             # written anywhere by a library.
             http_cache=False,
             # No silent retries (which may sleep for minutes on a rate
-            # limit). Callers decide; backoff arrives in Phase 12.2.
+            # limit). Callers decide, see ``rate_limit``.
             auto_retry=False,
+            async_event_hooks={"response": [stop_at_errors]},
         )
 
     async def _send(
@@ -126,7 +121,9 @@ class GitHubAppClient:
         json: Any | None = None,
     ) -> Any:
         """Send one request and return the decoded JSON answer."""
+        await self._limits.ask_first(APP)
         error: GitHubAppError | None = None
+        refused: Refused | None = None
         payload: Any = None
         try:
             response = await self._github.arequest(
@@ -134,9 +131,15 @@ class GitHubAppClient:
             )
             payload = response.json()
         except GitHubException as exc:
-            error = _translate(exc, installation_id)
+            refused = refused_by(exc)
+            timed_out = isinstance(exc, RequestTimeout)
+            # Connection refused, DNS failure, TLS error, ...
+            error = GitHubUnavailableError("timeout" if timed_out else "network error")
         except ValueError:
             error = GitHubUnavailableError("unreadable answer")
+        if refused is not None:
+            await self._limits.remember(APP, refused)
+            error = _translate(refused, installation_id)
         if error is not None:
             # Raised OUTSIDE the except block, so the new error has no link
             # (__context__) to the library exception, which holds the request

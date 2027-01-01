@@ -25,6 +25,7 @@ from app.repositories.reviews import ReceivedEvent
 from app.review.diff import FileStatus
 from app.review.filters import PrLimits
 from app.services.consents import RequestRecord
+from app.services.publisher import Reviewed
 from app.services.pull_reader import PreparedReview, PullReader
 from app.services.review_quota import Accepted, QuotaDefaults, accept_run
 from app.services.run_processing import RunProcessor
@@ -138,10 +139,33 @@ class StubGitHub:
         return self.texts[path]
 
 
+REVIEWED = Reviewed(
+    head_sha=sha("head"),
+    findings=(),
+    hidden=0,
+    files_reviewed=1,
+    files_left_out=0,
+    files_skipped=0,
+    complete=True,
+    commentable={},
+)
+
+
+class StubPublisher:
+    def __init__(self) -> None:
+        self.published: list[Reviewed] = []
+        self.error: Exception | None = None
+
+    async def publish(self, _target: Any, reviewed: Reviewed, _allowed: Hook) -> None:
+        if self.error is not None:
+            raise self.error
+        self.published.append(reviewed)
+
+
 class StubReviewer:
     def __init__(self) -> None:
         self.seen: list[PreparedReview] = []
-        self.answer: Any = None
+        self.answer: Any = REVIEWED
         self.during: Hook | None = None
 
     async def review(self, prepared: PreparedReview, _read_file: Any) -> Any:
@@ -159,6 +183,7 @@ class RunScene:
         self.github = StubGitHub()
         self.auth = StubAuth(self.github)
         self.reviewer = StubReviewer()
+        self.publisher = StubPublisher()
         self._deliveries = 0
 
     def processor(self, **changes: Any) -> RunProcessor:
@@ -166,6 +191,7 @@ class RunScene:
             "auth": self.auth,
             "reader": PullReader(self.github, LIMITS),  # type: ignore[arg-type]
             "reviewer": self.reviewer,
+            "publisher": self.publisher,
             "text_version": "v1",
         }
         return RunProcessor(self.t.world.factory, **(values | changes))

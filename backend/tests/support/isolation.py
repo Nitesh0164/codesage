@@ -62,6 +62,7 @@ from app.services.pull_requests import PullRequestIntake
 from app.services.repo_authz import RepoAuthorizer
 from app.services.repositories import RepositoryService
 from app.services.review_quota import QuotaDefaults
+from app.services.run_views import RunViewService
 from app.services.sessions import SessionService, SignedInUser
 from app.services.webhook_processing import WebhookProcessor, build_handlers
 from support.access import (
@@ -535,6 +536,7 @@ class Rule:
         return f"{self.method} {self.path}"
 
 
+READ = Permission.READ
 _ADMIN_METHODS = ("GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS")
 
 # Every address and method the app answers. A new route needs a line here,
@@ -563,6 +565,16 @@ ROUTES: tuple[Rule, ...] = (
         "DELETE", "/api/v1/repos/{repo_id}/consent", Kind.REPOSITORY, Permission.ADMIN
     ),
     Rule("PUT", "/api/v1/repos/{repo_id}/reviews", Kind.REPOSITORY, Permission.ADMIN),
+    *(
+        Rule("GET", f"/api/v1/repos/{{repo_id}}/runs{rest}", Kind.REPOSITORY, READ)
+        for rest in (
+            "",
+            "/{run_id}",
+            "/{run_id}/findings",
+            "/{run_id}/tool-calls",
+            "/{run_id}/usage",
+        )
+    ),
     Rule("GET", "/api/v1/admin/audit-log", Kind.ADMIN),
     Rule("GET", "/api/v1/admin/repositories", Kind.ADMIN),
     *(
@@ -1480,10 +1492,26 @@ class World:
             )
             return [run.delivery_id for run in found]
 
+    async def told_runs(self, actor: str, repo: str) -> list[str] | None:
+        """The same over HTTP. ``None``: any answer but a list."""
+        path = f"{self.repo_path(repo)}/runs"
+        answer = await self.call(actor, "GET", path, params={"limit": 100})
+        if answer.status_code != 200:
+            return None
+        names = await self.run_names()
+        return [names[run["id"]] for run in answer.json()["runs"]]
+
+    async def run_names(self) -> dict[int, str]:
+        async with self.factory() as session:
+            rows = await session.execute(
+                text("SELECT id, delivery_id FROM review_runs")
+            )
+            return {run_id: delivery_id for run_id, delivery_id in rows}
+
     async def run_problems(self) -> list[str]:
-        """Every person asks for the runs of every repository, and the
-        table is compared row by row: no run was lost, moved to another
-        installation or added."""
+        """Every person asks for the runs of every repository, in the code and
+        over HTTP, and the table is compared row by row: no run was lost, moved
+        to another installation or added."""
         found: list[str] = []
         for person in PEOPLE:
             for repo in REPOS:
@@ -1491,6 +1519,9 @@ class World:
                 expected = self.model.visible_runs(person, repo)
                 if shown != expected:
                     found.append(f"{person}, runs of {repo}: {shown}, not {expected}")
+                told = await self.told_runs(person, repo)
+                if self.model.signed_in[person] and told != expected:
+                    found.append(f"{person}, GET runs of {repo}: {told}")
         repos = {repo_id: repo for repo, repo_id in self.repo_ids.items()}
         tenants = {pk: tenant for tenant, pk in self.installation_ids.items()}
         async with self.factory() as session:
@@ -1574,6 +1605,7 @@ def attach_services(
     app.state.repository_service = RepositoryService(
         factory, max_age=MAX_AGE, text_version=LATEST_VERSION, clock=clock
     )
+    app.state.run_view_service = RunViewService(factory, max_age=MAX_AGE, clock=clock)
     app.state.admin_service = AdminService(
         factory,
         admin_github_ids=frozenset(PEOPLE[key].github_user_id for key in admins),

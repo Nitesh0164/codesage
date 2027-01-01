@@ -112,6 +112,8 @@ class RunEnd(StrEnum):
     AI_UNAVAILABLE = "ai_unavailable"
     # It was asked, and there is not one usable answer.
     AI_FAILED = "ai_failed"
+    # Reviewed and stored, but GitHub did not take all of it.
+    NOT_PUBLISHED = "not_published"
 
     @property
     def status(self) -> ReviewRunStatus:

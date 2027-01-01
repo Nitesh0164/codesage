@@ -34,12 +34,7 @@ from collections.abc import Callable
 from typing import Annotated, Any, Protocol, TypeVar
 
 from githubkit import GitHub
-from githubkit.exception import (
-    GitHubException,
-    RateLimitExceeded,
-    RequestFailed,
-    RequestTimeout,
-)
+from githubkit.exception import GitHubException, RequestTimeout
 from pydantic import (
     AwareDatetime,
     BaseModel,
@@ -58,6 +53,13 @@ from app.github.errors import (
     ListingTooLargeError,
     UserRequestRefusedError,
     UserTokenRejectedError,
+)
+from app.github.rate_limit import (
+    RateLimits,
+    Refused,
+    refused_by,
+    stop_at_errors,
+    user,
 )
 from app.github.webhook_payloads import InstallationData, RepositoryData
 
@@ -194,7 +196,13 @@ class RequestBudget:
 
 
 class GitHubUserClient:
-    def __init__(self, timeout_seconds: float = REQUEST_TIMEOUT_SECONDS) -> None:
+    def __init__(
+        self,
+        timeout_seconds: float = REQUEST_TIMEOUT_SECONDS,
+        *,
+        limits: RateLimits | None = None,
+    ) -> None:
+        self._limits = limits or RateLimits()
         self._github = GitHub(
             base_url=GITHUB_API_URL,
             timeout=timeout_seconds,
@@ -206,10 +214,14 @@ class GitHubUserClient:
             # The request carries the user's token. It goes to GitHub's
             # API and nowhere a redirect might point.
             follow_redirects=False,
+            async_event_hooks={"response": [stop_at_errors]},
         )
 
     async def _get(self, path: str, access_token: SecretStr) -> Any:
+        who = user(access_token)
+        await self._limits.ask_first(who)
         error: GitHubAppError | None = None
+        refused: Refused | None = None
         payload: Any = None
         try:
             response = await self._github.arequest(
@@ -222,9 +234,15 @@ class GitHubUserClient:
             else:
                 error = GitHubUnavailableError(f"HTTP {response.status_code}")
         except GitHubException as exc:
-            error = _translate(exc)
+            refused = refused_by(exc)
+            timed_out = isinstance(exc, RequestTimeout)
+            # Connection refused, DNS failure, TLS error, ...
+            error = GitHubUnavailableError("timeout" if timed_out else "network error")
         except ValueError:
             error = GitHubUnavailableError("unreadable answer")
+        if refused is not None:
+            await self._limits.remember(who, refused)
+            error = _translate(refused)
         if error is not None:
             # Outside the except block: no link to the library exception.
             raise error
@@ -358,25 +376,15 @@ def _page(model: type[_Page], payload: Any) -> _Page:
     return page
 
 
-def _translate(exc: GitHubException) -> GitHubAppError:
-    """Map a githubkit exception to one of ours, keeping only safe facts."""
-    if isinstance(exc, RequestTimeout):
-        return GitHubUnavailableError("timeout")
-    # Before the status codes: a rate limit arrives as 403 or 429 and is
-    # recognised by its headers (`retry-after`, `x-ratelimit-remaining: 0`).
-    if isinstance(exc, RateLimitExceeded):
-        return GitHubUnavailableError(
-            "rate limited", retry_after_seconds=int(exc.retry_after.total_seconds())
-        )
-    if isinstance(exc, RequestFailed):
-        status = exc.response.status_code
-        if status == 401:
-            return UserTokenRejectedError()
-        if status in (403, 404):
-            return UserRequestRefusedError(status)
-        if status == 429:
-            # A rate limit without the usual headers.
-            return GitHubUnavailableError("rate limited")
-        return GitHubUnavailableError(f"HTTP {status}")
-    # Connection refused, DNS failure, TLS error, ...
-    return GitHubUnavailableError("network error")
+def _translate(refused: Refused) -> GitHubAppError:
+    """Map an answer that is an error to one of ours. First the limits: they can
+    arrive as a 403 as well, and must not be taken for a no."""
+    unavailable = refused.unavailable()
+    if unavailable is not None:
+        return unavailable
+    status = refused.status
+    if status == 401:
+        return UserTokenRejectedError()
+    if status in (403, 404):
+        return UserRequestRefusedError(status)
+    return GitHubUnavailableError(f"HTTP {status}")

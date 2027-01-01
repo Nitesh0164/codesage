@@ -9,8 +9,8 @@ which repository; the statement adds which of its runs: only those recorded
 under the installation the repository belongs to NOW. A repository that was
 transferred keeps its row, so without that condition its new owner would
 read the former owner's history (see ``app.models.review_run``). That is
-``runs_of_grant``, and what belongs to a run (findings, tool calls) is read
-through the same statement.
+``runs_of_grant``, and what belongs to a run (findings, tool calls, its
+calls to a model) is read through the same statement.
 
 The manual check (``app.services.synthetic``) looks at what it caused itself,
 as the system: ``list_installation_runs``.
@@ -109,10 +109,22 @@ def runs_of_grant(grant: RepoGrant) -> Select[tuple[int]]:
     )
 
 
+async def get_run(
+    session: AsyncSession, ctx: RepoGrant, run_id: int
+) -> ReviewRun | None:
+    """One run of the grant's repository. ``None``: it has no such run."""
+    grant = require_grant(session, ctx)
+    found = await session.execute(
+        runs_of_grant(grant).where(ReviewRun.id == run_id).with_only_columns(ReviewRun)
+    )
+    return found.scalar_one_or_none()
+
+
 async def list_runs(
-    session: AsyncSession, ctx: RepoGrant, *, limit: int
+    session: AsyncSession, ctx: RepoGrant, *, limit: int, before_id: int | None = None
 ) -> list[ReviewRun]:
-    """The newest runs of the grant's repository, newest first.
+    """The newest runs of the grant's repository, newest first. With
+    ``before_id`` only those that are older than that one.
 
     Takes no repository id: the grant says which one. Any permission will
     do. Built on the one definition of access (``effective_rows``), so if
@@ -122,12 +134,10 @@ async def list_runs(
     grant = require_grant(session, ctx)
     if type(limit) is not int or not 1 <= limit <= MAX_ROWS:
         raise ValueError("limit is out of range")
-    found = await session.execute(
-        runs_of_grant(grant)
-        .with_only_columns(ReviewRun)
-        .order_by(ReviewRun.id.desc())
-        .limit(limit)
-    )
+    statement = runs_of_grant(grant).with_only_columns(ReviewRun)
+    if before_id is not None:
+        statement = statement.where(ReviewRun.id < before_id)
+    found = await session.execute(statement.order_by(ReviewRun.id.desc()).limit(limit))
     return list(found.scalars())
 
 

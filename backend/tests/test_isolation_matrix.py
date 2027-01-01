@@ -159,6 +159,9 @@ async def test_a_repository_route_answers_only_who_holds_the_permission(
     world: World, rule: Rule
 ) -> None:
     assert rule.min_permission is not None
+    # Each repository has runs, and the address names one of its own.
+    await world.pull_requests_everywhere()
+    runs = await _runs(world)
     consent = rule.path.endswith("/consent")
     reviews = rule.path.endswith("/reviews")
     if rule.method == "DELETE" or reviews:
@@ -181,11 +184,16 @@ async def test_a_repository_route_answers_only_who_holds_the_permission(
         proof = _csrf(world, actor) if rule.changes else None
         held = world.model.visible(actor)
         nothing = await world.call(
-            actor, rule.method, _address(world, rule, MISSING), headers=proof, **sent
+            actor,
+            rule.method,
+            _address(world, rule, MISSING, runs["A1"][0]),
+            headers=proof,
+            **sent,
         )
         for repo in (*REPOS, MISSING):
+            address = _address(world, rule, repo, runs.get(repo, runs["A1"])[0])
             answer = await world.call(
-                actor, rule.method, _address(world, rule, repo), headers=proof, **sent
+                actor, rule.method, address, headers=proof, **sent
             )
             role = Permission.parse(held.get(repo))
             allowed = role is not None and role.rank >= rule.min_permission.rank
@@ -219,8 +227,51 @@ async def test_a_repository_route_answers_only_who_holds_the_permission(
         assert world.model.reviews == {"A1", "S", "B1"}
 
 
-def _address(world: World, rule: Rule, repo: str) -> str:
-    return rule.path.replace("{repo_id}", world.repo_path(repo).rsplit("/", 1)[1])
+def _address(world: World, rule: Rule, repo: str, run_id: int) -> str:
+    path = rule.path.replace("{repo_id}", world.repo_path(repo).rsplit("/", 1)[1])
+    return path.replace("{run_id}", str(run_id))
+
+
+async def _runs(world: World) -> dict[str, list[int]]:
+    """The ids of the runs of each repository, by what the model says."""
+    ids = {name: run_id for run_id, name in (await world.run_names()).items()}
+    found: dict[str, list[int]] = {}
+    for run in world.model.runs:
+        found.setdefault(run.repo, []).append(ids[run.delivery_id])
+    return found
+
+
+@pytest.mark.parametrize("rule", [r for r in ROUTES if "{run_id}" in r.path], ids=str)
+async def test_a_run_answers_only_under_its_own_repository(
+    world: World, rule: Rule
+) -> None:
+    """Every run under the address of every repository, also of those the asker may
+    see: knowing the id of a run is worth nothing."""
+    await world.pull_requests_everywhere()
+    # A2 changes hands. What was recorded before is nobody's any more.
+    await world.move("A2", "globex")
+    await world.sync("alice")
+    world.say("bob", "globex", "A2", "admin")
+    await world.sync("bob")
+    await world.pull_requests_everywhere()
+    names = await world.run_names()
+    problems: list[str] = []
+    for actor in PEOPLE:
+        nothing = await world.call(actor, "GET", NO_SUCH_ADDRESS)
+        for repo in REPOS:
+            mine = world.model.visible_runs(actor, repo) or []
+            for run_id, name in names.items():
+                answer = await world.call(
+                    actor, "GET", _address(world, rule, repo, run_id)
+                )
+                what = f"{actor}, {name} under {repo}"
+                expected = 200 if name in mine else 404
+                if answer.status_code != expected:
+                    problems.append(f"{what}: {answer.status_code}, not {expected}")
+                problems += [f"{what}: shows {x}" for x in world.leaks(actor, answer)]
+        assert nothing.status_code == 404
+    assert problems == []
+    assert world.model.visible_runs("bob", "A2")
 
 
 async def test_the_access_check_for_every_person_repository_and_level(

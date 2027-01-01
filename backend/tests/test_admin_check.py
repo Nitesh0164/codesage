@@ -655,10 +655,11 @@ def test_without_the_settings_for_github_there_is_no_verifier(
     # combination cannot even be built.)
     for incomplete in ({}, key, {**app, **key}, {**app, **secret}):
         settings: Settings = make_settings(**incomplete)
-        assert build_live_admin_verifier(settings, session_factory) is None
+        made = build_live_admin_verifier(settings, session_factory, limits=None)
+        assert made is None
 
     settings = make_settings(**app, **secret, **key, consent_check_max_requests=7)
-    verifier = build_live_admin_verifier(settings, session_factory)
+    verifier = build_live_admin_verifier(settings, session_factory, limits=None)
     assert isinstance(verifier, LiveAdminVerifier)
     assert verifier._max_requests == 7
 

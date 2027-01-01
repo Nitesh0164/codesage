@@ -30,6 +30,7 @@ from app.core.database import create_engine, create_session_factory
 from app.core.logging import configure_logging
 from app.github.app_auth import build_github_app_auth
 from app.github.comments import GitHubComments
+from app.github.rate_limit import RateLimits
 from app.github.token_cache import InstallationTokenCache
 from app.jobs.access import ACCESS_SYNC, dispatch_access_syncs, sync_user_access
 from app.jobs.queue import (
@@ -95,9 +96,11 @@ async def startup(ctx: dict[str, Any]) -> None:
     pull_requests = PullRequestIntake(
         text_version=consent_service.current_version, quota=quota
     )
+    # One for the whole process: what GitHub tells one client, all of them respect.
+    limits = RateLimits(ctx["redis"])
     # A missing or invalid private key stops the worker here, like the API.
     # None if the GitHub App is not configured.
-    github_auth = build_github_app_auth(settings, ctx["redis"])
+    github_auth = build_github_app_auth(settings, ctx["redis"], limits=limits)
     engine = create_engine(settings)
     ctx["db_engine"] = engine
     session_factory = create_session_factory(engine)
@@ -112,7 +115,7 @@ async def startup(ctx: dict[str, Any]) -> None:
         else QuotaNotice(
             session_factory,
             auth=github_auth,
-            comments=GitHubComments(),
+            comments=GitHubComments(limits=limits),
             defaults=quota,
             text_version=consent_service.current_version,
         )
@@ -123,7 +126,7 @@ async def startup(ctx: dict[str, Any]) -> None:
     )
     # None unless sign-in is configured (client id, client secret and an
     # encryption key). Without it there are no stored tokens to sync with.
-    ctx[ACCESS_SYNC] = build_access_sync(settings, session_factory)
+    ctx[ACCESS_SYNC] = build_access_sync(settings, session_factory, limits=limits)
 
 
 async def shutdown(ctx: dict[str, Any]) -> None:
@@ -198,8 +201,8 @@ def build_worker(settings: Settings, *, burst: bool = False) -> Worker:
             cron(
                 purge_stored_code,
                 name=CODE_PURGE_JOB_NAME,
-                # Once an hour. Not at start: nothing depends on it, and a
-                # restarted worker has more urgent work.
+                # Once an hour, at minute 7. Not at start: nothing depends
+                # on it, and a restarted worker has more urgent work.
                 minute=47,
                 second=0,
                 timeout=JOB_TIMEOUT_SECONDS,

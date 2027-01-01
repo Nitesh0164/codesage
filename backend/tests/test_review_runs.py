@@ -83,6 +83,7 @@ REQUEST = RequestRecord(
 SOURCE_DIR = Path(__file__).resolve().parents[1] / "src" / "app"
 RUNS = "repositories/review_runs.py"
 FINDINGS = "repositories/findings.py"
+LEDGER = "repositories/usage_ledger.py"
 RUN_INTAKE = "repositories/review_intake.py"
 RUN_WORK = "repositories/run_processing.py"
 REVIEWS = "repositories/reviews.py"
@@ -1103,10 +1104,11 @@ def test_a_run_holds_nothing_from_the_repository() -> None:
     ]
 
 
-def test_runs_are_read_and_written_in_four_modules() -> None:
-    # The model, its export and FOUR data-access modules: the runs a user or a
-    # job asks for, accepting one, working through one (the next tests), and
-    # what was found in one.
+def test_runs_are_read_and_written_in_five_modules() -> None:
+    # The model, its export and FIVE data-access modules: the runs a user or a
+    # job asks for, accepting one, working through one (the next tests), what
+    # was found in one, and what it did cost. The service that shows them to a
+    # user names the model as well, and asks nothing itself.
     # Whoever builds a query of its own could forget whose runs they are.
     assert _modules_matching(r"\bReviewRun\b") == [
         "models/__init__.py",
@@ -1115,12 +1117,16 @@ def test_runs_are_read_and_written_in_four_modules() -> None:
         RUN_INTAKE,
         RUNS,
         RUN_WORK,
+        LEDGER,
+        "services/run_views.py",
     ]
-    # A user gets to findings and tool calls through the one filter only.
+    # A user gets to what belongs to a run through the one filter only.
     own = "runs_of_grant(grant).where(ReviewRun.id == run_id)"
     assert own in _function(FINDINGS, "_run")
     for name in ("list_findings", "list_tool_calls"):
         assert "_run(grant, run_id)" in _function(FINDINGS, name)
+    assert own in _function(LEDGER, "list_calls")
+    assert _source(LEDGER).count("ReviewRun.id") == 3
     # A run is asked about there, never changed.
     assert "update(ReviewRun)" not in _source(FINDINGS)
     # The one read without a grant is the manual check's: it looks at what
@@ -1175,6 +1181,7 @@ def test_working_through_a_run_is_for_one_service_and_deletes_nothing() -> None:
         where = change[: change.index(".values(")]
         assert any(state in where for state in states)
     assert _modules_matching(r"app\.repositories\.run_processing\b") == [
+        "services/publisher.py",
         "services/pull_reader.py",
         "services/reviewer.py",
         "services/run_processing.py",
@@ -1233,6 +1240,7 @@ def test_no_other_function_of_the_module_touches_the_runs() -> None:
     ] == [
         ("AsyncFunctionDef", "record_skipped_run"),
         ("FunctionDef", "runs_of_grant"),
+        ("AsyncFunctionDef", "get_run"),
         ("AsyncFunctionDef", "list_runs"),
         ("AsyncFunctionDef", "list_installation_runs"),
         ("AsyncFunctionDef", "is_run_of"),
@@ -1299,11 +1307,12 @@ def test_the_runs_a_user_sees_are_those_of_the_present_installation() -> None:
     assert "ReviewRun.installation_id == Repository.installation_id" in read
     assert "RepoAccess.repository_id == grant.repository_id" in read
     assert "effective_rows(grant.user_id, grant.fresh_after)" in read
-    # It begins with that, and asks nothing else.
-    shown = _function(RUNS, "list_runs")
-    assert "require_grant(session, ctx)" in shown
-    assert shown.count("runs_of_grant(grant)") == 1
-    assert shown.count("session.execute(") == 1
+    # Both begin with it, and ask nothing else.
+    for name in ("get_run", "list_runs"):
+        function = _function(RUNS, name)
+        assert "require_grant(session, ctx)" in function
+        assert function.count("runs_of_grant(grant)") == 1
+        assert function.count("session.execute(") == 1
 
 
 # --- The migration --------------------------------------------------------------------

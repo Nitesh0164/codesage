@@ -16,7 +16,7 @@ reviewed, it is no review, whatever ruff and bandit have found.
 import asyncio
 import secrets
 import time
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 
 import structlog
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
@@ -39,12 +39,14 @@ from app.repositories.findings import (
 )
 from app.repositories.run_processing import RunTarget, note_coverage
 from app.review.agent import AgentFile, AgentResult, Limits, ReviewAgent
+from app.review.filters import Skip
 from app.review.findings import Finding
-from app.review.merge import fingerprint, merge
+from app.review.merge import Dropped, fingerprint, merge
 from app.review.redaction import LONG_LINE
 from app.review.static_analysis import AnalysisResult, analyse
 from app.review.tools import Toolbox, ToolEnd, ToolOutcome, ToolRecord
-from app.services.pull_reader import PreparedFile, PreparedReview
+from app.services.publisher import Reviewed
+from app.services.pull_reader import NOTHING_CHANGED, PreparedFile, PreparedReview
 from app.services.run_processing import ReadFile
 
 log = structlog.get_logger(__name__)
@@ -53,6 +55,13 @@ REVIEW = SystemContext("reviewer")
 
 # For each of the two tools.
 ANALYSIS_SECONDS = 30.0
+
+# Why a file was skipped although there is nothing in it to review. All other reasons
+# depend on what the author writes ("generated", a folder called "vendor", a change
+# too large to show): with them somebody could hide code from the review.
+_NOTHING_TO_SEE = frozenset(
+    {Skip.NOT_PYTHON.value, Skip.REMOVED.value, NOTHING_CHANGED}
+)
 
 _RAN = {ToolEnd.OK: StoredOutcome.OK, ToolEnd.CUT: StoredOutcome.OK}
 
@@ -79,7 +88,7 @@ class AiReviewer:
 
     async def review(
         self, prepared: PreparedReview, read_file: ReadFile
-    ) -> RunEnd | None:
+    ) -> RunEnd | Reviewed:
         target = prepared.target
         files = prepared.files
         analysis = await analyse(
@@ -115,7 +124,27 @@ class AiReviewer:
         end = _end_of(result)
         if end is not None:
             return end
-        return await self._store(toolbox, files, analysis, result, target, left_out)
+        commentable = {
+            file.change.path: file.context.commentable_lines for file in files
+        }
+        findings, hidden = await self._store(
+            toolbox, files, commentable, analysis, result, target, left_out
+        )
+        return Reviewed(
+            head_sha=prepared.pull.head_sha,
+            findings=findings,
+            hidden=hidden,
+            files_reviewed=len(result.covered),
+            files_left_out=left_out,
+            files_skipped=sum(prepared.skipped.values()),
+            complete=not left_out
+            and not result.invalid
+            and not result.unusable_answers
+            and not analysis.failed
+            and not analysis.unread
+            and set(prepared.skipped) <= _NOTHING_TO_SEE,
+            commentable=commentable,
+        )
 
     async def _ask(
         self,
@@ -186,24 +215,24 @@ class AiReviewer:
         self,
         toolbox: Toolbox,
         files: Sequence[PreparedFile],
+        commentable: Mapping[str, frozenset[int]],
         analysis: AnalysisResult,
         result: AgentResult,
         target: RunTarget,
         left_out: int,
-    ) -> RunEnd | None:
+    ) -> tuple[tuple[NewFinding, ...], int]:
+        """What is shown, and how many findings were too many."""
         merged = merge(
             result.findings,
             analysis.findings,
-            commentable={
-                file.change.path: file.context.commentable_lines for file in files
-            },
+            commentable=commentable,
             changed={
                 file.change.path: file.change.added_lines
-                & file.context.commentable_lines
+                & commentable[file.change.path]
                 for file in files
             },
         )
-        rows = [await _with_lines(finding, toolbox) for finding in merged.kept]
+        rows = tuple([await _with_lines(finding, toolbox) for finding in merged.kept])
         async with self._sessions() as session, session.begin():
             stored = await add_findings(session, REVIEW, target.run_id, rows)
             if stored is not Stored.STORED:
@@ -221,7 +250,7 @@ class AiReviewer:
             findings=len(rows),
             dropped=dict(merged.dropped),
         )
-        return None
+        return rows, merged.dropped[Dropped.TOO_MANY]
 
 
 class _Reading:

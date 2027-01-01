@@ -318,7 +318,10 @@ async def run(
 
     engine = create_engine(settings)
     try:
-        service = build_access_sync(settings, create_session_factory(engine))
+        # One command asks once: nothing to remember.
+        service = build_access_sync(
+            settings, create_session_factory(engine), limits=None
+        )
         if service is None:
             out("Sign-in is not configured (client id, client secret and")
             out("TOKEN_ENCRYPTION_KEYS are needed): there is nothing to sync.")

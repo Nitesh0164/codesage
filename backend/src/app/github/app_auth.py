@@ -21,6 +21,7 @@ from app.core.config import Settings
 from app.github.app_jwt import create_app_jwt
 from app.github.app_key import AppPrivateKey, load_app_private_key
 from app.github.client import GitHubAppClient
+from app.github.rate_limit import RateLimits
 from app.github.token_cache import InstallationTokenCache
 from app.github.tokens import UNRESTRICTED, InstallationToken, TokenScope
 
@@ -97,11 +98,15 @@ class GitHubAppAuth:
         return deleted
 
 
-def build_github_app_auth(settings: Settings, redis: Redis) -> GitHubAppAuth | None:
+def build_github_app_auth(
+    settings: Settings, redis: Redis, *, limits: RateLimits | None = None
+) -> GitHubAppAuth | None:
     """Create the service from the settings, or ``None`` if not configured.
 
     Loads and validates the private key, so a bad key stops the app at
     startup instead of on the first webhook.
+
+    ``limits``: the one memory of this process. A command without one can do without.
     """
     if (
         settings.github_app_client_id is None
@@ -112,5 +117,5 @@ def build_github_app_auth(settings: Settings, redis: Redis) -> GitHubAppAuth | N
         client_id=settings.github_app_client_id,
         private_key=load_app_private_key(settings.github_app_private_key_path),
         cache=InstallationTokenCache(redis),
-        client=GitHubAppClient(),
+        client=GitHubAppClient(limits=limits),
     )

@@ -7012,3 +7012,139 @@ output tokens cost at the price the owner enters.
 - why a tool that does not exist is safer than one that is forbidden
 - how the worst case of a call is known before it is sent
 - what "simulated" means, and how it is kept apart from a real review
+
+## 2027-01-01 - Phase 7 (7.1, 7.2): the review on GitHub
+
+### Built
+
+- A finished review is shown on GitHub: a check run, one summary, and comments at the
+  lines. **Tested with simulated answers only; nothing was ever posted.**
+- What was said before on the same pull request is not said again.
+- Two parts of later phases, because they live in the same files: limits of GitHub and
+  the size limit for requests (12.2), and reading runs over the API (for 11.3).
+
+### Files
+
+- `app/review/render.py`: makes the text. `app/github/reviews.py`: sends it.
+  `app/services/publisher.py`: the order of the steps
+- `app/github/rate_limit.py`: what is a limit, what is a refusal, and until when to wait
+- `app/core/body_limit.py`: refuses large requests before they are read
+- `app/api/routes/runs.py`, `app/services/run_views.py`: runs, findings, tool calls, usage
+
+### How it works
+
+```text
+review stored -> check run with its result -> summary -> comments at lines
+                     each step asks first: still allowed?
+```
+
+- The check is green only if everything was looked at, no result got lost and there is
+  not one finding. Otherwise it is neutral. It never blocks a merge by itself.
+- Each comment carries a fingerprint that cannot be seen. Before posting, our own earlier
+  comments are read and compared. Comments of other people with such a mark do not count.
+- If a step fails, the run ends as `not_published`. The findings are stored.
+
+**A 403 has two meanings.** "You may not" ends an access. "Too many requests" does not.
+GitHub uses the same number for both, so the headers and the first words decide. In doubt
+it is a refusal.
+
+### Key concepts
+
+- **Check run:** a result at a commit, with its own state. A comment is only text.
+- **Secondary rate limit:** GitHub also limits how fast one asks, without saying the
+  number. It answers with `retry-after`.
+- **Fingerprint:** a hash of the file, the kind of problem and the text of the line. The
+  same problem has the same one, also after the lines have moved.
+
+### Decisions
+
+- **The text of the model is never Markdown.** Links, images and @names in it are
+  written so that GitHub shows them as plain characters. *Rejected:* removing "bad"
+  Markdown; there is always one more form.
+- **A suggestion is shown exactly or not at all.** One click makes it code.
+- **Writes are never repeated.** After a timeout nobody knows whether the comment is there.
+  *Rejected:* trying again; the worst case is the same comment twice.
+- **One memory of limits for all processes**, in Redis. If Redis is down, work goes on.
+- **Anybody who may read a repository sees its runs and their cost.** One permission in
+  `run_views.py` would change that.
+
+### Commands (PowerShell)
+
+```powershell
+cd backend
+uv run pytest tests/test_review_render.py tests/test_github_reviews.py tests/test_body_limit.py --no-cov
+uv run poe test-up
+uv run pytest tests/test_publisher.py tests/test_runs_api.py --no-cov
+uv run poe test-down
+```
+
+### Interview Q&A
+
+**1. Why is the output of the model dangerous?**
+It has read the code of a stranger, and it appears under our name. A link or an @name in
+it would be an attack on the readers. So it is treated like input from outside.
+
+**2. How do you avoid the same comment twice?**
+With a fingerprint in each comment, compared with our own earlier ones, and by never
+repeating a write whose result is unknown.
+
+**3. How do you keep one customer from seeing the runs of another?**
+Every read starts with the same statement, `runs_of_grant`: this user, this repository,
+and the installation that owns it today. A guessed number gives 404.
+
+### Gotchas
+
+- A review could be green although something was hidden from it, for example behind
+  `# @generated` or in a folder called `vendor`. Now only files that are no Python, were
+  removed, or did not change may be passed over in a green check.
+- `scope["path"]` contains the prefix an app is served under. The size limit compared it
+  with a fixed path and would have refused large webhooks behind a prefix.
+
+### Not verified
+
+- **On a real pull request:** whether GitHub accepts the sizes, the comment lines and the
+  character without a width. The App also needs "Checks: Read and write".
+
+### Test results
+
+| Check | Result |
+|---|---|
+| Tests | full run: 7,486 passed, 2 skipped. Two more were added after it and pass |
+| Coverage | 99.26% (gate 80%) |
+| Mutation check | 17 mutations, 15 caught at first. The two others showed that no test looked at rate limits while publishing. With the two new tests all 17 are caught |
+| Migration | none in this phase |
+| API and both workers | healthy, ready, 12 of 12 installation checks |
+| Real requests that post something | none |
+
+**Independent review** of publishing, limits and the run API, by agents that wrote none of
+it: a green check for an incomplete review (fixed, see Gotchas) and the size limit behind a
+prefix (fixed). Left as it is: one entry for the App's own requests is shared by all
+customers, because GitHub counts them together as well.
+
+## 2027-01-01 - Phase 7 recap
+
+**Technologies and why**
+
+| Technology | Why | How it works here |
+|---|---|---|
+| Checks API | a result at the commit, visible in the merge box | success or neutral, never failure |
+| Reviews API | many comments in one notification | one request with all comments |
+| Redis | limits shared by all processes | one entry per installation, at most one hour |
+
+**Architecture after this phase**
+
+```text
+RunProcessor -> AiReviewer -> findings -> Publisher -> render -> GitHubReviews -> GitHub
+API: /repos/{id}/runs -> RunViewService -> runs_of_grant -> database
+```
+
+**Security notes:** text of the model is escaped, hidden characters are removed, a simulated
+result is never published, and permission is asked between the steps.
+
+**Cost notes:** none. GitHub's API is free, and no model was called.
+
+**What I should be able to explain in an interview**
+
+- what a check run is, and why ours never fails a pull request
+- how a limit and a refusal are told apart, and why it matters for access
+- why the answer of a model is untrusted input

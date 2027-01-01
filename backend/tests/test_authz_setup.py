@@ -315,8 +315,12 @@ def test_the_access_check_has_one_caller() -> None:
     users = [
         relative for relative, _ in _files() if _calls(relative, "require_repo_access")
     ]
-    # Reading a repository, and giving or withdrawing its consent.
-    assert users == ["services/consents.py", "services/repositories.py"]
+    # Giving or withdrawing consent, reading a repository, and its runs.
+    assert users == [
+        "services/consents.py",
+        "services/repositories.py",
+        "services/run_views.py",
+    ]
 
 
 def test_an_admin_context_is_issued_in_one_place_from_the_session_and_settings() -> (
@@ -383,6 +387,7 @@ def test_a_system_context_is_a_named_constant_of_a_service() -> None:
         "services/installations.py",
         # Prices belong to no user. Only a command writes them.
         "services/model_prices.py",
+        "services/publisher.py",
         "services/pull_requests.py",
         "services/quota_notice.py",
         "services/retention.py",
@@ -407,6 +412,7 @@ USER_FACING = [
     "api/routes/health.py",
     "api/routes/me.py",
     "api/routes/repos.py",
+    "api/routes/runs.py",
     "api/routes/webhooks.py",
     "repositories/admin.py",
     "repositories/audit_log.py",
@@ -416,6 +422,7 @@ USER_FACING = [
     "services/paging.py",
     "services/repo_authz.py",
     "services/repositories.py",
+    "services/run_views.py",
 ]
 
 
