@@ -69,6 +69,7 @@ async def live(committing_sessions: SessionFactory) -> RunScene:
 
 
 async def test_a_run_is_read_and_handed_to_the_reviewer(s: RunScene) -> None:
+    # DUMMY, TEST-ONLY VALUE - not a secret.
     # pragma: allowlist nextline secret
     secret = "ghp_" + "a1B2" * 9
     s.github.add("app/three.py", f'TOKEN = "{secret}"\n')
