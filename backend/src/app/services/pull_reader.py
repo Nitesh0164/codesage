@@ -59,6 +59,8 @@ MAX_FILE_BYTES = 400_000
 # Of one file, with the lines around the changes. It has to fit into one call to
 # the model together with the instructions (LLM_MAX_INPUT_TOKENS_PER_CALL).
 MAX_CONTEXT_BYTES = 6_000
+# A renamed file, for example.
+NOTHING_CHANGED = "nothing_changed"
 # Somebody may push while the list is read. Not for ever.
 ATTEMPTS = 3
 
@@ -176,7 +178,7 @@ class PullReader:
                 _count(skipped, change.reason.value)
                 continue
             if not change.hunks:
-                _count(skipped, "nothing_changed")
+                _count(skipped, NOTHING_CHANGED)
                 continue
             text = await self._pulls.get_file(
                 token,

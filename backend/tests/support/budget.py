@@ -140,15 +140,18 @@ async def insert_reservation(
         "status": "reserved",
         "created_at": created_at,
         "expires_at": created_at + timedelta(minutes=10),
+        "run": None,
         **changes,
     }
     row = await session.execute(
         text(
             "INSERT INTO budget_reservations (model_price_id, global_month_id, "
             "global_day_id, account_month_id, input_tokens, max_output_tokens, "
-            "reserved_usd, status, created_at, expires_at) VALUES (:price, "
+            "reserved_usd, status, created_at, expires_at, review_run_id) "
+            "VALUES (:price, "
             ":month, :day, :account, :input_tokens, :max_output_tokens, "
-            ":reserved, :status, :created_at, :expires_at) RETURNING id"
+            ":reserved, :status, :created_at, :expires_at, "
+            "CAST(:run AS bigint)) RETURNING id"
         ),
         values,
     )

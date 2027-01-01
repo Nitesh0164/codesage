@@ -461,7 +461,7 @@ def test_only_the_github_package_imports_githubkit_and_jwt() -> None:
     assert offenders == []
 
 
-def test_only_five_modules_talk_http_to_github() -> None:
+def test_only_six_modules_talk_http_to_github() -> None:
     users = sorted(
         path.name
         for path in (SOURCE_DIR / "github").glob("*.py")
@@ -470,12 +470,14 @@ def test_only_five_modules_talk_http_to_github() -> None:
 
     # client.py acts as the App, comments.py posts one comment with an
     # installation token, oauth.py signs a user in and refreshes their
-    # tokens, user_api.py asks what a user may see, pulls.py reads a pull request.
+    # tokens, user_api.py asks what a user may see, pulls.py reads a pull request,
+    # reviews.py publishes the review.
     assert users == [
         "client.py",
         "comments.py",
         "oauth.py",
         "pulls.py",
+        "reviews.py",
         "user_api.py",
     ]
 

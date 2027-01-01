@@ -358,6 +358,32 @@ async def test_network_failure_keeps_no_link_to_the_request(
         assert value not in text
 
 
+@pytest.mark.parametrize(
+    ("status", "headers", "message"),
+    [
+        (429, {}, "x"),
+        # Not a number: the library itself would stumble over it.
+        (429, {"retry-after": "soon"}, "x"),
+        (403, {}, "You have exceeded a secondary rate limit."),
+    ],
+)
+async def test_a_limit_is_told_from_a_refusal_and_stops_nobody_else(
+    client: GitHubOAuthClient,
+    http_mock: respx.MockRouter,
+    status: int,
+    headers: dict[str, str],
+    message: str,
+) -> None:
+    """Each visitor is asked for, even right after a limit. Nothing is repeated."""
+    route = http_mock.post(ACCESS_TOKEN_URL).respond(
+        status, headers=headers, json={"message": message}
+    )
+    for count in (1, 2):
+        with pytest.raises(GitHubUnavailableError, match="rate limited"):
+            await _exchange(client)
+        assert route.call_count == count
+
+
 @pytest.mark.parametrize("status", [403, 429])
 async def test_rate_limit_is_reported_with_its_waiting_time(
     client: GitHubOAuthClient, http_mock: respx.MockRouter, status: int

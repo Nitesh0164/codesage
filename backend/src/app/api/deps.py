@@ -36,6 +36,7 @@ from app.services.consents import (
 from app.services.health import CheckFn
 from app.services.login import GitHubLoginService
 from app.services.repositories import RepositoryService
+from app.services.run_views import RunViewService
 from app.services.sessions import SessionService, SignedInUser
 from app.services.webhook_deliveries import DeliveryIntake
 from app.services.webhooks import WebhookService
@@ -190,6 +191,10 @@ async def get_current_user(
 
 def get_repository_service(request: Request) -> RepositoryService:
     return cast(RepositoryService, request.app.state.repository_service)
+
+
+def get_run_view_service(request: Request) -> RunViewService:
+    return cast(RunViewService, request.app.state.run_view_service)
 
 
 def get_admin_service(request: Request) -> AdminService:

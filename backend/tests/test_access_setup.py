@@ -1188,7 +1188,7 @@ def test_what_counts_as_access_is_decided_in_one_query() -> None:
     # that records a consent (repositories/consents.py): who consents, and
     # under which installation, is read from an access row that counts.
     # The runs of a repository (repositories/review_runs.py) are read
-    # through it too.
+    # through it too, and with them what belongs to a run.
     builders = sorted(
         path.relative_to(SOURCE_DIR).as_posix()
         for path in SOURCE_DIR.rglob("*.py")

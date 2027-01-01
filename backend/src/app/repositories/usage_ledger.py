@@ -7,6 +7,7 @@ Nothing here commits.
 """
 
 from dataclasses import dataclass
+from datetime import datetime
 from decimal import Decimal
 
 from sqlalchemy import case, func, literal, select
@@ -18,12 +19,41 @@ from app.models import (
     LlmOutcome,
     LlmTask,
     ReservationStatus,
+    ReviewRun,
     UsageEntry,
 )
 from app.models.usage_ledger import LlmProvider
-from app.repositories.context import SystemContext
+from app.repositories.context import RepoGrant, SystemContext, require_grant
+from app.repositories.review_runs import runs_of_grant
 
 _COST_NOTHING = (ReservationStatus.RELEASED, ReservationStatus.NOT_CHARGED)
+
+
+# Only set aside, or given back: no request was sent.
+_NEVER_SENT = (ReservationStatus.RESERVED, ReservationStatus.RELEASED)
+_COST_KNOWN = (ReservationStatus.SETTLED, ReservationStatus.NOT_CHARGED)
+
+
+@dataclass(frozen=True)
+class CallUsage:
+    """One call, for the people who may read the repository.
+
+    What is None is not known: how it went while it is under way, the tokens of a
+    simulated answer, the cost before the reservation is closed."""
+
+    at: datetime
+    simulated: bool
+    outcome: str | None
+    task: str | None
+    model: str | None
+    reasoning_effort: str | None
+    duration_ms: int | None
+    input_tokens: int | None
+    cached_input_tokens: int | None
+    output_tokens: int | None
+    cost_usd: Decimal | None
+    # False: nobody knows what it did cost, so the most it can be was charged.
+    cost_is_exact: bool
 
 
 @dataclass(frozen=True)
@@ -120,12 +150,6 @@ async def add_entry(
     await session.flush()
 
 
-def _require(ctx: object) -> None:
-    # `type(...) is`: no subclass may pass for the system.
-    if type(ctx) is not SystemContext:
-        raise TypeError("a SystemContext is required")
-
-
 async def charged_usd(
     session: AsyncSession, ctx: SystemContext, reservation_id: int
 ) -> Decimal | None:
@@ -137,3 +161,93 @@ async def charged_usd(
         )
     )
     return found
+
+
+async def a_model_answered(
+    session: AsyncSession, ctx: SystemContext, review_run_id: int
+) -> bool:
+    """Whether a real model was asked in this run and answered, and no stand-in did."""
+    _require(ctx)
+    found = await session.execute(
+        select(
+            func.count().filter(
+                UsageEntry.provider == LlmProvider.OPENAI.value,
+                UsageEntry.outcome == LlmOutcome.ANSWERED.value,
+            ),
+            func.count().filter(UsageEntry.provider == LlmProvider.FAKE.value),
+        ).where(UsageEntry.review_run_id == review_run_id)
+    )
+    real, simulated = found.one()
+    return bool(real > 0 and simulated == 0)
+
+
+# --- For a user -------------------------------------------------------------------
+
+
+async def list_calls(
+    session: AsyncSession, ctx: RepoGrant, run_id: int
+) -> list[CallUsage]:
+    """The calls of one run of the grant's repository, oldest first.
+
+    The real ones come from the reservations: a call under way, and one whose entry
+    in the ledger could not be written, cost money as well."""
+    grant = require_grant(session, ctx)
+    run = runs_of_grant(grant).where(ReviewRun.id == run_id)
+    real = await session.execute(
+        run.join(BudgetReservation, BudgetReservation.review_run_id == ReviewRun.id)
+        .outerjoin(UsageEntry, UsageEntry.reservation_id == BudgetReservation.id)
+        .where(BudgetReservation.status.not_in(_NEVER_SENT))
+        .with_only_columns(BudgetReservation, UsageEntry)
+        .order_by(BudgetReservation.id)
+    )
+    simulated = await session.execute(
+        run.join(UsageEntry, UsageEntry.review_run_id == ReviewRun.id)
+        .where(UsageEntry.reservation_id.is_(None))
+        .with_only_columns(UsageEntry)
+        .order_by(UsageEntry.id)
+    )
+    calls = [_real(reservation, entry) for reservation, entry in real]
+    calls += [_simulated(entry) for entry in simulated.scalars()]
+    # Stable: of two with the same time the first stays first.
+    return sorted(calls, key=lambda call: call.at)
+
+
+def _simulated(entry: UsageEntry) -> CallUsage:
+    return CallUsage(
+        at=entry.created_at,
+        simulated=True,
+        outcome=entry.outcome,
+        task=entry.task,
+        model=entry.model,
+        reasoning_effort=entry.reasoning_effort,
+        duration_ms=entry.duration_ms,
+        input_tokens=None,
+        cached_input_tokens=None,
+        output_tokens=None,
+        cost_usd=Decimal(0),
+        cost_is_exact=True,
+    )
+
+
+def _real(reservation: BudgetReservation, entry: UsageEntry | None) -> CallUsage:
+    return CallUsage(
+        # Every one that was sent has the first of the two.
+        at=reservation.dispatched_at or reservation.created_at,
+        simulated=False,
+        outcome=entry.outcome if entry else None,
+        task=entry.task if entry else None,
+        model=entry.model if entry else None,
+        reasoning_effort=entry.reasoning_effort if entry else None,
+        duration_ms=entry.duration_ms if entry else None,
+        input_tokens=reservation.used_input_tokens,
+        cached_input_tokens=reservation.used_cached_input_tokens,
+        output_tokens=reservation.used_output_tokens,
+        cost_usd=reservation.charged_usd,
+        cost_is_exact=reservation.status in _COST_KNOWN,
+    )
+
+
+def _require(ctx: object) -> None:
+    # `type(...) is`: no subclass may pass for the system.
+    if type(ctx) is not SystemContext:
+        raise TypeError("a SystemContext is required")

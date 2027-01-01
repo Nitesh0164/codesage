@@ -21,6 +21,8 @@ from app.llm.types import (
 from app.models import LlmOutcome, RunEnd
 from app.models.base import Base
 from app.review.diff import FileStatus
+from app.review.findings import Source
+from app.review.static_analysis import AnalysisResult, Failure
 from app.services.pull_reader import PullReader
 from app.services.reviewer import AiReviewer
 from app.services.run_processing import COMPLETED, TAKEN_OVER
@@ -296,3 +298,49 @@ async def test_through_the_real_client_with_a_price_and_a_budget(
     (entry,) = await s.table("usage_ledger")
     assert entry.outcome == "answered"
     assert [row.review_run_id for row in await s.table("findings")][:1] == [run_id]
+
+
+# --- Green only if everything was looked at -------------------------------------------
+
+
+async def _complete(s: Scene, *script: LlmResult) -> bool:
+    _, outcome = await s.review(Client(*script), max_bytes=50_000)
+    assert outcome == COMPLETED
+    (reviewed,) = s.runs.publisher.published
+    return reviewed.complete
+
+
+async def test_a_review_of_everything_is_complete(s: Scene) -> None:
+    s.runs.github.entries.append(added("README.md", "hello\n"))
+    assert await _complete(s, _answer())
+
+
+@pytest.mark.parametrize(
+    ("path", "content"),
+    [
+        ("app/made.py", "# @generated\nx = 1\n"),
+        ("vendor/lib.py", "x = 1\n"),
+        ("app/big.py", ("# " + "word " * 80 + "\n") * 20),
+        ("app/long.py", "x = 1  # " + "word " * 1_000 + "\n"),
+        ("app/broken.py", "def (:\n"),
+    ],
+)
+async def test_a_file_that_hides_from_the_review_makes_it_incomplete(
+    s: Scene, path: str, content: str
+) -> None:
+    s.runs.github.add(path, content)
+    assert not await _complete(s, _answer())
+
+
+async def test_a_finding_that_got_lost_makes_it_incomplete(s: Scene) -> None:
+    assert not await _complete(s, _answer(_item(line=4_000, end_line=4_000)))
+
+
+async def test_a_tool_that_failed_makes_it_incomplete(
+    s: Scene, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    async def failed(*_: Any, **__: Any) -> AnalysisResult:
+        return AnalysisResult((), {Source.BANDIT: next(iter(Failure))}, frozenset())
+
+    monkeypatch.setattr("app.services.reviewer.analyse", failed)
+    assert not await _complete(s, _answer())

@@ -75,6 +75,7 @@ from app.github.errors import (
     UserTokenRejectedError,
 )
 from app.github.oauth import GitHubOAuthClient
+from app.github.rate_limit import RateLimits
 from app.github.user_api import GitHubUserClient, RequestBudget
 from app.repositories import installations, repo_access, user_credentials, users
 from app.repositories.context import SystemContext
@@ -468,7 +469,10 @@ class AccessSyncService:
 
 
 def build_access_sync(
-    settings: Settings, session_factory: async_sessionmaker[AsyncSession]
+    settings: Settings,
+    session_factory: async_sessionmaker[AsyncSession],
+    *,
+    limits: RateLimits | None,
 ) -> AccessSyncService | None:
     """The sync service, or ``None`` if a setting it needs is missing:
     client id, client secret, or a key to read the stored tokens with."""
@@ -485,7 +489,7 @@ def build_access_sync(
     return AccessSyncService(
         session_factory,
         UserTokenService(session_factory, vault, oauth),
-        GitHubUserClient(),
+        GitHubUserClient(limits=limits),
         interval=timedelta(minutes=settings.access_sync_interval_minutes),
         max_age=timedelta(minutes=settings.access_max_age_minutes),
         session_idle=timedelta(hours=settings.session_idle_hours),

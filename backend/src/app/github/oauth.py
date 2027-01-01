@@ -16,6 +16,11 @@ never logged, never part of an error message, and never returned by a route.
 Like ``client.py`` this module turns every failure into one of our own
 errors and raises it outside the ``except`` block, so no library exception
 (which holds the request, including the client secret) travels further.
+
+A rate limit is recognised like everywhere (``rate_limit``), but not remembered, and
+nothing waits or is repeated. Two of the three requests have no user yet: an entry for
+them would be one for everybody, and one visitor could lock all others out. The third
+has a token that was made a moment ago, so nobody was ever told to wait with it.
 """
 
 from datetime import datetime, timedelta
@@ -23,12 +28,7 @@ from typing import Annotated, Any
 from urllib.parse import urlencode
 
 from githubkit import GitHub
-from githubkit.exception import (
-    GitHubException,
-    RateLimitExceeded,
-    RequestFailed,
-    RequestTimeout,
-)
+from githubkit.exception import GitHubException, RequestTimeout
 from pydantic import BaseModel, ConfigDict, Field, SecretStr, ValidationError
 
 from app import __version__
@@ -41,6 +41,7 @@ from app.github.errors import (
     TokenRefreshRefusedError,
     UserTokenRejectedError,
 )
+from app.github.rate_limit import Refused, refused_by, stop_at_errors
 
 # Constants, not settings, on purpose: the client secret is sent to the
 # second address, and a configurable address could send it somewhere else.
@@ -148,11 +149,13 @@ class GitHubOAuthClient:
             # A redirect that keeps the method (307, 308) would send the
             # request body, with the client secret, to wherever it points.
             follow_redirects=False,
+            async_event_hooks={"response": [stop_at_errors]},
         )
 
     async def _send(self, method: str, url: str, **options: Any) -> Any:
         """Send one request; return the decoded JSON of a 200 answer."""
         error: GitHubAppError | None = None
+        refused: Refused | None = None
         payload: Any = None
         try:
             response = await self._github.arequest(method, url, **options)
@@ -161,9 +164,14 @@ class GitHubOAuthClient:
             else:
                 error = GitHubUnavailableError(f"HTTP {response.status_code}")
         except GitHubException as exc:
-            error = _translate(exc)
+            refused = refused_by(exc)
+            timed_out = isinstance(exc, RequestTimeout)
+            # Connection refused, DNS failure, TLS error, ...
+            error = GitHubUnavailableError("timeout" if timed_out else "network error")
         except ValueError:
             error = GitHubUnavailableError("unreadable answer")
+        if refused is not None:
+            error = _translate(refused)
         if error is not None:
             # Raised OUTSIDE the except block: no link (__context__) to the
             # library exception, which holds the request and its secrets.
@@ -276,18 +284,8 @@ def _after(now: datetime, seconds: int | None) -> datetime | None:
     return None if seconds is None else now + timedelta(seconds=seconds)
 
 
-def _translate(exc: GitHubException) -> GitHubAppError:
-    """Map a githubkit exception to one of ours, keeping only safe facts."""
-    if isinstance(exc, RequestTimeout):
-        return GitHubUnavailableError("timeout")
-    if isinstance(exc, RateLimitExceeded):
-        return GitHubUnavailableError(
-            "rate limited", retry_after_seconds=int(exc.retry_after.total_seconds())
-        )
-    if isinstance(exc, RequestFailed):
-        status = exc.response.status_code
-        if status == 401:
-            return UserTokenRejectedError()
-        return GitHubUnavailableError(f"HTTP {status}")
-    # Connection refused, DNS failure, TLS error, ...
-    return GitHubUnavailableError("network error")
+def _translate(refused: Refused) -> GitHubAppError:
+    """Map an answer that is an error to one of ours."""
+    if refused.status == 401:
+        return UserTokenRejectedError()
+    return refused.unavailable() or GitHubUnavailableError(f"HTTP {refused.status}")

@@ -17,12 +17,7 @@ connection and a 5xx all leave that open. Nothing is repeated here.
 from typing import Any
 
 from githubkit import GitHub
-from githubkit.exception import (
-    GitHubException,
-    RateLimitExceeded,
-    RequestFailed,
-    RequestTimeout,
-)
+from githubkit.exception import GitHubException, RequestTimeout
 
 from app import __version__
 from app.github.client import GITHUB_API_URL, REQUEST_TIMEOUT_SECONDS
@@ -31,6 +26,13 @@ from app.github.errors import (
     GitHubAppError,
     GitHubUnavailableError,
     InstallationAccessDeniedError,
+)
+from app.github.rate_limit import (
+    RateLimits,
+    Refused,
+    installation,
+    refused_by,
+    stop_at_errors,
 )
 from app.github.tokens import InstallationToken, TokenScope
 
@@ -43,7 +45,13 @@ def comment_scope(github_repository_id: int) -> TokenScope:
 
 
 class GitHubComments:
-    def __init__(self, timeout_seconds: float = REQUEST_TIMEOUT_SECONDS) -> None:
+    def __init__(
+        self,
+        timeout_seconds: float = REQUEST_TIMEOUT_SECONDS,
+        *,
+        limits: RateLimits | None = None,
+    ) -> None:
+        self._limits = limits or RateLimits()
         self._github = GitHub(
             base_url=GITHUB_API_URL,
             timeout=timeout_seconds,
@@ -53,6 +61,7 @@ class GitHubComments:
             auto_retry=False,
             # The token goes to GitHub's API and nowhere a redirect points.
             follow_redirects=False,
+            async_event_hooks={"response": [stop_at_errors]},
         )
 
     async def create_comment(
@@ -75,7 +84,10 @@ class GitHubComments:
             f"/repositories/{github_repository_id}"
             f"/issues/{pull_request_number}/comments"
         )
+        who = installation(token.installation_id)
+        await self._limits.ask_first(who)
         error: GitHubAppError | None = None
+        refused: Refused | None = None
         try:
             response: Any = await self._github.arequest(
                 "POST",
@@ -87,29 +99,26 @@ class GitHubComments:
                 # A redirect, for example. The library takes it for a success.
                 error = GitHubUnavailableError("unexpected answer")
         except GitHubException as exc:
-            error = _translate(exc, token.installation_id)
+            refused = refused_by(exc)
+            timed_out = isinstance(exc, RequestTimeout)
+            error = GitHubUnavailableError("timeout" if timed_out else "network error")
+        if refused is not None:
+            await self._limits.remember(who, refused)
+            error = _translate(refused, token.installation_id)
         if error is not None:
             # Raised OUTSIDE the except block: the library's exception holds
             # the request with its Authorization header and its body.
             raise error
 
 
-def _translate(exc: GitHubException, installation_id: int) -> GitHubAppError:
-    if isinstance(exc, RequestTimeout):
-        return GitHubUnavailableError("timeout")
-    if isinstance(exc, RateLimitExceeded):
-        return GitHubUnavailableError(
-            "rate limited", retry_after_seconds=int(exc.retry_after.total_seconds())
+def _translate(refused: Refused, installation_id: int) -> GitHubAppError:
+    unavailable = refused.unavailable()
+    if unavailable is not None:
+        return unavailable
+    if refused.status == 401:
+        return GitHubAppAuthenticationError(
+            "GitHub rejected the installation token (HTTP 401)."
         )
-    if isinstance(exc, RequestFailed):
-        status = exc.response.status_code
-        if status == 401:
-            return GitHubAppAuthenticationError(
-                "GitHub rejected the installation token (HTTP 401)."
-            )
-        if status >= 500:
-            return GitHubUnavailableError(f"HTTP {status}")
-        # 403: no permission, or the conversation is locked. 404: the pull
-        # request or the repository is gone. 422: GitHub refused the content.
-        return InstallationAccessDeniedError(installation_id, status)
-    return GitHubUnavailableError("network error")
+    # 403: no permission, or the conversation is locked. 404: the pull request or the
+    # repository is gone. 422: GitHub refused the content.
+    return InstallationAccessDeniedError(installation_id, refused.status)

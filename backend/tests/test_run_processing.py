@@ -42,7 +42,7 @@ from app.services.run_processing import (
 from support.accounts import SessionFactory
 from support.database import downgrade_test_database, upgrade_test_database
 from support.installations import INSTALLATION_ID, REPO_A, REPO_B
-from support.runs import RunScene, added, pull, run_scene, sha
+from support.runs import REVIEWED, RunScene, added, pull, run_scene, sha
 
 pytestmark = pytest.mark.db
 
@@ -210,7 +210,7 @@ async def test_the_same_commits_are_reviewed_once(s: RunScene) -> None:
 async def test_a_failed_review_does_not_count_as_one(s: RunScene) -> None:
     s.reviewer.answer = RunEnd.INTERNAL_ERROR
     await s.processor().process(await s.run())
-    s.reviewer.answer = None
+    s.reviewer.answer = REVIEWED
     assert await s.processor().process(await s.run()) == COMPLETED
 
 
@@ -369,6 +369,7 @@ def test_a_limit_the_sweep_would_overtake_is_refused(limit: timedelta) -> None:
             auth=None,  # type: ignore[arg-type]
             reader=None,  # type: ignore[arg-type]
             reviewer=None,
+            publisher=None,  # type: ignore[arg-type]
             text_version="v1",
             timeout=limit,
         )

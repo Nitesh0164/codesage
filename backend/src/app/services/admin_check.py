@@ -66,6 +66,7 @@ from app.github.errors import (
     UserTokenRejectedError,
 )
 from app.github.oauth import GitHubOAuthClient
+from app.github.rate_limit import RateLimits
 from app.github.user_api import GitHubUserClient, RequestBudget, UserRepository
 from app.repositories import repo_access, users
 from app.repositories.consents import ConsentTarget
@@ -257,7 +258,10 @@ class LiveAdminVerifier:
 
 
 def build_live_admin_verifier(
-    settings: Settings, session_factory: async_sessionmaker[AsyncSession]
+    settings: Settings,
+    session_factory: async_sessionmaker[AsyncSession],
+    *,
+    limits: RateLimits | None,
 ) -> LiveAdminVerifier | None:
     """The verifier, or ``None`` if a setting it needs is missing: client
     id, client secret, or a key to read the stored tokens with."""
@@ -274,6 +278,6 @@ def build_live_admin_verifier(
     return LiveAdminVerifier(
         session_factory,
         UserTokenService(session_factory, vault, oauth),
-        GitHubUserClient(),
+        GitHubUserClient(limits=limits),
         max_requests=settings.consent_check_max_requests,
     )

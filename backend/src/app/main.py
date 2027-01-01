@@ -18,18 +18,21 @@ from app.api.error_handlers import register_error_handlers
 from app.api.middleware import RequestContextMiddleware
 from app.api.paths import API_V1_PREFIX
 from app.api.rate_limits import RateLimiter
-from app.api.routes import admin, auth, consent, health, me, repos, webhooks
+from app.api.routes import admin, auth, consent, health, me, repos, runs, webhooks
+from app.core.body_limit import BodyLimitMiddleware
 from app.core.config import Settings, get_settings
 from app.core.database import create_engine, create_session_factory
 from app.core.logging import configure_logging
 from app.core.redis_client import create_redis
 from app.github.app_auth import build_github_app_auth
+from app.github.rate_limit import RateLimits
 from app.jobs.queue import create_job_queue
 from app.services.accounts import build_login_service
 from app.services.admin import AdminService
 from app.services.admin_check import build_live_admin_verifier
 from app.services.consents import ConsentService, RepositoryConsentService
 from app.services.repositories import RepositoryService
+from app.services.run_views import RunViewService
 from app.services.sessions import SessionService
 
 log = structlog.get_logger(__name__)
@@ -70,6 +73,10 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         max_age=timedelta(minutes=settings.access_max_age_minutes),
         text_version=current_text,
     )
+    app.state.run_view_service = RunViewService(
+        app.state.session_factory,
+        max_age=timedelta(minutes=settings.access_max_age_minutes),
+    )
     # Who is an administrator is decided here, once, from the settings.
     app.state.admin_service = AdminService(
         app.state.session_factory,
@@ -81,7 +88,11 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         # otherwise). A missing or invalid key stops the startup here, with
         # a message that names the setting and nothing else. Inside the
         # `try`, so the two clients above are still closed in that case.
-        app.state.github_app_auth = build_github_app_auth(settings, app.state.redis)
+        # What GitHub tells one client about its limits, all of them respect.
+        limits = RateLimits(app.state.redis)
+        app.state.github_app_auth = build_github_app_auth(
+            settings, app.state.redis, limits=limits
+        )
         # None unless client id, client secret and an encryption key are set.
         # A sign-in queues the user's access sync through the job queue.
         app.state.login_service = build_login_service(
@@ -96,7 +107,9 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
             app.state.session_factory,
             texts=app.state.consent_service,
             max_age=timedelta(minutes=settings.access_max_age_minutes),
-            verifier=build_live_admin_verifier(settings, app.state.session_factory),
+            verifier=build_live_admin_verifier(
+                settings, app.state.session_factory, limits=limits
+            ),
         )
         log.info(
             "app_started",
@@ -135,11 +148,14 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     # process has it, and it is not among the data in Redis.
     app.state.rate_limiter = RateLimiter(settings.redis_password)
 
+    # The one that is added last stands outside: it has the request id and the log line.
+    app.add_middleware(BodyLimitMiddleware, counted_elsewhere={"/webhooks/github"})
     app.add_middleware(RequestContextMiddleware)
     register_error_handlers(app)
     app.include_router(health.router, prefix=API_V1_PREFIX)
     app.include_router(me.router, prefix=API_V1_PREFIX)
     app.include_router(repos.router, prefix=API_V1_PREFIX)
+    app.include_router(runs.router, prefix=API_V1_PREFIX)
     app.include_router(consent.router, prefix=API_V1_PREFIX)
     app.include_router(admin.router, prefix=API_V1_PREFIX)
     # No version prefix: this URL is registered at GitHub and must not move.

@@ -21,6 +21,8 @@ from app.core.database import create_engine, create_session_factory
 from app.core.logging import configure_logging
 from app.github.app_auth import build_github_app_auth
 from app.github.pulls import GitHubPulls
+from app.github.rate_limit import RateLimits
+from app.github.reviews import GitHubReviews
 from app.jobs.budget import (
     BUDGET_SETTLER,
     UNSAVED_ANSWERS,
@@ -53,6 +55,7 @@ from app.services.budget import UnsavedAnswers
 from app.services.budget_reserve import BudgetGate
 from app.services.budget_settle import BudgetSettler
 from app.services.consents import ConsentService
+from app.services.publisher import Publisher
 from app.services.pull_reader import PullReader
 from app.services.reviewer import AiReviewer
 from app.services.run_processing import (
@@ -63,9 +66,9 @@ from app.services.run_processing import (
 )
 
 LIVE_PROVIDER = "live_provider"
+TRACER = "tracer"
 
 # A review limits itself (``RUN_TIMEOUT``) and then writes down how it ended.
-TRACER = "tracer"
 REVIEW_TIMEOUT_SECONDS = int(RUN_TIMEOUT.total_seconds()) + 60
 # The reviews, and always room for the two sweeps.
 MAX_PARALLEL_JOBS = MAX_AT_ONCE + 2
@@ -75,7 +78,9 @@ async def startup(ctx: dict[str, Any]) -> None:
     """Build what the jobs need, once per process. See ``worker.startup``."""
     settings: Settings = ctx["settings"]
     consent_service = ConsentService(text_version=settings.consent_text_version)
-    github_auth = build_github_app_auth(settings, ctx["redis"])
+    # One for the whole process: what GitHub tells one client, all of them respect.
+    github_limits = RateLimits(ctx["redis"])
+    github_auth = build_github_app_auth(settings, ctx["redis"], limits=github_limits)
     engine = create_engine(settings)
     ctx["db_engine"] = engine
     session_factory = create_session_factory(engine)
@@ -118,7 +123,7 @@ async def startup(ctx: dict[str, Any]) -> None:
             session_factory,
             auth=github_auth,
             reader=PullReader(
-                GitHubPulls(),
+                GitHubPulls(limits=github_limits),
                 PrLimits(
                     max_files=settings.review_max_files,
                     max_changed_lines=settings.review_max_changed_lines,
@@ -126,6 +131,11 @@ async def startup(ctx: dict[str, Any]) -> None:
                 ),
             ),
             reviewer=AiReviewer(session_factory, client, settings),
+            publisher=Publisher(
+                session_factory,
+                auth=github_auth,
+                reviews=GitHubReviews(limits=github_limits),
+            ),
             text_version=consent_service.current_version,
         )
     )

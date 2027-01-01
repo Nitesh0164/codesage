@@ -100,9 +100,11 @@ different repository or permission scopes never share a cache entry.
    Give it a unique name and any homepage URL, leave the callback URL empty
    for now (sign-in adds one, see below),
    untick **Webhook: Active**, set **Repository permissions: Metadata:
-   Read-only**, **Contents: Read-only** (to read the changed files) and **Pull
-   requests: Read and write** (for comments) and nothing else, and choose **Only
-   on this account**.
+   Read-only**, **Contents: Read-only** (to read the changed files), **Pull
+   requests: Read and write** (for comments) and **Checks: Read and write** (for
+   the result at the commit) and nothing else, and choose **Only on this
+   account**. An App that exists already needs the new permissions accepted once
+   on its installation page.
 2. On the App's page, note the **Client ID**, then **Generate a private
    key**. Move the downloaded `.pem` file to a folder outside this
    repository that only your user can read. CodeSage refuses a key file
@@ -384,6 +386,8 @@ they exist only where sign-in is allowed (this machine).
 |-------|-----|--------|
 | `GET /api/v1/repos` | a signed-in user | their own repositories, with their role; `?limit=` (1-100, default 50) and `?after=` |
 | `GET /api/v1/repos/{repo_id}` | a signed-in user | one of them (`repo_id` is CodeSage's id, not GitHub's) |
+| `GET /api/v1/repos/{repo_id}/runs` | whoever can read the repository | its reviews, newest first; `?limit=` and `?before=` |
+| `GET .../runs/{run_id}`, and `/findings`, `/tool-calls`, `/usage` under it | the same | one review, what it found, what the model looked at, what it did cost |
 | `GET /api/v1/admin/repositories` | an administrator | every repository of every account |
 | `GET /api/v1/admin/audit-log` | an administrator | what administrators did, newest first; `?before=` |
 
@@ -802,6 +806,14 @@ Per minute and caller, counted in Redis in a sliding window
 - Only the address of the connection counts. `X-Forwarded-For` is ignored
   everywhere, so nobody can choose their own.
 
+**Size of a request.** More than 64 KiB is refused with 413 before it is read; only the
+webhook takes up to 25 MB, GitHub's own limit.
+
+**GitHub's limits.** An answer 429, or a 403 that GitHub marks as a limit, stops all
+requests of that kind in every process until the time GitHub gives, at most one hour
+(`app/github/rate_limit.py`). Any other 403 is still a refusal. Reading waits up to five
+seconds, writing is never repeated.
+
 ### Review quota (development)
 
 Every GitHub account has a number of reviews per UTC day and month:
@@ -933,7 +945,7 @@ queue of its own, two runs at once at most), and ends in one of these states. A 
 |---|---|---|
 | `completed` | reviewed | none |
 | `not_reviewed` | nobody did anything wrong | `not_authorized`, `too_old`, `pull_request_closed`, `already_reviewed`, `too_large`, `nothing_to_review`, `ai_off` |
-| `failed` | something went wrong | `github_unavailable`, `github_refused`, `kept_changing`, `timed_out`, `internal_error`, `interrupted`, `no_reviewer`, `ai_unavailable`, `ai_failed` |
+| `failed` | something went wrong | `github_unavailable`, `github_refused`, `kept_changing`, `timed_out`, `internal_error`, `interrupted`, `no_reviewer`, `ai_unavailable`, `ai_failed`, `not_published` |
 | `superseded` | a newer push took over | none |
 
 Permission (consent, switch, still wanted) is asked again before every request to
@@ -972,6 +984,19 @@ stay.
 `LANGFUSE_SECRET_KEY` set, each model call is reported to Langfuse: run id, task, model,
 effort, outcome, tokens, cost and duration. Never code, prompts, answers, paths or names.
 This was tested against a stand-in, not against Langfuse itself.
+
+#### How a review is shown on GitHub (development)
+
+Tested with simulated answers only. Nothing was ever posted on a real pull request.
+
+1. A check run with its result: green if everything was looked at and nothing was found,
+   otherwise neutral. Never red: CodeSage does not block a merge.
+2. One summary, written again after every push.
+3. Comments at the lines. What was said before on this pull request is not repeated.
+
+Text of the model is shown as plain characters: no links, images or @names. Permission is
+asked between the steps. If a step fails, the run ends as `not_published`, and the
+findings stay stored. A simulated result is never published.
 
 #### How a delivery is processed
 

@@ -904,7 +904,9 @@ async def test_nothing_is_read_of_an_answer_that_is_not_wanted(
     with pytest.raises(GitHubAppError) as caught:
         await _get_pull()
 
-    assert (body.sent, body.closed) == (0, True)
+    # Only a 403 is looked into: a limit may say so nowhere else. And not for long.
+    assert body.sent <= (5 if status == 403 else 0)
+    assert body.closed
     _tells_nothing(caught.value)
 
 

@@ -20,7 +20,8 @@ request for each folder on the way.
 Everything GitHub sends is checked and bounded, also in size: the names and the
 patches are written by whoever opened the pull request. Whatever does not fit
 becomes one of our errors. Like everywhere in this package, no error, log or repr
-contains a path, content, an address or a token, and nothing is repeated here.
+contains a path, content, an address or a token. A request is repeated in one case
+only, and once: GitHub asked for a few seconds (``rate_limit``).
 """
 
 import asyncio
@@ -29,7 +30,7 @@ import hashlib
 import json
 import re
 import unicodedata
-from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
+from collections.abc import AsyncIterator, Awaitable, Callable
 from dataclasses import dataclass, field
 from typing import Annotated, Any, Literal, TypeVar
 
@@ -45,7 +46,6 @@ from pydantic import (
 )
 
 from app import __version__
-from app.core.clock import utc_now
 from app.github.client import GITHUB_API_URL, REQUEST_TIMEOUT_SECONDS
 from app.github.errors import (
     GitHubAppAuthenticationError,
@@ -53,6 +53,14 @@ from app.github.errors import (
     GitHubUnavailableError,
     InstallationAccessDeniedError,
     PermissionEndedError,
+)
+from app.github.rate_limit import (
+    RateLimits,
+    Refused,
+    installation,
+    read_again,
+    refused_by,
+    stop_at_errors,
 )
 from app.github.tokens import InstallationToken, TokenScope
 from app.review.diff import FileStatus, is_safe_path
@@ -239,7 +247,10 @@ class GitHubPulls:
         self,
         timeout_seconds: float = REQUEST_TIMEOUT_SECONDS,
         answer_timeout_seconds: float = ANSWER_TIMEOUT_SECONDS,
+        *,
+        limits: RateLimits | None = None,
     ) -> None:
+        self._limits = limits or RateLimits()
         self._timeout = timeout_seconds
         self._answer_timeout = answer_timeout_seconds
 
@@ -350,11 +361,11 @@ class GitHubPulls:
             auto_retry=False,
             # The token goes to GitHub's API and nowhere a redirect points.
             follow_redirects=False,
-            async_event_hooks={
-                "response": [_only_plain_answers(token.installation_id)]
-            },
+            async_event_hooks={"response": [stop_at_errors, _only_plain_answers]},
         ) as github:
-            yield _Reader(github, token, self._answer_timeout, still_allowed)
+            yield _Reader(
+                github, token, self._answer_timeout, still_allowed, self._limits
+            )
 
 
 class _Reader:
@@ -366,7 +377,9 @@ class _Reader:
         token: InstallationToken,
         answer_timeout: float,
         still_allowed: StillAllowed,
+        limits: RateLimits,
     ) -> None:
+        self._limits = limits
         self._github = github
         self._token = token
         self._answer_timeout = answer_timeout
@@ -415,10 +428,20 @@ class _Reader:
         return answer
 
     async def read(self, path: str, *, accept: str, max_bytes: int) -> bytes | None:
-        """One GET. ``None``: the answer has more than ``max_bytes``."""
+        """One GET, and one more if GitHub wants a few seconds. ``None``: the answer
+        has more than ``max_bytes``."""
+        return await read_again(
+            lambda: self._read(path, accept=accept, max_bytes=max_bytes)
+        )
+
+    async def _read(self, path: str, *, accept: str, max_bytes: int) -> bytes | None:
+        who = installation(self._token.installation_id)
+        await self._limits.ask_first(who, may_wait=True)
+        # After the waiting: this is the answer for the moment of the request.
         if not await self._still_allowed():
             raise PermissionEndedError
         error: GitHubAppError | None = None
+        refused: Refused | None = None
         content: bytes | None = None
         secret = self._token.token.get_secret_value()
         try:
@@ -442,17 +465,16 @@ class _Reader:
         except TimeoutError:
             error = GitHubUnavailableError("timeout")
         except GitHubException as exc:
-            cause = exc.__cause__
-            if isinstance(cause, _Refused):
-                error = cause.error
-            elif isinstance(exc, RequestTimeout):
-                error = GitHubUnavailableError("timeout")
-            else:
-                error = GitHubUnavailableError("network error")
+            refused = refused_by(exc)
+            timed_out = isinstance(exc, RequestTimeout)
+            error = GitHubUnavailableError("timeout" if timed_out else "network error")
         except Exception:
             # While reading, errors come from the layer below the library, which
             # is not imported in this project.
             error = GitHubUnavailableError("network error")
+        if refused is not None:
+            await self._limits.remember(who, refused)
+            error = _translate(refused, self._token.installation_id)
         if error is not None:
             # Raised OUTSIDE the except block: the library's exception holds
             # the request with its Authorization header.
@@ -572,72 +594,28 @@ def _checked(model: type[_Model], answer: Any) -> _Model:
     return checked
 
 
-class _Refused(Exception):
-    """Carries one of our errors out of the library, which wraps whatever a hook
-    raises. Ours is made here and raised later: then it does not lead to the
-    answer and its request."""
-
-    def __init__(self, error: GitHubAppError) -> None:
-        super().__init__()
-        self.error = error
+async def _only_plain_answers(response: Any) -> None:
+    """A hook, see ``stop_at_errors``. A redirect, for example: the library takes it
+    for a success. Packed was not asked for, and its real size cannot be known."""
+    packed = response.headers.get("content-encoding", "identity") != "identity"
+    if response.status_code != 200 or packed:
+        raise Refused(response.status_code, None)
 
 
-def _only_plain_answers(installation_id: int) -> Callable[[Any], Awaitable[None]]:
-    """A hook that sees status and headers before anything of the body is read.
-
-    The library would read the body of an error to its end, and unpack it. Here
-    the connection is closed instead: no error needs its body.
-    """
-
-    async def check(response: Any) -> None:
-        error = _refusal(response.status_code, response.headers, installation_id)
-        if error is not None:
-            raise _Refused(error)
-
-    return check
-
-
-def _refusal(
-    status: int, headers: Mapping[str, str], installation_id: int
-) -> GitHubAppError | None:
-    if status == 200:
-        if headers.get("content-encoding", "identity") != "identity":
-            # Not asked for, and its real size cannot be known beforehand.
-            return GitHubUnavailableError("unexpected answer")
-        return None
+def _translate(refused: Refused, installation_id: int) -> GitHubAppError:
+    unavailable = refused.unavailable()
+    if unavailable is not None:
+        return unavailable
+    status = refused.status
     if status < 400:
-        # A redirect, for example. The library takes it for a success.
         return GitHubUnavailableError("unexpected answer")
     if status == 401:
         return GitHubAppAuthenticationError(
             "GitHub rejected the installation token (HTTP 401)."
         )
-    if status == 429 or (
-        status == 403
-        and ("retry-after" in headers or headers.get("x-ratelimit-remaining") == "0")
-    ):
-        return GitHubUnavailableError(
-            "rate limited", retry_after_seconds=_retry_after(headers)
-        )
-    # 409: GitHub cannot read the repository right now.
-    if status == 409 or status >= 500:
+    if status == 409:
+        # GitHub cannot read the repository right now.
         return GitHubUnavailableError(f"HTTP {status}")
     # 403: no permission. 404: the repository, the pull request or the commit is
     # gone, or this token may not see it.
     return InstallationAccessDeniedError(installation_id, status)
-
-
-def _retry_after(headers: Mapping[str, str]) -> int | None:
-    """Seconds, if GitHub says so in a way that can be used."""
-    seconds = _number(headers.get("retry-after"))
-    if seconds is not None:
-        return seconds
-    reset = _number(headers.get("x-ratelimit-reset"))
-    return None if reset is None else max(0, reset - int(utc_now().timestamp()))
-
-
-def _number(text: str | None) -> int | None:
-    # Ten digits are enough for a time of today.
-    if text is None or not (text.isascii() and text.isdigit() and len(text) <= 10):
-        return None
-    return int(text)

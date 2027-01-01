@@ -4,8 +4,9 @@
     2. a token for this one repository, to read only
     3. the pull request, and its commits written down
     4. its files, reduced to what may be looked at   (``app.services.pull_reader``)
-    5. the review                              (``Reviewer``, Phase 6)
-    6. write down how it ended
+    5. the review, stored                      (``app.services.reviewer``)
+    6. the review, shown on GitHub             (``app.services.publisher``)
+    7. write down how it ended
 
 **A queued run is no permission.** ``may_process_run`` is asked before every request
 to GitHub and before the code is given to the reviewer: whether the consent and the
@@ -36,7 +37,7 @@ from app.github.errors import (
     GitHubUnavailableError,
     PermissionEndedError,
 )
-from app.github.pulls import pull_scope
+from app.github.pulls import StillAllowed, pull_scope
 from app.models import RunEnd
 from app.repositories.budget_reserve import database_now
 from app.repositories.context import SystemContext
@@ -50,6 +51,7 @@ from app.repositories.run_processing import (
     start_run,
     was_reviewed,
 )
+from app.services.publisher import Publisher, Reviewed
 from app.services.pull_reader import PreparedReview, PullReader
 
 log = structlog.get_logger(__name__)
@@ -83,9 +85,8 @@ ReadFile = Callable[[str], Awaitable[str | None]]
 class Reviewer(Protocol):
     async def review(
         self, prepared: PreparedReview, read_file: ReadFile
-    ) -> RunEnd | None:
-        """``None``: it was reviewed. Has to ask for permission itself before
-        every call it makes."""
+    ) -> RunEnd | Reviewed:
+        """Has to ask for permission itself before every call it makes."""
         ...
 
 
@@ -97,6 +98,7 @@ class RunProcessor:
         auth: GitHubAppAuth,
         reader: PullReader,
         reviewer: Reviewer | None,
+        publisher: Publisher,
         text_version: str,
         timeout: timedelta = RUN_TIMEOUT,
     ) -> None:
@@ -106,6 +108,7 @@ class RunProcessor:
         self._auth = auth
         self._reader = reader
         self._reviewer = reviewer
+        self._publisher = publisher
         # The only version for which a consent counts.
         self._text_version = text_version
         self._timeout = timeout
@@ -251,7 +254,29 @@ class RunProcessor:
                 token, target, pull, path, still_allowed
             )
 
-        return await self._reviewer.review(prepared, read_file)
+        reviewed = await self._reviewer.review(prepared, read_file)
+        if isinstance(reviewed, RunEnd):
+            return reviewed
+        return await self._publish(target, reviewed, still_allowed)
+
+    async def _publish(
+        self, target: RunTarget, reviewed: Reviewed, still_allowed: StillAllowed
+    ) -> RunEnd | None:
+        error: str | None = None
+        try:
+            await self._publisher.publish(target, reviewed, still_allowed)
+        except PermissionEndedError:
+            raise
+        except GitHubAppError as exc:
+            if isinstance(exc, GitHubAppAuthenticationError):
+                await self._forget_token(target)
+            error = type(exc).__name__
+        if error is None:
+            return None
+        log.warning(
+            "review_not_published", review_run_id=target.run_id, error_type=error
+        )
+        return RunEnd.NOT_PUBLISHED
 
     async def _may_go_on(self, target: RunTarget) -> bool:
         async with self._sessions() as session:

@@ -110,6 +110,8 @@ def _data_access_modules() -> list[Path]:
 _FIRST_STATEMENT = {
     # Written by the system, read with any grant.
     "findings.py": {"_require(ctx)", "grant = require_grant(session, ctx)"},
+    # What a run did cost is read with any grant, the rest by the system.
+    "usage_ledger.py": {"_require(ctx)", "grant = require_grant(session, ctx)"},
     "tenant.py": {"require_user(ctx)", "require_grant(session, ctx)"},
     # The audit log: an administrator of CodeSage, or (for the one entry
     # about a repository's own administrator) the grant of that request.
@@ -200,10 +202,10 @@ def test_every_data_access_function_takes_a_context() -> None:
     # Exactly five: switch on, switch off, and the gate for a grant, for
     # the system and for an event that waited.
     assert counted["reviews.py"] == 5
-    # Exactly five: record a skipped event, read for a user, read for the
-    # manual check, and two that say yes or no: for the budget, and before
+    # Exactly six: record a skipped event, read one or a page for a user, read
+    # for the manual check, and two that say yes or no: for the budget, and before
     # every call to GitHub or OpenAI.
-    assert counted["review_runs.py"] == 5
+    assert counted["review_runs.py"] == 6
     # The account and its turn, the known run, the count, the new run; the
     # place of a comment, its turn, its claim; ending what is replaced.
     assert counted["review_intake.py"] == 9
@@ -213,9 +215,10 @@ def test_every_data_access_function_takes_a_context() -> None:
     # Findings, a tool call, the purge, what was said before; two to read for a
     # user.
     assert counted["findings.py"] == 6
-    # Exactly four: the turn of a run, its tokens, a new entry, and what a call was
-    # charged. None changes or deletes one.
-    assert counted["usage_ledger.py"] == 4
+    # Exactly six: the turn of a run, its tokens, a new entry, what a call was
+    # charged, whether a real model answered, and the calls of a run for a user.
+    # None changes or deletes one.
+    assert counted["usage_ledger.py"] == 6
     # Opens budget periods and reads.
     assert counted["budgets.py"] == 3
     # The clock, the account, the money, the reservation, the dispatch.
