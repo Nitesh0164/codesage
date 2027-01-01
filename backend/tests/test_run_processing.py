@@ -352,15 +352,16 @@ async def test_an_error_of_the_cache_does_not_hide_the_first(
     assert LEAK not in str(logs)
 
 
-async def test_a_run_has_a_time_limit(s: RunScene) -> None:
+async def test_a_run_has_a_time_limit(live: RunScene) -> None:
+    # With connections of its own: the limit may also hit a question to the database.
     async def hang() -> None:
         await asyncio.sleep(60)
 
-    s.github.during["pull"] = hang
-    run_id = await s.run()
-    processor = s.processor(timeout=timedelta(seconds=0.5))
+    live.github.during["pull"] = hang
+    run_id = await live.run()
+    processor = live.processor(timeout=timedelta(seconds=0.5))
     assert await processor.process(run_id) == RunEnd.TIMED_OUT
-    assert await s.ended(run_id) == ("failed", "timed_out")
+    assert await live.ended(run_id) == ("failed", "timed_out")
 
 
 @pytest.mark.parametrize("limit", [timedelta(0), STUCK_AFTER])
