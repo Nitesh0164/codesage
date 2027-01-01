@@ -336,7 +336,7 @@ async def test_fifth_migration_adds_and_removes_only_the_audit_log(
     try:
         tables, triggers, functions = await look()
         # Without what this migration and the later ones add.
-        later = {"audit_log", "repo_consents", "review_runs"}
+        later = {"audit_log", "repo_consents", "review_runs", "pull_requests"}
         later |= {"consent_text_activations", *BUDGET_TABLES}
         assert tables == {"alembic_version", *APP_TABLES} - later
         # Nothing is left behind: no trigger and no function either.
@@ -365,6 +365,7 @@ async def test_fifth_migration_adds_and_removes_only_the_audit_log(
         "repo_consents_revocation_disables_reviews",
         "repositories_count_switch_on",
         "repositories_reviews_need_consent",
+        "review_runs_only_go_forward",
         "review_runs_origin_is_fixed",
         "webhook_deliveries_receipt_is_fixed",
     ]
@@ -383,6 +384,7 @@ async def test_fifth_migration_adds_and_removes_only_the_audit_log(
         "repo_consents_revocation_disables_reviews",
         "repositories_count_switch_on",
         "repositories_reviews_need_consent",
+        "review_runs_only_go_forward",
         "review_runs_origin_is_fixed",
         "webhook_deliveries_receipt_is_fixed",
     ]

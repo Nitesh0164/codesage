@@ -56,6 +56,7 @@ async def _run(
             "event_received_at": t.world.clock(),
             "authorized_consent_id": consent,
             "authorized_switch_on_number": repository.reviews_switch_on_number,
+            "end_reason": "too_old" if status in ("failed", "not_reviewed") else None,
         }
         run = ReviewRun(**(values | changes))
         session.add(run)

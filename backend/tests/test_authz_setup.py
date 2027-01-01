@@ -386,6 +386,7 @@ def test_a_system_context_is_a_named_constant_of_a_service() -> None:
         "services/pull_requests.py",
         "services/quota_notice.py",
         "services/run_follow_up.py",
+        "services/run_processing.py",
         "services/sessions.py",
         "services/synthetic.py",
         "services/user_tokens.py",

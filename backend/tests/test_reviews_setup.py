@@ -116,6 +116,7 @@ async def test_eighth_migration_adds_and_removes_only_its_column_and_two_trigger
     # triggers and their two functions more, and what 0010
     # and 0011 and 0012 add.
     assert after[0] - before[0] == {
+        "pull_requests",
         "review_runs",
         "consent_text_activations",
         *BUDGET_TABLES,
@@ -125,6 +126,7 @@ async def test_eighth_migration_adds_and_removes_only_its_column_and_two_trigger
         "consent_text_activations_forward_only",
         "repo_consents_need_current_text",
         # 0013
+        "review_runs_only_go_forward",
         "review_runs_origin_is_fixed",
         "repositories_count_switch_on",
         "webhook_deliveries_receipt_is_fixed",

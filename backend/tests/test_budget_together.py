@@ -26,7 +26,7 @@ from app.jobs.budget import (
     keep_storing,
     store_before_the_end,
 )
-from app.jobs.worker import shutdown, startup
+from app.jobs.review_worker import shutdown, startup
 from app.repositories.budgets import BudgetLimits
 from app.services.budget import (
     CleanUp,

@@ -382,6 +382,8 @@ def test_every_table_is_one_of_this_suite_or_belongs_to_nobody() -> None:
     # Money and switches: only the system reads them, no user's request does.
     # Budgets and quotas belong to a GitHub account, not to a user of ours.
     nobodys |= BUDGET_TABLES
+    # Hashes for the worker. No route reads them; the day one does, it moves over.
+    nobodys |= {"pull_requests"}
 
     assert set(TENANT_TABLES) | nobodys == set(APP_TABLES)
     assert not set(TENANT_TABLES) & nobodys

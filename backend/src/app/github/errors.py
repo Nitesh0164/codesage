@@ -57,6 +57,13 @@ class GitHubUnavailableError(GitHubAppError):
         super().__init__(f"GitHub is unavailable ({reason}).")
 
 
+class PermissionEndedError(GitHubAppError):
+    """Nobody was asked: what allowed this request does not hold any more."""
+
+    def __init__(self) -> None:
+        super().__init__("The permission for this request has ended.")
+
+
 class OAuthExchangeError(GitHubAppError):
     """GitHub refused to turn an authorization code into a user token.
 

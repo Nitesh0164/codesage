@@ -16,9 +16,10 @@ green. Never: force-push, bypassing CI, deleting branches, paid API calls, live
 AI, real secrets, DocuMind, public deployment, destructive database changes.
 Those still need the owner.
 
-Checkpoint: Phase 4 is done except 4.6, which is the owner's (billing, price,
-both switches). Next: Phase 5. Its pure parts (diff, filters, redaction, context,
-GitHub fetching) are written and wait for the branch.
+Checkpoint: Phase 5 is built, tested with simulated answers only. Open and the
+owner's: 4.6 (billing, price, both switches) and the real test transfer of 5.1
+(webhook delivery, App permissions "Contents: Read-only" and "Pull requests: Read
+and write"). Next: Phase 6.
 
 ## Phase 0 — Scaffold (feat/scaffold)
 0.1 Pre-flight + monorepo skeleton
@@ -169,11 +170,17 @@ Gate: S1, S2, S3 and the event-time part of S4 are done and verified.
     authorization snapshot; the gate is asked again, with both, before
     every outside call (S4).
     Queued runs older than an hour are not started (they wait since 4.5).
+    Built 2027-01-01 (migration 0014). Reviews have a worker and a queue of their
+    own (app.jobs.review_worker): the prod profile needs a service for it (Phase 13).
+    The real transfer was NOT done: it needs the owner.
 5.2 Fetch files + diff, parse with unidiff, valid comment lines.
+    Done 2027-01-01 (simulated answers only).
 5.3 Filters: Python only; skip vendor/migrations/generated; never read
     .env*, *.pem, *.key, secrets.*; PR size limits.
+    Done and verified 2027-01-01.
 5.4 Secret detection + redaction and context minimisation (hunks + max 60
     lines context). Tests with planted fake keys.
+    Done and verified 2027-01-01.
 
 ## Phase 6 — Review agent (feat/review-agent)
 6.1 Tool definitions and the output schema count as input tokens: they have to

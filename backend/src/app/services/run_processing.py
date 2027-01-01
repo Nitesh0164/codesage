@@ -1,0 +1,280 @@
+"""Works through one review run, from ``queued`` to its end.
+
+    1. take the run                            (one transaction, committed)
+    2. a token for this one repository, to read only
+    3. the pull request, and its commits written down
+    4. its files, reduced to what may be looked at   (``app.services.pull_reader``)
+    5. the review                              (``Reviewer``, Phase 6)
+    6. write down how it ended
+
+**A queued run is no permission.** ``may_process_run`` is asked before every request
+to GitHub and before the code is given to the reviewer: whether the consent and the
+switching on that allowed the event still hold, and whether the run is still
+wanted. A newer push ends this run in the database, and the same question notices
+it.
+
+**Nothing is tried again here.** A run that failed stays failed; the next push
+makes a new one.
+
+**A run is never left ``running``** by an error, a time limit or a stop of the
+worker. What even that does not reach (the process is killed) the sweep ends.
+"""
+
+import asyncio
+import time
+from datetime import timedelta
+from typing import Protocol
+
+import structlog
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+
+from app.github.app_auth import GitHubAppAuth
+from app.github.errors import (
+    GitHubAppAuthenticationError,
+    GitHubAppError,
+    GitHubUnavailableError,
+    PermissionEndedError,
+)
+from app.github.pulls import pull_scope
+from app.models import RunEnd
+from app.repositories.budget_reserve import database_now
+from app.repositories.context import SystemContext
+from app.repositories.review_runs import may_process_run
+from app.repositories.run_processing import (
+    RunTarget,
+    end_overdue,
+    end_run,
+    note_commits,
+    queued_runs,
+    start_run,
+    was_reviewed,
+)
+from app.services.pull_reader import PreparedReview, PullReader
+
+log = structlog.get_logger(__name__)
+
+PROCESSING = SystemContext("run_processing")
+
+# An older one is not started: the pull request may be long done. The sweep ends it,
+# and it does not count toward the quota.
+MAX_WAIT = timedelta(hours=1)
+# For everything, the review included.
+RUN_TIMEOUT = timedelta(minutes=15)
+# Longer than any run can take. What is still "running" then, nobody works on.
+STUCK_AFTER = timedelta(minutes=20)
+# To write down the end while the worker is being stopped.
+LAST_WORDS = timedelta(seconds=5)
+# So many at once. The rest waits in PostgreSQL.
+MAX_AT_ONCE = 2
+
+COMPLETED = "completed"
+BUSY = "busy"
+NOT_QUEUED = "not_queued"
+# Somebody else ended it while we worked: a newer push, most likely.
+TAKEN_OVER = "taken_over"
+
+
+class Reviewer(Protocol):
+    async def review(self, prepared: PreparedReview) -> RunEnd | None:
+        """``None``: it was reviewed. Has to ask for permission itself before
+        every call it makes."""
+        ...
+
+
+class RunProcessor:
+    def __init__(
+        self,
+        session_factory: async_sessionmaker[AsyncSession],
+        *,
+        auth: GitHubAppAuth,
+        reader: PullReader,
+        reviewer: Reviewer | None,
+        text_version: str,
+        timeout: timedelta = RUN_TIMEOUT,
+    ) -> None:
+        if not timedelta(0) < timeout < STUCK_AFTER:
+            raise ValueError("a run has to end before the sweep takes it for stuck")
+        self._sessions = session_factory
+        self._auth = auth
+        self._reader = reader
+        self._reviewer = reviewer
+        # The only version for which a consent counts.
+        self._text_version = text_version
+        self._timeout = timeout
+        self._under_way = 0
+
+    async def process(self, run_id: int) -> str:
+        """Returns what became of it, for the log."""
+        if self._under_way >= MAX_AT_ONCE:
+            return BUSY
+        self._under_way += 1
+        try:
+            return await self._process(run_id)
+        finally:
+            self._under_way -= 1
+
+    async def _process(self, run_id: int) -> str:
+        started = time.monotonic()
+        async with self._sessions() as session, session.begin():
+            now = await database_now(session, PROCESSING)
+            target = await start_run(
+                session, PROCESSING, run_id, accepted_since=now - MAX_WAIT, now=now
+            )
+        if target is None:
+            return NOT_QUEUED
+
+        # Every error has a word of its own; what is left is being cancelled.
+        end: RunEnd | None = RunEnd.INTERRUPTED
+        try:
+            end = await self._guarded(target)
+        finally:
+            # Also when this job is being cancelled: shielded, and not for long.
+            counted = await self._write_end(target, end)
+            log.info(
+                "review_run_ended",
+                review_run_id=run_id,
+                outcome=(COMPLETED if end is None else end.value)
+                if counted
+                else TAKEN_OVER,
+                duration_ms=round((time.monotonic() - started) * 1000),
+            )
+        if not counted:
+            return TAKEN_OVER
+        return COMPLETED if end is None else end.value
+
+    async def _write_end(self, target: RunTarget, end: RunEnd | None) -> bool:
+        async def write() -> bool:
+            async with self._sessions() as session, session.begin():
+                now = await database_now(session, PROCESSING)
+                return await end_run(session, PROCESSING, target.run_id, end, now=now)
+
+        writing = asyncio.create_task(write())
+        try:
+            return await asyncio.shield(writing)
+        except asyncio.CancelledError:
+            await asyncio.wait({writing}, timeout=LAST_WORDS.total_seconds())
+            raise
+
+    async def _guarded(self, target: RunTarget) -> RunEnd | None:
+        """Every error becomes one of our words. Its text may hold code."""
+        try:
+            async with asyncio.timeout(self._timeout.total_seconds()):
+                return await self._work(target)
+        except PermissionEndedError:
+            return RunEnd.NOT_AUTHORIZED
+        except TimeoutError:
+            end, error = RunEnd.TIMED_OUT, "TimeoutError"
+        except GitHubUnavailableError as exc:
+            end, error = RunEnd.GITHUB_UNAVAILABLE, type(exc).__name__
+        except GitHubAppError as exc:
+            if isinstance(exc, GitHubAppAuthenticationError):
+                await self._forget_token(target)
+            end, error = RunEnd.GITHUB_REFUSED, type(exc).__name__
+        except Exception as exc:
+            end, error = RunEnd.INTERNAL_ERROR, type(exc).__name__
+        log.warning(
+            "review_run_failed",
+            review_run_id=target.run_id,
+            error_type=error,
+            end_reason=end.value,
+        )
+        return end
+
+    async def _forget_token(self, target: RunTarget) -> None:
+        """Revoked before its time. Nobody else should be given it."""
+        try:
+            await self._auth.invalidate_installation(target.github_installation_id)
+        except Exception as exc:
+            # The cache is down. The token ends by itself within the hour.
+            log.warning("token_not_forgotten", error_type=type(exc).__name__)
+
+    async def _work(self, target: RunTarget) -> RunEnd | None:
+        async def still_allowed() -> bool:
+            return await self._may_go_on(target)
+
+        if self._reviewer is None:
+            # Nothing is fetched for nobody.
+            return RunEnd.NO_REVIEWER
+        if not await still_allowed():
+            return RunEnd.NOT_AUTHORIZED
+        token = await self._auth.get_installation_token(
+            target.github_installation_id, pull_scope(target.github_repository_id)
+        )
+        pull = await self._reader.open_pull(token, target, still_allowed)
+        if isinstance(pull, RunEnd):
+            return pull
+        listed = await self._reader.list_files(token, target, pull, still_allowed)
+        if isinstance(listed, RunEnd):
+            return listed
+        pull, entries = listed
+
+        async with self._sessions() as session, session.begin():
+            known = await was_reviewed(
+                session,
+                PROCESSING,
+                target,
+                head_sha=pull.head_sha,
+                base_sha=pull.base_sha,
+            )
+            noted = await note_commits(
+                session,
+                PROCESSING,
+                target,
+                head_sha=pull.head_sha,
+                base_sha=pull.base_sha,
+                now=await database_now(session, PROCESSING),
+            )
+        if not noted:
+            return RunEnd.NOT_AUTHORIZED
+        if known:
+            return RunEnd.ALREADY_REVIEWED
+
+        prepared = await self._reader.prepare(
+            token, target, pull, entries, still_allowed
+        )
+        if isinstance(prepared, RunEnd):
+            return prepared
+        # Reading the last file took its time as well.
+        if not await still_allowed():
+            return RunEnd.NOT_AUTHORIZED
+        return await self._reviewer.review(prepared)
+
+    async def _may_go_on(self, target: RunTarget) -> bool:
+        async with self._sessions() as session:
+            return await may_process_run(
+                session,
+                PROCESSING,
+                run_id=target.run_id,
+                repository_id=target.repository_id,
+                current_version=self._text_version,
+            )
+
+
+class RunSweep:
+    """Finds the runs whose job got lost, and ends those nobody will finish.
+
+    Works without the GitHub App: it asks the database only.
+    """
+
+    def __init__(self, session_factory: async_sessionmaker[AsyncSession]) -> None:
+        self._sessions = session_factory
+
+    async def sweep(self) -> list[int]:
+        """End what is overdue; return what waits."""
+        async with self._sessions() as session, session.begin():
+            now = await database_now(session, PROCESSING)
+            too_old, stuck = await end_overdue(
+                session,
+                PROCESSING,
+                queued_before=now - MAX_WAIT,
+                started_before=now - STUCK_AFTER,
+                now=now,
+            )
+        if too_old or stuck:
+            log.warning("runs_overdue", too_old=too_old, stuck=stuck)
+        return await self.waiting()
+
+    async def waiting(self) -> list[int]:
+        """The next runs to start, no more than can be worked on at once."""
+        async with self._sessions() as session:
+            return await queued_runs(session, PROCESSING, limit=MAX_AT_ONCE)

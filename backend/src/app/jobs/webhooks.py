@@ -17,6 +17,7 @@ import structlog
 
 from app.github.webhook_events import valid_delivery_id
 from app.jobs.queue import JobQueue
+from app.models import ReviewRunStatus
 from app.services.run_follow_up import RunFollowUp
 from app.services.webhook_processing import ProcessOutcome, WebhookProcessor
 
@@ -54,9 +55,12 @@ async def _follow_up(ctx: dict[str, Any], delivery_id: str) -> None:
     follow_up: RunFollowUp = ctx[RUN_FOLLOW_UP]
     problem: str | None = None
     try:
-        blocked = await follow_up.blocked_run(delivery_id)
-        if blocked is not None:
-            await JobQueue(ctx["redis"]).enqueue_quota_notice(blocked)
+        run = await follow_up.run_of(delivery_id)
+        queue = JobQueue(ctx["redis"])
+        if run is not None and run.status is ReviewRunStatus.QUEUED:
+            await queue.enqueue_review_run(run.run_id)
+        if run is not None and run.status is ReviewRunStatus.QUOTA_BLOCKED:
+            await queue.enqueue_quota_notice(run.run_id)
     except Exception as exc:
         problem = type(exc).__name__
     if problem is not None:

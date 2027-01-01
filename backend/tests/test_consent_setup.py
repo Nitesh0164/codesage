@@ -152,7 +152,7 @@ async def test_sixth_migration_adds_and_removes_only_the_consent_table(
         tables, triggers, functions = await look()
         # Without what this migration and the later ones add.
         later = {"repo_consents", "review_runs", "consent_text_activations"}
-        later |= BUDGET_TABLES
+        later |= {"pull_requests", *BUDGET_TABLES}
         assert tables == {"alembic_version", *APP_TABLES} - later
         # Nothing is left behind: its trigger and function are gone too.
         assert triggers == ["audit_log_append_only"]
@@ -178,6 +178,7 @@ async def test_sixth_migration_adds_and_removes_only_the_consent_table(
         "repo_consents_revocation_disables_reviews",
         "repositories_count_switch_on",
         "repositories_reviews_need_consent",
+        "review_runs_only_go_forward",
         "review_runs_origin_is_fixed",
         "webhook_deliveries_receipt_is_fixed",
     ]
@@ -196,6 +197,7 @@ async def test_sixth_migration_adds_and_removes_only_the_consent_table(
         "repo_consents_revocation_disables_reviews",
         "repositories_count_switch_on",
         "repositories_reviews_need_consent",
+        "review_runs_only_go_forward",
         "review_runs_origin_is_fixed",
         "webhook_deliveries_receipt_is_fixed",
     ]
@@ -289,6 +291,7 @@ async def test_seventh_migration_changes_only_the_list_of_reasons(
         == after[0]
         == {"alembic_version", *APP_TABLES}
         - {
+            "pull_requests",
             "review_runs",
             "consent_text_activations",
             *BUDGET_TABLES,

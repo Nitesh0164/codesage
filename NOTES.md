@@ -6681,3 +6681,175 @@ call costs $0.0025 at most, one run $0.0135. Spent so far: nothing.
 - how fifty calls at once can never take more than ten places
 - what happens to the money if a worker crashes at any step
 - why there are three kinds of limits
+
+## 2027-01-01 - Phase 5 (5.1 to 5.4): reading a pull request safely
+
+### Built
+
+- A queued run is now worked through: taken, read from GitHub, reduced to what may
+  be looked at, handed to a reviewer, ended. There is no reviewer before Phase 6, so
+  a run ends as `failed / no_reviewer` and **no code is fetched yet**.
+- A new push ends the open runs of the same pull request (`superseded`).
+- Diff parsing, file filters, size limits, redaction, and the few lines around each
+  change that are worth sending.
+
+### Files
+
+- `app/review/`: `diff.py`, `filters.py`, `redaction.py`, `assigned_strings.py`,
+  `context.py` (pure functions)
+- `app/github/pulls.py`: the only code that reads a pull request
+- `app/services/pull_reader.py`, `app/services/run_processing.py`,
+  `app/repositories/run_processing.py`, `app/jobs/reviews.py`,
+  `app/jobs/review_worker.py`
+- migration `0014`, table `pull_requests`
+
+### How it works
+
+```text
+webhook -> run "queued" -> job -> take the run (one UPDATE)
+   ask permission -> token (this repository, read only)
+   ask permission -> pull request -> ask -> list of files
+   filters and size limits -> ask -> file 1 -> ask -> file 2 ...
+   patch + file -> changed lines and a few around them -> without secrets
+   -> reviewer -> completed | not_reviewed | failed | superseded
+```
+
+**Permission is asked before every request**, with one function (`may_process_run`), also
+between two pages of a list. Consent withdrawn between two files: the second one is
+never fetched. A newer push
+changes the state of the run, and the same question notices it.
+
+**A symlink could have leaked a secret.** GitHub's "contents" address follows
+symlinks, so `notes.py -> .env` would have returned the `.env`. The client walks the
+git tree instead and reads the file by its hash; a symlink is seen as one.
+
+**Redaction has two parts.** Patterns find keys by their shape (GitHub, OpenAI, AWS,
+...). A small scanner finds strings that are given to a name like `password`. It is no
+Python parser: those fail on broken files. Line numbers never change, because a
+comment has to land on the right line.
+
+### Key concepts
+
+- **Atomic claim:** `UPDATE ... WHERE status = 'queued' RETURNING`. Of five workers,
+  one gets a row.
+- **State machine in the database:** a trigger lets a run only go forward.
+- **Untrusted input:** patches, names and texts are written by strangers. Everything
+  has a limit, and what contradicts itself is rejected.
+- **Cancellation:** a stopped worker still writes the end of its run
+  (`asyncio.shield`); what even that misses, a sweep ends after 20 minutes.
+
+### Decisions
+
+- **Ask GitHub for the commits, do not take them from the event.** An event can be
+  late; the review should be about the code of now. *Rejected:* storing the payload.
+- **Reviews have a worker process and a queue of their own**, two at once. *Rejected:* one
+  worker for everything. arq blocks the job of a killed worker for as long as its
+  longest job may take: webhooks would have waited 16 minutes. The budget clean-up moved
+  there too, since only reviews spend money.
+- **Every started run counts toward the quota**, also if there was nothing to review.
+  *Rejected:* giving it back; then anybody could make CodeSage read pull requests
+  without an end.
+- **No retries.** The next push makes a new run. Retries come with Phase 12.
+- **Redaction will miss some secrets, and that is written down** in `redaction.py`
+  (a password in a sentence, for example). Consent and the file filters are the other
+  two walls.
+
+### Commands (PowerShell)
+
+```powershell
+cd backend
+uv run poe db-upgrade
+uv run pytest tests/test_review_redaction.py tests/test_review_diff.py --no-cov
+uv run poe test-up
+uv run pytest tests/test_run_processing.py --no-cov
+uv run poe test-down
+```
+
+### Interview Q&A
+
+**1. How do you make sure no secret reaches the model?**
+Files with secret names are never read. In the others, known key shapes and values
+given to secret names are replaced before the text leaves the machine. Only a few
+lines around each change are sent. No search of this kind is complete, and the
+limits are written down.
+
+**2. Two workers get the same job. What happens?**
+Both run the same conditional UPDATE. PostgreSQL lets one change the row; the other
+one gets nothing back and stops.
+
+**3. What if the consent ends in the middle of a review?**
+The question is asked again before every call. The run ends as `not_authorized`, and
+nothing more is fetched or sent.
+
+### Gotchas
+
+- **A new package changed another one.** The OpenAI SDK brings `httpx2`, and githubkit
+  takes that by itself if it is there. The mocks only know `httpx`, so two test runs
+  reached the real GitHub, with dummy credentials. Now the library is fixed in
+  `app/github/__init__.py`, and `tests/support/network_guard.py` refuses every
+  connection to another machine, whatever library is used.
+- CI took almost 14 of its 15 minutes. The tests now run in four parts side by side.
+  A job that `needs` a failed one is *skipped*, and a skipped check looks green, so
+  the last job always runs and asks for the result first.
+
+### Not verified
+
+- The real GitHub. Everything here was tested with simulated answers.
+- 5.1 starts with a real transfer of a repository, to see which events GitHub sends.
+  That needs the owner: a second account, webhook delivery, and the App permissions
+  "Contents: Read-only" and "Pull requests: Read and write".
+
+### Test results
+
+| Check | Result |
+|---|---|
+| Tests | 6,214 passed, 2 skipped |
+| Coverage | 99.18% (gate 80%) |
+| Mutation check | 27 mutations, 26 caught after three new tests; the last one is a second wall behind the question for permission |
+| Migration `0014` on the development database | `0014 (head)`, no difference to the models |
+| API and both workers | healthy, ready, 12 of 12 installation checks |
+| Price in force | none, so no real call is possible |
+
+**Independent review** by an agent that wrote none of it: nothing high, three medium
+and three low findings, all fixed. The main ones: permission is now asked before every
+single request to GitHub, reviews have a worker of their own, and runs that waited too
+long no longer count toward the quota.
+
+- One test failed in a full run on a busy machine: Redis took longer than a second, and
+  the rate limiter then lets a request pass, as planned. That test is about the exact
+  count, so it now gives Redis more time. The one-second rule has its own tests.
+- Still open: a worker that writes its log to a file on Windows loses the lines with
+  arrows in them. The fix comes with Phase 6.
+
+## 2027-01-01 - Phase 5 recap
+
+**Technologies and why**
+
+| Technology | Why | How it works here |
+|---|---|---|
+| `unidiff` | reading patches by hand goes wrong in the corners | parsed, then checked against GitHub's own counts |
+| `detect-secrets` | known plugins for random looking strings | one of three searches in `redaction.py` |
+| GitHub git trees and blobs | exact content, no symlinks followed | folder by folder, then the file by its hash |
+| arq job and sweep | work that survives a lost queue | the queue holds an id, PostgreSQL the truth |
+| Audit hook (PEP 578) | no test leaves this machine | Python reports every connection, the guard refuses |
+
+**Architecture after this phase**
+
+```text
+app/jobs/reviews.py -> RunProcessor -> PullReader -> app/github/pulls.py
+                            |              +-> app/review/* (pure)
+                            +-> Reviewer (Phase 6)
+```
+
+**Security notes:** least token (one repository, read only), permission before every
+call, nothing of the code stored or logged.
+
+**Cost notes:** nothing of this costs money. It limits what Phase 6 can spend: at most
+20 files and 1,000 changed lines.
+
+**What I should be able to explain in an interview**
+
+- why a queued run is no permission
+- how line numbers stay right through redaction
+- why the size of a pull request is limited, and by what
+- what a state machine in the database protects against

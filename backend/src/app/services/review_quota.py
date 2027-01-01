@@ -28,6 +28,7 @@ from app.repositories.review_intake import (
     add_run,
     count_reviews,
     run_of_delivery,
+    supersede_older,
     take_account_turn,
 )
 from app.repositories.reviews import ReceivedEvent
@@ -137,4 +138,7 @@ async def accept_run(
         event=event,
         now=now,
     )
+    if status is ReviewRunStatus.QUEUED:
+        # A blocked one replaces nothing: nobody would review in its place.
+        await supersede_older(session, ctx, run_id, now=now)
     return Accepted(run_id, status, created=True)
