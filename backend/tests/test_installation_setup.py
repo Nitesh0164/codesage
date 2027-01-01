@@ -110,6 +110,7 @@ def _data_access_modules() -> list[Path]:
 _FIRST_STATEMENT = {
     # Written by the system, read with any grant.
     "findings.py": {"_require(ctx)", "grant = require_grant(session, ctx)"},
+    "generated_tests.py": {"_require(ctx)", "grant = require_grant(session, ctx)"},
     # What a run did cost is read with any grant, the rest by the system.
     "usage_ledger.py": {"_require(ctx)", "grant = require_grant(session, ctx)"},
     "tenant.py": {"require_user(ctx)", "require_grant(session, ctx)"},
@@ -172,6 +173,7 @@ def test_every_data_access_function_takes_a_context() -> None:
         "consent_activations.py",
         "consents.py",
         "findings.py",
+        "generated_tests.py",
         "tenant.py",
         "installations.py",
         "model_prices.py",
@@ -360,6 +362,7 @@ def test_tables_and_their_keys() -> None:
         "budget_reservations",
         "consent_text_activations",
         "findings",
+        "generated_tests",
         "installations",
         "model_prices",
         "pull_requests",

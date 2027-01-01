@@ -14,6 +14,7 @@ from app.models.budget_period import BudgetPeriod, BudgetPeriodKind, BudgetScope
 from app.models.budget_reservation import BudgetReservation, ReservationStatus
 from app.models.consent_text_activation import ConsentTextActivation
 from app.models.finding import StoredFinding
+from app.models.generated_test import GeneratedTestStatus, NoTestReason, StoredTest
 from app.models.installation import Installation
 from app.models.model_price import ModelPrice
 from app.models.pull_request import PullRequest
@@ -39,12 +40,14 @@ __all__ = [
     "BudgetScope",
     "ConsentTextActivation",
     "DeliveryStatus",
+    "GeneratedTestStatus",
     "PERMISSION_LEVELS",
     "Installation",
     "LlmOutcome",
     "LlmProvider",
     "LlmTask",
     "ModelPrice",
+    "NoTestReason",
     "PullRequest",
     "REVOKE_REASONS",
     "RepoAccess",
@@ -55,6 +58,7 @@ __all__ = [
     "ReviewRunStatus",
     "RunEnd",
     "StoredFinding",
+    "StoredTest",
     "ToolCallRecord",
     "ToolName",
     "ToolOutcome",

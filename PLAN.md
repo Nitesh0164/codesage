@@ -16,10 +16,10 @@ green. Never: force-push, bypassing CI, deleting branches, paid API calls, live
 AI, real secrets, DocuMind, public deployment, destructive database changes.
 Those still need the owner.
 
-Checkpoint: Phases 5 to 7 are built, tested with simulated answers only. Open and the
+Checkpoint: Phases 5 to 8 are built, tested with simulated answers only. Open and the
 owner's: 4.6 (billing, price, both switches) and the real test transfer of 5.1
 (webhook delivery, App permissions "Contents: Read-only" and "Pull requests: Read
-and write" and "Checks: Read and write"). Next: Phase 8.
+and write" and "Checks: Read and write"). Next: Phase 9.
 
 ## Phase 0 — Scaffold (feat/scaffold)
 0.1 Pre-flight + monorepo skeleton
@@ -212,8 +212,10 @@ Gate: S1, S2, S3 and the event-time part of S4 are done and verified.
 
 ## Phase 8 — Test generation (feat/test-generation)
 8.1 generate_tests per changed public function in the repo's style.
+    Done 2027-01-01 (simulated answers only; off by default).
 8.2 Validator (ast + banned calls/imports). Unapproved repos: stored as
     generated, not executed.
+    Done 2027-01-01.
 
 ## Phase 9 — Sandbox (feat/sandbox)
 Gate: S5 is done and verified before 9.1.

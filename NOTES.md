@@ -7148,3 +7148,120 @@ result is never published, and permission is asked between the steps.
 - what a check run is, and why ours never fails a pull request
 - how a limit and a refusal are told apart, and why it matters for access
 - why the answer of a model is untrusted input
+
+## 2027-01-01 - Phase 8 (8.1, 8.2): tests written by the model
+
+### Built
+
+- After a finished review the model can write one pytest file for each changed public
+  function. **Switched off by default, and tested with simulated answers only.**
+- Every answer goes through a validator. What passes is stored, and nothing is run.
+  Running them is Phase 9.
+
+### Files
+
+- `app/testgen/targets.py`: for which functions, and what the model sees of them
+- `app/testgen/generate.py`: one question for each function
+- `app/testgen/validator.py`: what a test may contain
+- `app/services/test_writing.py`: order, limits, permission, storing
+- `app/models/generated_test.py`, `app/repositories/generated_tests.py`, migration `0016`
+
+### How it works
+
+```text
+review shown on GitHub -> changed functions (at most 5) -> one call each -> validator
+                       -> secrets removed -> stored as `generated`, or why there is none
+```
+
+- It comes last, in the time and the tokens that the review has left. Whatever goes wrong
+  here, the review stays finished.
+- Permission is asked before each function and once more before storing. If it has ended,
+  nothing is stored.
+- The code is deleted after 30 days. Its hash stays.
+
+### Key concepts
+
+- **AST:** the tree Python makes of a text before running it. Here the text is only read.
+  It is never imported, compiled or run.
+- **Allowlist:** a list of what is allowed. Everything else is refused, also what nobody
+  has thought of.
+
+### Decisions
+
+- **Imports are allowed name by name.** *Rejected:* a list of forbidden modules. A harmless
+  module leads to others: `json.codecs.open` is `open`.
+- **The validator is the first wall, not the real one.** It cannot see what the tested
+  function itself does. The real wall is the sandbox.
+- **Off by default.** It can be up to five more paid calls for one review.
+- **One simulated answer makes the whole set simulated.** Half a real result would look
+  like a whole one.
+
+### Commands (PowerShell)
+
+```powershell
+cd backend
+uv run pytest tests/test_testgen_targets.py tests/test_testgen_validator.py --no-cov
+uv run poe db-upgrade     # 0016, with API and workers stopped
+```
+
+### Interview Q&A
+
+**1. Is a validator with `ast` enough to run code of a model safely?**
+No. Python can hide almost anything until it runs, and the function under test is code of
+a stranger too. The validator stops the usual mistakes. The sandbox has to hold when the
+validator does not.
+
+**2. What happens to the budget?**
+The tests use what the review has left of the same run. The database says how much that
+is, so a call whose usage is unknown counts in full.
+
+**3. Why store why there is no test?**
+Otherwise "no test" could mean refused, out of money or forgotten. Each has another answer.
+
+### Gotchas
+
+- Two functions with the same name in one file: Python keeps the last, so the line of the
+  last one is stored.
+- The secrets are removed from the written test as well. The model saw none, but it can
+  make one up.
+
+### Test results
+
+| Check | Result |
+|---|---|
+| Tests | 7,908 passed, 2 skipped |
+| Coverage | 99.32% (gate 80%) |
+| Mutation check | 18 of 18 caught |
+| Migration `0016` on the development database | `0016 (head)`, no difference to the models |
+| API and both workers | healthy, ready, 12 of 12 installation checks |
+| Real calls to OpenAI | none |
+
+In the first full run one test did not start: the test Redis did not answer in time on a
+busy machine. That part was repeated as a whole and passed.
+
+## 2027-01-01 - Phase 8 recap
+
+**Technologies and why**
+
+| Technology | Why | How it works here |
+|---|---|---|
+| `ast` | part of Python, reads without running | finds the functions, checks the tests |
+| Structured output | the answer has a fixed shape | one file of code, or a reason why not |
+
+**Architecture after this phase**
+
+```text
+RunProcessor -> review -> publish -> AiTestWriter -> testgen -> generated_tests
+```
+
+**Security notes:** code of a stranger is data in the question and in the answer. Nothing
+generated is run, published or committed.
+
+**Cost notes:** none so far. Switched on, it stays within the limits of the run and of all
+three budgets.
+
+**What I should be able to explain in an interview**
+
+- why a list of allowed names is better than a list of forbidden ones
+- what the validator cannot see, with an example
+- why the tests come after the review and not before

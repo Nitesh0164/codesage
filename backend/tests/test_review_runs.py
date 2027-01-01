@@ -1114,6 +1114,7 @@ def test_runs_are_read_and_written_in_five_modules() -> None:
         "models/__init__.py",
         "models/review_run.py",
         FINDINGS,
+        "repositories/generated_tests.py",
         RUN_INTAKE,
         RUNS,
         RUN_WORK,
@@ -1158,6 +1159,7 @@ def test_runs_are_read_and_written_in_five_modules() -> None:
     ] == [
         # The foreign keys of what belongs to a run.
         "models/finding.py",
+        "models/generated_test.py",
         "models/review_run.py",
         "models/tool_call.py",
     ]
@@ -1355,6 +1357,7 @@ async def test_ninth_migration_adds_and_removes_only_the_table_of_runs(
     assert before[0] == after[0] - {
         "findings",
         "tool_calls",
+        "generated_tests",
         "pull_requests",
         "review_runs",
         "consent_text_activations",
@@ -1380,6 +1383,8 @@ async def test_ninth_migration_adds_and_removes_only_the_table_of_runs(
         # 0015: test_findings_store.py.
         "findings",
         "tool_calls",
+        # 0016: test_generated_tests_store.py.
+        "generated_tests",
         # 0011 and 0012: test_budget_*.py, test_model_prices.py, test_app_settings.py.
         *BUDGET_TABLES,
         *BUDGET_GUARDS,

@@ -1560,6 +1560,7 @@ TENANT_TABLES = (
     "review_runs",
     "findings",
     "tool_calls",
+    "generated_tests",
     "users",
     "user_credentials",
     "sessions",

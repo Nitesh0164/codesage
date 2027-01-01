@@ -118,6 +118,7 @@ async def test_eighth_migration_adds_and_removes_only_its_column_and_two_trigger
     assert after[0] - before[0] == {
         "findings",
         "tool_calls",
+        "generated_tests",
         "pull_requests",
         "review_runs",
         "consent_text_activations",

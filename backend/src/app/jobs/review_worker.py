@@ -64,6 +64,7 @@ from app.services.run_processing import (
     RunProcessor,
     RunSweep,
 )
+from app.services.test_writing import AiTestWriter
 
 LIVE_PROVIDER = "live_provider"
 TRACER = "tracer"
@@ -137,6 +138,11 @@ async def startup(ctx: dict[str, Any]) -> None:
                 reviews=GitHubReviews(limits=github_limits),
             ),
             text_version=consent_service.current_version,
+            tests=(
+                AiTestWriter(session_factory, client, settings)
+                if settings.review_generate_tests
+                else None
+            ),
         )
     )
     ctx["keep_storing"] = asyncio.create_task(keep_storing(settler))

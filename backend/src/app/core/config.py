@@ -220,6 +220,11 @@ class Settings(BaseSettings):
     review_max_changed_lines: Annotated[int, Field(ge=1, le=10_000)] = 1_000
     review_max_diff_bytes: Annotated[int, Field(ge=1, le=1_000_000)] = 100_000
 
+    # --- Tests for a pull request --------------------------------------------------
+    # After a finished review the model writes tests for the changed functions, with
+    # what the review left of the tokens of its run. Each one is a paid call.
+    review_generate_tests: bool = False
+
     # --- GitHub webhooks -------------------------------------------------------
     # The shared secret GitHub signs every delivery with. Empty = the webhook
     # endpoint answers 503 and accepts nothing.

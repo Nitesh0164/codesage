@@ -338,6 +338,7 @@ async def test_fifth_migration_adds_and_removes_only_the_audit_log(
         # Without what this migration and the later ones add.
         later = {"audit_log", "repo_consents", "review_runs", "pull_requests"}
         later |= {"consent_text_activations", "findings", "tool_calls"}
+        later |= {"generated_tests"}
         later |= BUDGET_TABLES
         assert tables == {"alembic_version", *APP_TABLES} - later
         # Nothing is left behind: no trigger and no function either.

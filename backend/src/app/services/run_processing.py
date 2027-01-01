@@ -6,7 +6,8 @@
     4. its files, reduced to what may be looked at   (``app.services.pull_reader``)
     5. the review, stored                      (``app.services.reviewer``)
     6. the review, shown on GitHub             (``app.services.publisher``)
-    7. write down how it ended
+    7. tests for what was changed, if switched on  (``app.services.test_writing``)
+    8. write down how it ended
 
 **A queued run is no permission.** ``may_process_run`` is asked before every request
 to GitHub and before the code is given to the reviewer: whether the consent and the
@@ -16,6 +17,9 @@ it.
 
 **Nothing is tried again here.** A run that failed stays failed; the next push
 makes a new one.
+
+**A finished review stays one.** The tests come after everything else, in the time that
+is left. Whatever happens to them, the run is completed, also if the worker is stopped.
 
 **A run is never left ``running``** by an error, a time limit or a stop of the
 worker. What even that does not reach (the process is killed) the sweep ends.
@@ -65,6 +69,9 @@ MAX_WAIT = timedelta(hours=1)
 RUN_TIMEOUT = timedelta(minutes=15)
 # Longer than any run can take. What is still "running" then, nobody works on.
 STUCK_AFTER = timedelta(minutes=20)
+# After a review this much of its time is kept for storing what was written. With less
+# than twice as much left nothing is begun: a call that is cut off is paid in full.
+STORING_TIME = timedelta(seconds=30)
 # To write down the end while the worker is being stopped.
 LAST_WORDS = timedelta(seconds=5)
 # So many at once. The rest waits in PostgreSQL.
@@ -90,6 +97,14 @@ class Reviewer(Protocol):
         ...
 
 
+class AfterReview(Protocol):
+    async def write(
+        self, prepared: PreparedReview, *, still_allowed: StillAllowed, seconds: float
+    ) -> int:
+        """Has to ask for permission itself before every call it makes."""
+        ...
+
+
 class RunProcessor:
     def __init__(
         self,
@@ -100,6 +115,7 @@ class RunProcessor:
         reviewer: Reviewer | None,
         publisher: Publisher,
         text_version: str,
+        tests: AfterReview | None = None,
         timeout: timedelta = RUN_TIMEOUT,
     ) -> None:
         if not timedelta(0) < timeout < STUCK_AFTER:
@@ -111,6 +127,8 @@ class RunProcessor:
         self._publisher = publisher
         # The only version for which a consent counts.
         self._text_version = text_version
+        # None: switched off.
+        self._tests = tests
         self._timeout = timeout
         self._under_way = 0
 
@@ -137,7 +155,13 @@ class RunProcessor:
         # Every error has a word of its own; what is left is being cancelled.
         end: RunEnd | None = RunEnd.INTERRUPTED
         try:
-            end = await self._guarded(target)
+            result = await self._guarded(target)
+            if isinstance(result, RunEnd):
+                end = result
+            else:
+                # The review is done and shown. From here on nothing changes that.
+                end = None
+                await self._write_tests(target, result, started)
         finally:
             # Also when this job is being cancelled: shielded, and not for long.
             counted = await self._write_end(target, end)
@@ -166,7 +190,32 @@ class RunProcessor:
             await asyncio.wait({writing}, timeout=LAST_WORDS.total_seconds())
             raise
 
-    async def _guarded(self, target: RunTarget) -> RunEnd | None:
+    async def _write_tests(
+        self, target: RunTarget, prepared: PreparedReview, started: float
+    ) -> None:
+        """Raises nothing but a cancellation."""
+        left = self._timeout.total_seconds() - (time.monotonic() - started)
+        storing = STORING_TIME.total_seconds()
+        if self._tests is None:
+            return
+        if left <= 2 * storing:
+            log.info("no_time_for_tests", review_run_id=target.run_id)
+            return
+
+        async def still_allowed() -> bool:
+            return await self._may_go_on(target)
+
+        try:
+            async with asyncio.timeout(left):
+                await self._tests.write(
+                    prepared, still_allowed=still_allowed, seconds=left - storing
+                )
+            return
+        except Exception as exc:
+            problem = type(exc).__name__
+        log.warning("tests_failed", review_run_id=target.run_id, error_type=problem)
+
+    async def _guarded(self, target: RunTarget) -> RunEnd | PreparedReview:
         """Every error becomes one of our words. Its text may hold code."""
         try:
             async with asyncio.timeout(self._timeout.total_seconds()):
@@ -199,7 +248,9 @@ class RunProcessor:
             # The cache is down. The token ends by itself within the hour.
             log.warning("token_not_forgotten", error_type=type(exc).__name__)
 
-    async def _work(self, target: RunTarget) -> RunEnd | None:
+    async def _work(self, target: RunTarget) -> RunEnd | PreparedReview:
+        """What was reviewed, or why there is no review."""
+
         async def still_allowed() -> bool:
             return await self._may_go_on(target)
 
@@ -257,7 +308,7 @@ class RunProcessor:
         reviewed = await self._reviewer.review(prepared, read_file)
         if isinstance(reviewed, RunEnd):
             return reviewed
-        return await self._publish(target, reviewed, still_allowed)
+        return await self._publish(target, reviewed, still_allowed) or prepared
 
     async def _publish(
         self, target: RunTarget, reviewed: Reviewed, still_allowed: StillAllowed

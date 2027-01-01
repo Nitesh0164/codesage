@@ -788,6 +788,6 @@ async def test_the_way_down_is_closed_while_there_are_findings(
     finally:
         await upgrade_test_database(db_engine)
     after = {"alembic_version", *APP_TABLES}
-    assert before == after - {"findings", "tool_calls"}
+    assert before == after - {"findings", "tool_calls", "generated_tests"}
     assert not {"files_reviewed", "files_left_out"} & columns
     assert await tables() == after
